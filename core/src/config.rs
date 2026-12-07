@@ -1354,9 +1354,8 @@ pub struct TaskTexts {
     pub delivery_failed: String,
     /// The WhatsApp message that replaces a result's digest when the chat
     /// session wrote none. `{status}` is the status line above, `{id}` the
-    /// short task id, `{link}` a new line with the task's dashboard page
-    /// (empty when `NUCLEUS_PUBLIC_URL` is unset). It never carries result
-    /// text.
+    /// short task id (a `{link}` from before the tasks page was removed
+    /// becomes empty). It never carries result text.
     pub result_notice: String,
 
 }
@@ -1370,10 +1369,10 @@ impl Default for TaskTexts {
             interrupted: "⚠️ Task {id} interrupted — {title}".into(),
             delivery_failed: "⚠️ Task {id} — {title}: the result message was not confirmed as delivered \
                               ({reason}). It is not sent again, so that it cannot arrive twice. The full \
-                              result is in the task ledger (dashboard, Tasks page; `nucleus tasks status {id}`)."
+                              result is in the task ledger (`nucleus tasks status {id}`)."
                 .into(),
             result_notice: "{status}\nThe chat could not summarize the result. Ask for it here, or run \
-                            `nucleus tasks output {id}` in the terminal.{link}"
+                            `nucleus tasks output {id}` in the terminal."
                 .into(),
         }
     }

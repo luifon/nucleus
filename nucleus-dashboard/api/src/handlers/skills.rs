@@ -114,8 +114,24 @@ pub fn router(state: Arc<SkillsState>) -> Router {
         .act(Post, "/suggestions/accept", suggestions::accept)
         .act(Post, "/suggestions/reject", suggestions::reject)
         .act(Post, "/suggestions/edit", suggestions::edit)
+        .read(Get, "/auto-edits", list_auto_edits)
         .finish()
         .with_state(state)
+}
+
+/// The newest 50 automatic skill edits, read-only (the Blocked list links
+/// to `/skills?auto_edit=N`). They were listed on the agents page before
+/// that page was removed (ADR-052, third round).
+async fn list_auto_edits(
+    State(state): State<Arc<SkillsState>>,
+) -> Result<Json<Vec<nucleus_core::skill_learner::auto_edit::AutoEdit>>, SkillsError> {
+    use nucleus_core::skill_learner::{auto_edit, open_read_only};
+    let Some(pool) = open_read_only(state.workspace_root()).await.map_err(|e| SkillsError::Io(format!("{e:#}")))? else {
+        return Ok(Json(Vec::new()));
+    };
+    let edits = auto_edit::list_edits(&pool, 50).await;
+    pool.close().await;
+    Ok(Json(edits.map_err(|e| SkillsError::Io(format!("{e:#}")))?))
 }
 
 // ─── wire types ────────────────────────────────────────────────────────────

@@ -233,7 +233,7 @@ impl Pending {
                     (AutoEditTarget::Skill, false) => "a learned skill change linked to a failed item could not be reverted".into(),
                 },
                 if reverted { "nothing to do; a new change of it will wait for you".to_string() } else { format!("check the file, then undo it with `nucleus skills revert {id}`") },
-                format!("/agents?auto_edit={id}"),
+                format!("/skills?auto_edit={id}"),
             ),
             Pending::OffsiteBackup { id, problem } => {
                 use crate::backup_offsite::Problem;

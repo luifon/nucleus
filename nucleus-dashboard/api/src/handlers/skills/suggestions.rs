@@ -186,7 +186,7 @@ async fn reviewed(s: &SkillsState, pool: &sqlx::SqlitePool, id: i64) -> Result<J
 }
 
 fn same_origin(headers: &HeaderMap) -> Result<(), SkillsError> {
-    match crate::handlers::tasks::cross_site_reason(headers) {
+    match crate::handlers::same_origin::cross_site_reason(headers) {
         Some(why) => Err(SkillsError::Forbidden(why)),
         None => Ok(()),
     }

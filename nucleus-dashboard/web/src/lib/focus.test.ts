@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { agentsFocus, linkedNumber, needsYouFocus, reminderFocus, rowFocus } from "./focus";
+import { autoEditFocus, linkedNumber, needsYouFocus, reminderFocus, rowFocus } from "./focus";
 import { clock, initial, LENGTH, pause, remaining, reset, restore, skip, start, tick } from "./focus";
 
 const ALL = ["active", "pending", "paused", "fired", "cancelled"];
@@ -27,9 +27,9 @@ describe("deep links (ADR-046)", () => {
     expect(reminderFocus("21", [], new Set(ALL), ALL)).toEqual({ id: 21, found: false, show: [] });
   });
 
-  test("the agents page reads the automatic edit number", () => {
-    expect(agentsFocus(new URLSearchParams("auto_edit=%238"))).toEqual({ autoEdit: 8 });
-    expect(agentsFocus(new URLSearchParams("auto_edit=x"))).toEqual({ autoEdit: null });
+  test("the skills page reads the automatic edit number", () => {
+    expect(autoEditFocus(new URLSearchParams("auto_edit=%238"))).toBe(8);
+    expect(autoEditFocus(new URLSearchParams("auto_edit=x"))).toBeNull();
   });
 
   test("a list loaded whole marks the linked row or says it is not there", () => {

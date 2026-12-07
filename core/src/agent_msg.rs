@@ -172,7 +172,7 @@ fn resolve_sender(registry: &Registry, cli_from: &str, caller: &caller::Caller) 
 
 /// Validate `to` against the registry: the session part must be a registered
 /// agent's tmux_session, exactly or as prefix (`nucleus-whatsapp` covers
-/// `nucleus-whatsapp-dm:1` — the /agents convention).
+/// `nucleus-whatsapp-dm:1`).
 fn validate_target(registry: &Registry, to: &str) -> Result<()> {
     let session = to.split(':').next().unwrap_or(to);
     let known = registry.agents.iter().filter_map(|a| a.tmux_session.as_deref());

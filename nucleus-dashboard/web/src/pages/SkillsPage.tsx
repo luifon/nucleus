@@ -1,11 +1,13 @@
 import { useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
 import { RefreshCw, User, GitBranch, Globe, Archive, Sparkles } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import Tabs from "@/components/Tabs";
 import SkillRow from "@/components/skills/SkillRow";
 import OutcomePanel, { type Outcome } from "@/components/skills/OutcomePanel";
 import SuggestionsSection from "@/components/skills/SuggestionsSection";
-import AutoEditsSection from "@/components/agents/AutoEditsSection";
+import AutoEditsSection from "@/components/skills/AutoEditsSection";
+import { autoEditFocus } from "@/lib/focus";
 import SectionHeader from "@/components/SectionHeader";
 import { useFetch } from "@/lib/hooks";
 import {
@@ -32,6 +34,8 @@ type TabValue = Exclude<keyof SkillLibrary, "record">;
 
 export default function SkillsPage() {
   const skills = useFetch(getSkillLibrary);
+  const [params] = useSearchParams();
+  const autoEdit = autoEditFocus(params);
   const [tab, setTab] = useState<TabValue>("personal");
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
@@ -83,7 +87,7 @@ export default function SkillsPage() {
       }
     >
       <SuggestionsSection onLibraryChanged={skills.refetch} />
-      <AutoEditsSection focus={null} kind="skill" />
+      <AutoEditsSection focus={autoEdit} kind="skill" />
 
       <SectionHeader label="library" />
       <Tabs

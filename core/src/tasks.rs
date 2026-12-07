@@ -133,8 +133,7 @@ impl TaskStatus {
 
 /// One ledger row. `status` is the text form of [`TaskStatus`]; the
 /// dashboard narrows it to a union.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, ts_rs::TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Task {
     pub id: String,
     pub kind: String,
@@ -155,7 +154,6 @@ pub struct Task {
     /// Unused since cancel became an immediate transition; kept because the
     /// v1 schema has the column.
     pub cancel_requested_at: Option<String>,
-    #[ts(type = "number | null")]
     pub runner_pid: Option<i64>,
     pub session_id: Option<String>,
     pub tmux_window: Option<String>,
@@ -242,10 +240,8 @@ impl Task {
 }
 
 /// One progress-log entry.
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct TaskEvent {
-    #[ts(type = "number")]
     pub id: i64,
     pub task_id: String,
     pub at: String,
@@ -260,8 +256,7 @@ pub struct TaskEvent {
 
 /// A reference from a task to something else: another task, an issue, a
 /// pull request, a file. `rel` is free text (`blocks`, `issue`, `pr`, …).
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct TaskLink {
     pub task_id: String,
     pub rel: String,
@@ -1922,21 +1917,12 @@ fn status_line(t: &Task, texts: &crate::config::TaskTexts) -> String {
     template.replace("{id}", t.short_id()).replace("{title}", &t.title)
 }
 
-/// The task's dashboard page, `<NUCLEUS_PUBLIC_URL>/tasks?task=<id>`;
-/// empty when `NUCLEUS_PUBLIC_URL` is unset.
-pub fn task_link(public_url: Option<&str>, id: &str) -> String {
-    match public_url.map(|u| u.trim().trim_end_matches('/')).filter(|u| !u.is_empty()) {
-        Some(base) => format!("{base}/tasks?task={id}"),
-        None => String::new(),
-    }
-}
-
 /// The body of the digest request for the originating chat session: the
 /// facts only. The bot types it inside the agent-message envelope (sender
 /// `task:<id>`, marked as not written by the operator, every line prefixed)
 /// with its code-owned note that tells the session to write the digest; the
 /// session's reply is what the operator gets.
-fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
+fn digest_request_body(t: &Task) -> String {
     let mut out = format!(
         "Background task {} ({:?}) ended with status {}.\nFull result: ./target/release/nucleus tasks output {}",
         t.short_id(),
@@ -1944,10 +1930,6 @@ fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
         t.status,
         t.short_id()
     );
-    let link = task_link(public_url, &t.id);
-    if !link.is_empty() {
-        out.push_str(&format!("\nDashboard: {link}"));
-    }
     match (t.status(), &t.result, &t.error) {
         (TaskStatus::Done, Some(r), _) => {
             let r = r.trim();
@@ -1970,14 +1952,15 @@ fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
 /// The code-owned message the operator gets when the chat session wrote no
 /// digest (it could not take the request, gave no usable reply, or did not
 /// answer within `[tasks] digest_timeout_mins`), and when a digest could not
-/// be sent. Never carries result text.
-pub fn result_notice(t: &Task, texts: &crate::config::TaskTexts, public_url: Option<&str>) -> String {
-    let link = task_link(public_url, &t.id);
+/// be sent. Never carries result text. A `{link}` left in a configured text
+/// from before the tasks page was removed (ADR-052, third round) becomes
+/// empty.
+pub fn result_notice(t: &Task, texts: &crate::config::TaskTexts) -> String {
     texts
         .result_notice
         .replace("{status}", &status_line(t, texts))
         .replace("{id}", t.short_id())
-        .replace("{link}", &if link.is_empty() { String::new() } else { format!("\n{link}") })
+        .replace("{link}", "")
 }
 
 /// What one delivery attempt achieved.
@@ -2203,7 +2186,7 @@ async fn settle_digest_requests(workspace_root: &Path, pool: &SqlitePool, cfg: &
                     let Some(reason) = reason else { return Ok(()) };
                     let chat = whatsapp_chat(workspace_root, &t).await?;
                     let sender = format!("task:{}", t.short_id());
-                    let body = result_notice(&t, &cfg.texts, crate::config::public_url_of(workspace_root).as_deref());
+                    let body = result_notice(&t, &cfg.texts);
                     // A digest that arrives between the read above and this
                     // insert keeps the key; the notice is then not queued.
                     let o = crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key).await?;
@@ -2418,12 +2401,7 @@ async fn deliver_inner(
                 .bind(&t.id)
                 .fetch_one(pool)
                 .await?;
-            let public_url = crate::config::public_url_of(workspace_root);
-            let body = if redrives > 0 {
-                result_notice(t, &cfg.texts, public_url.as_deref())
-            } else {
-                digest_request_body(t, public_url.as_deref())
-            };
+            let body = if redrives > 0 { result_notice(t, &cfg.texts) } else { digest_request_body(t) };
             let plan = WhatsappResultPlan { chat, body, sender };
             let wa = crate::whatsapp_queue::open(workspace_root).await?;
             let res = if redrives > 0 {
@@ -3425,23 +3403,24 @@ mod tests {
         t.result = Some("r".into());
 
         assert_eq!(
-            result_notice(&t, &texts, None),
+            result_notice(&t, &texts),
             "✅ Task 01234567 done — T\nThe chat could not summarize the result. Ask for it here, or run \
              `nucleus tasks output 01234567` in the terminal."
         );
-        assert!(result_notice(&t, &texts, Some("https://dash.example.invalid/"))
-            .ends_with("in the terminal.\nhttps://dash.example.invalid/tasks?task=0123456789abcdef"));
-        let body = digest_request_body(&t, Some("https://dash.example.invalid"));
+        // A configured text from before the tasks page was removed.
+        let old = crate::config::TaskTexts { result_notice: "{status}{link}".into(), ..texts.clone() };
+        assert_eq!(result_notice(&t, &old), "✅ Task 01234567 done — T");
+        let body = digest_request_body(&t);
         assert_eq!(
             body,
             "Background task 01234567 (\"T\") ended with status done.\nFull result: ./target/release/nucleus tasks \
-             output 01234567\nDashboard: https://dash.example.invalid/tasks?task=0123456789abcdef\nResult:\nr"
+             output 01234567\nResult:\nr"
         );
         t.result = Some("x".repeat(INJECT_MAX_CHARS + 10));
-        let body = digest_request_body(&t, None);
-        assert!(body.contains("cut at 6000 characters") && !body.contains("Dashboard:"), "{body}");
+        let body = digest_request_body(&t);
+        assert!(body.contains("cut at 6000 characters"), "{body}");
         t.status = "failed".into();
-        assert!(digest_request_body(&t, None).ends_with("\nReason: boom"));
+        assert!(digest_request_body(&t).ends_with("\nReason: boom"));
     }
 }
 

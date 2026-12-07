@@ -134,30 +134,10 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
 
     // Reminders admin — requires the DB. Mount only when openable.
     // (The retired /cron surface's upcoming + fire-history views were folded
-    // in here; its launchd list is superseded by /agents. ADR-016.)
+    // in here. ADR-016.)
     if let Some(pool) = reminders_pool.clone() {
         let state = Arc::new(handlers::reminders::RemindersState { pool, gate: operator_gate.clone() });
         app = app.nest(handlers::reminders::PREFIX, handlers::reminders::router(state));
-    }
-
-
-    // Agents — the ADR-016 front door (supersedes the old /sessions tmux
-    // inspector, which is deleted). Reads agents.toml and probes
-    // liveness per agent. Tolerated-missing: if the registry can't load
-    // the surface is simply absent rather than crashing the binary.
-    match nucleus_core::agents::Registry::load_from(workspace_root.join("agents.toml")) {
-        Ok(registry) => {
-            let agents_state = Arc::new(handlers::agents::AgentsState {
-                workspace_root: workspace_root.clone(),
-                registry,
-                identity: settings.identity.clone(),
-                gate: operator_gate.clone(),
-            });
-            app = app.nest(handlers::agents::PREFIX, handlers::agents::router(agents_state));
-        }
-        Err(e) => {
-            tracing::warn!("nucleus-dashboard: agents.toml not loadable: {} — /agents disabled", e);
-        }
     }
 
     // Usage accounting (ADR-034) — read-only over memory/usage.db; refresh
@@ -280,15 +260,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     skills_state.gate = operator_gate.clone();
     let skills_state = Arc::new(skills_state);
     app = app.nest(handlers::skills::PREFIX, handlers::skills::router(skills_state));
-
-    // Tasks (ADR-033) — background-task ledger + conversational turns.
-    // Both DBs are opened per request and tolerated missing.
-    let tasks_state = Arc::new(handlers::tasks::TasksState {
-        workspace_root: workspace_root.clone(),
-        tasks: settings.tasks.clone(),
-        gate: operator_gate.clone(),
-    });
-    app = app.nest(handlers::tasks::PREFIX, handlers::tasks::router(tasks_state));
 
 
     // What needs you (ADR-046) — the code-built list of what waits on the

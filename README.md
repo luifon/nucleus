@@ -14,7 +14,7 @@ brain is your existing Claude subscription — no separate API billing.
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
 | **News pipeline** | 09:00 + 19:00 feed pull (HN, lobste.rs, Simon Willison, Pragmatic Engineer, Latent Space, Julia Evans) → freshness and duplicate filtering → Claude ranks each item against a prose profile of the reader you keep in your vault → `news.json` for the macOS notch widget. Votes (with an optional reason) and click-throughs come back through the widget's outboxes; the fetcher keeps downvoted items out of the day's brief, and the votes feed a monthly profile review. See ADR-031. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (agents, skills, diary, reminders, vault writes, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and every admin surface (skills, diary, reminders, vault writes, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 | **Reminders** | Ask the bot "remind me at 16:45 about dentist" → Claude schedules via the `reminders` CLI. Once-per-minute polling delivers to one or more channels (`whatsapp-dm` via the bot-drained outbound queue, `ntfy`, `calendar`). Supports `--at` (one-shot) and `--cron` (recurring) with pause/resume + per-channel retry. |
 
@@ -233,7 +233,7 @@ npm run discover    # prints a QR code as PNG (opens in Preview) + ASCII
 Verify:
 ```bash
 launchctl list | grep "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
-curl http://127.0.0.1:8092/agents/api/list | jq   # every agent + live state (ADR-016)
+curl http://127.0.0.1:8092/api/dashboard/health | jq   # the status page's health data
 
 # Optional: prove the Session machinery actually round-trips against your
 # claude install. Burns one ~15s claude turn.
@@ -503,7 +503,7 @@ nucleus/
 - `docs/ADR-013-vault-ingestion.md` — PDFs/Word/HTML → markdown in the PARA tree (deferred)
 - `docs/ADR-014-obsidian-vault-customization.md` — vault appearance/config for read-mostly operator use
 - `docs/ADR-015-nucleus-dashboard-unified-operator-app.md` — the single operator app + aesthetic guardrails
-- `docs/ADR-016-agent-registry-and-log-capture.md` — `agents.toml` registry, run-log capture, `/agents` front door, distiller consolidation
+- `docs/ADR-016-agent-registry-and-log-capture.md` — `agents.toml` registry, run-log capture, distiller consolidation (its `/agents` page was removed, ADR-052)
 - `docs/ADR-017-skill-gap-learner.md` — autonomous skill learner (periodic gap-detection/curator), the validation gate
 - `docs/ADR-018-whatsapp-media.md` — WhatsApp media + personal document library, encrypted Drive (proposed)
 - `docs/ADR-019-image-generation-surface.md` — local Bonsai image gen + dashboard gallery (withdrawn 2026-09-26)
@@ -538,8 +538,8 @@ nucleus/
 ## Operating cheatsheet
 
 ```bash
-# See every agent + its live state at a glance (the front door, ADR-016):
-#   open http://127.0.0.1:8092/agents   — or:  curl …/agents/api/list | jq
+# Service state at a glance: open http://127.0.0.1:8092/status, or
+./tools/launchd/check.sh
 
 # Tail any service's log
 tail -f memory/whatsapp.log

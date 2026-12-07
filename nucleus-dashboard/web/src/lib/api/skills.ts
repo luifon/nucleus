@@ -150,3 +150,10 @@ export const rejectSuggestion = (id: number, reason: string | null) =>
 /** Replace the draft of a pending suggestion (checked again by core). */
 export const editSuggestion = (id: number, draft: string) =>
   postSkillAction<EditSuggestionReq, SuggestionReview>("/skills/api/suggestions/edit", { id, draft });
+
+// Automatic skill edits, newest first (the Blocked list links them as
+// `/skills?auto_edit=N`). Read-only; a revert stays a terminal command.
+import type { AutoEdit } from "./generated/AutoEdit";
+export type { AutoEdit } from "./generated/AutoEdit";
+
+export const listAutoEdits = () => jsonGet<AutoEdit[]>("/skills/api/auto-edits");

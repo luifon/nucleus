@@ -397,9 +397,8 @@ max_runtime_hours = 12
 # failures); the result is not sent again. {reason} = the recorded reason.
 # delivery_failed = "⚠️ Task {id} — {title}: the result message was not confirmed as delivered ({reason}). …"
 # Sent instead of the digest when the chat session wrote none; never carries
-# result text. {status} = the status line, {link} = a new line with the task's
-# dashboard page (empty without NUCLEUS_PUBLIC_URL).
-# result_notice = "{status}\nThe chat could not summarize the result. Ask for it here, or run `nucleus tasks output {id}` in the terminal.{link}"
+# result text. {status} = the status line.
+# result_notice = "{status}\nThe chat could not summarize the result. Ask for it here, or run `nucleus tasks output {id}` in the terminal."
 # sent_retention_days = how long the content of sent messages is kept to
 # answer retry requests (never less than the 14-day WhatsApp resend window);
 # sent_max_rows = row cap for that table (oldest deleted first);

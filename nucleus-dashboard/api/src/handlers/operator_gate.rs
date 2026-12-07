@@ -237,7 +237,7 @@ impl OperatorGate {
     }
 
     fn require(&self, headers: &HeaderMap, method: &str) -> Result<(), GateError> {
-        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+        if let Some(why) = crate::handlers::same_origin::cross_site_reason(headers) {
             return Err(GateError::CrossSite(why));
         }
         let m = self.methods();
@@ -294,7 +294,7 @@ impl OperatorGate {
 
     /// Check a request to a covered route.
     pub fn check(&self, headers: &HeaderMap) -> Result<(), GateError> {
-        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+        if let Some(why) = crate::handlers::same_origin::cross_site_reason(headers) {
             return Err(GateError::CrossSite(why));
         }
         #[cfg(test)]
@@ -318,7 +318,7 @@ impl OperatorGate {
         if self.cfg.reads == nucleus_core::config::DashboardReads::Device {
             return self.check_device(headers);
         }
-        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+        if let Some(why) = crate::handlers::same_origin::cross_site_reason(headers) {
             return Err(GateError::CrossSite(why));
         }
         Ok(())
@@ -328,7 +328,7 @@ impl OperatorGate {
     /// device cookie, or this browser's short unlock. The device cookie
     /// never allows a state change ([`Self::check`] does not read it).
     pub fn check_device(&self, headers: &HeaderMap) -> Result<(), GateError> {
-        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+        if let Some(why) = crate::handlers::same_origin::cross_site_reason(headers) {
             return Err(GateError::CrossSite(why));
         }
         #[cfg(test)]
@@ -383,7 +383,7 @@ impl OperatorGate {
 
     /// Check `code`; on success issue a token and the `Set-Cookie` value.
     pub fn unlock(&self, headers: &HeaderMap, code: &str, unix_now: u64) -> Result<HeaderValue, GateError> {
-        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+        if let Some(why) = crate::handlers::same_origin::cross_site_reason(headers) {
             return Err(GateError::CrossSite(why));
         }
         self.require(headers, "totp")?;
@@ -468,7 +468,7 @@ impl OperatorGate {
     }
 
     fn require_registration(&self, headers: &HeaderMap) -> Result<&RelyingParty, GateError> {
-        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+        if let Some(why) = crate::handlers::same_origin::cross_site_reason(headers) {
             return Err(GateError::CrossSite(why));
         }
         let m = self.methods();

@@ -1,9 +1,9 @@
-import { listAutoEdits, type AutoEdit } from "@/lib/api/agents";
+import { listAutoEdits, type AutoEdit } from "@/lib/api/skills";
 import { useFetch } from "@/lib/hooks";
 import { FOCUS_RING, focusId, useScrollIntoView } from "@/lib/focus";
 
-// ADR-042 §6 automatic edits on the agents page, newest first. The ADR-046
-// daily list links each edit as `/agents?auto_edit=N`; the linked edit is
+// Automatic skill edits on the skills page, newest first. The ADR-046
+// daily list links each edit as `/skills?auto_edit=N`; the linked edit is
 // marked and scrolled to. A revert stays a terminal command
 // (`nucleus skills revert N`).
 

@@ -124,7 +124,7 @@ fn ledger_error(error: anyhow::Error) -> HomeError {
 }
 
 fn same_origin(headers: &HeaderMap) -> Result<(), HomeError> {
-    match super::tasks::cross_site_reason(headers) {
+    match super::same_origin::cross_site_reason(headers) {
         Some(reason) => Err(HomeError(StatusCode::FORBIDDEN, reason)),
         None => Ok(()),
     }

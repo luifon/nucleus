@@ -1,4 +1,3 @@
-pub mod agents;
 pub mod operator;
 pub mod operator_gate;
 pub mod broker;
@@ -10,8 +9,8 @@ pub mod needs_you;
 pub mod news;
 pub mod reminders;
 pub mod skills;
+pub mod same_origin;
 pub mod usage;
-pub mod tasks;
 pub mod vault;
 
 pub mod home;

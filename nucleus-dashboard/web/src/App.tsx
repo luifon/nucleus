@@ -3,7 +3,6 @@ import { Routes, Route, NavLink, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
   MessageSquare,
-  Boxes,
   Sparkles,
   Bell,
   BookOpen,
@@ -12,7 +11,6 @@ import {
   FolderLock,
   Activity,
   Gauge,
-  ListChecks,
   ShieldCheck,
   BellDot,
   KeyRound,
@@ -27,12 +25,10 @@ import NewsPage from "./pages/NewsPage";
 import SkillsPage from "./pages/SkillsPage";
 import DiaryPage from "./pages/DiaryPage";
 import RemindersPage from "./pages/RemindersPage";
-import AgentsPage from "./pages/AgentsPage";
 import VaultPage from "./pages/VaultPage";
 import ChatPage from "./pages/ChatPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
-import TasksPage from "./pages/TasksPage";
 import OperatorPage from "./pages/OperatorPage";
 import NeedsYouPage from "./pages/NeedsYouPage";
 import LoginsPage from "./pages/LoginsPage";
@@ -73,8 +69,6 @@ export const ROUTES: RouteEntry[] = [
   { path: "/vault",     label: "vault",     icon: Database,        group: "manage",        impl: "scaffolded" },
   { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
-  { path: "/agents",    label: "agents",    icon: Boxes,           group: "observability", impl: "scaffolded" },
-  { path: "/tasks",     label: "tasks",     icon: ListChecks,      group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
   { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
 ];
@@ -135,11 +129,9 @@ export default function App() {
               <Route path="/skills" element={<SkillsPage />} />
               <Route path="/diary" element={<DiaryPage />} />
               <Route path="/reminders" element={<RemindersPage />} />
-              <Route path="/tasks" element={<TasksPage />} />
               <Route path="/operator" element={<OperatorPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
               <Route path="/logins" element={<LoginsPage />} />
-              <Route path="/agents" element={<AgentsPage />} />
               <Route path="/vault" element={<VaultPage />} />
               <Route path="/vault/:tab" element={<VaultPage />} />
               <Route path="/chat" element={<ChatPage />} />

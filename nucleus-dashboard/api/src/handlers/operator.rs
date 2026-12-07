@@ -189,7 +189,7 @@ async fn passkey_unlock(
     payload: Result<Json<operator_auth::passkey::AssertionResponse>, JsonRejection>,
 ) -> Result<Response, OperatorError> {
     // Cross-site and method checks before the body is read.
-    if let Some(why) = super::tasks::cross_site_reason(&headers) {
+    if let Some(why) = super::same_origin::cross_site_reason(&headers) {
         return Err(OperatorError::Gate(GateError::CrossSite(why)));
     }
     let Json(req) = payload?;
@@ -205,7 +205,7 @@ async fn passkey_register_options(
     headers: HeaderMap,
     payload: Result<Json<PasskeyRegisterOptionsReq>, JsonRejection>,
 ) -> Result<Response, OperatorError> {
-    if let Some(why) = super::tasks::cross_site_reason(&headers) {
+    if let Some(why) = super::same_origin::cross_site_reason(&headers) {
         return Err(OperatorError::Gate(GateError::CrossSite(why)));
     }
     let Json(req) = payload?;
@@ -221,7 +221,7 @@ async fn passkey_register(
     headers: HeaderMap,
     payload: Result<Json<PasskeyRegisterReq>, JsonRejection>,
 ) -> Result<Json<PasskeyRegistered>, OperatorError> {
-    if let Some(why) = super::tasks::cross_site_reason(&headers) {
+    if let Some(why) = super::same_origin::cross_site_reason(&headers) {
         return Err(OperatorError::Gate(GateError::CrossSite(why)));
     }
     let Json(req) = payload?;
@@ -270,7 +270,7 @@ async fn lock_devices(State(s): State<Arc<OperatorState>>, headers: HeaderMap) -
 }
 
 async fn lock(State(s): State<Arc<OperatorState>>, headers: HeaderMap) -> Response {
-    if let Some(why) = super::tasks::cross_site_reason(&headers) {
+    if let Some(why) = super::same_origin::cross_site_reason(&headers) {
         return OperatorError::Gate(GateError::CrossSite(why)).into_response();
     }
     let cookie = s.gate.lock(&headers);

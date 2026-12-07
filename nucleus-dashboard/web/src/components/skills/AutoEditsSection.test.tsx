@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { AutoEdit } from "@/lib/api/agents";
+import type { AutoEdit } from "@/lib/api/skills";
 import { FOCUS_RING, focusId } from "@/lib/focus";
 import { AutoEditsView } from "./AutoEditsSection";
 

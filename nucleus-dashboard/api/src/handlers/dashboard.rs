@@ -1,9 +1,8 @@
 //! Dashboard widgets for the `/status` page. Glance-and-route hub: small
 //! health overview + activity glances + docker + tunnel probe.
 //!
-//! Deliberately does NOT include a unified agents-health surface — that
-//! lives at `/agents` (ADR-016), built on the registry. This hub reads
-//! only paths, DBs and tmux.
+//! It has no agents-health surface (the `/agents` page was removed,
+//! ADR-052). This hub reads only paths, DBs and tmux.
 
 use axum::{
     extract::State,

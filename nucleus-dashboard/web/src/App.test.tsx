@@ -13,7 +13,7 @@ describe("sidebar", () => {
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
     expect(labels("daily")).toEqual(["home", "Blocked", "chat", "operator access", "documents", "news"]);
     expect(labels("manage")).toEqual(["reminders", "skills", "vault", "logins"]);
-    expect(labels("observability")).toEqual(["status", "agents", "tasks", "diary", "usage"]);
+    expect(labels("observability")).toEqual(["status", "diary", "usage"]);
   });
 
   test("home and system status have separate routes", () => {
@@ -77,7 +77,6 @@ test("current status documentation points to the status route", () => {
   for (const path of [
     "../../api/src/handlers/dashboard.rs",
     "./components/Tile.tsx",
-    "./components/dashboard/AgentsHealthTile.tsx",
     "../../../docs/ADR-016-agent-registry-and-log-capture.md",
   ]) {
     const source = readFileSync(new URL(path, import.meta.url), "utf8");

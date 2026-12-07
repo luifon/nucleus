@@ -28,7 +28,7 @@ launch        = "launchd-daemon"
 runtime       = "node"
 launchd_label = "dev.nucleus.whatsapp"
 # Primary pool session. The DM (nucleus-whatsapp-dm) and brain-dump
-# (nucleus-whatsapp-braindump) sessions are prefix-matched by /agents.
+# (nucleus-whatsapp-braindump) sessions are prefix-matched by session-send.
 tmux_session  = "nucleus-whatsapp"
 log_path      = "memory/whatsapp.log"
 diary_key     = "whatsapp"

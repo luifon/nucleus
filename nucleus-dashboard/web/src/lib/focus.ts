@@ -1,5 +1,5 @@
 // Deep links from Blocked (ADR-046): `/reminders?reminder=N`,
-// `/agents?auto_edit=N`,
+// `/skills?auto_edit=N`,
 // `/vault?conflict=N`, `/needs-you?backup=N`, `/needs-you?application=N`.
 // The page finds the named row, makes it visible, scrolls to it and marks
 // it, or says that it is not in the list.
@@ -44,13 +44,9 @@ export function reminderFocus(
   return { id, found: false, show: statuses.filter((s) => !visible.has(s)) };
 }
 
-/** The rows the agents page links to. */
-export type AgentsFocus = { autoEdit: number | null };
-
-export function agentsFocus(params: URLSearchParams): AgentsFocus {
-  return {
-    autoEdit: linkedNumber(params.get("auto_edit")),
-  };
+/** The automatic edit the skills page links to (`?auto_edit=N`), or null. */
+export function autoEditFocus(params: URLSearchParams): number | null {
+  return linkedNumber(params.get("auto_edit"));
 }
 
 /** A linked row of a list that is loaded whole (every open item). */
