@@ -1087,8 +1087,6 @@ env > env
             opts.runner_sandbox = Some(rs);
             let text = run(&opts).await.unwrap();
             assert_eq!(text.len(), OUTPUT_MAX_BYTES);
-            let kept = crate::tasks::windowless_result(Ok(text), Some("model-x")).unwrap();
-            assert!(kept.contains("[Nucleus: the result was cut at 60000"));
             // A valid answer before a broken final record must not hide it,
             // including an oversized record with no terminating newline.
             for suffix in [

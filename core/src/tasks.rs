@@ -7,10 +7,12 @@
 //! origin.
 //!
 //! The ledger is venue-agnostic. `origin` says where a task came from and
-//! where its result goes (`whatsapp-dm`, `discord-home`, `cli`, `dashboard`,
-//! `pipeline`); `origin_ref` names the exact chat for `whatsapp-dm`; `kind`,
-//! `parent_id` and `task_links` let later producers (the issue pipeline)
-//! chain tasks and attach external references without schema changes.
+//! where its result goes (`whatsapp-dm`, `discord-home`, `cli`,
+//! `dashboard`); `origin_ref` names the exact chat for `whatsapp-dm`;
+//! `kind`, `parent_id` and `task_links` let a producer chain tasks and
+//! attach external references without schema changes. Rows with origin
+//! `pipeline` remain from the removed work pipeline (ADR-052): their links
+//! are not listed and a queued one is ended as interrupted.
 //!
 //! **Write ownership (ADR-020, as clarified there).** Every write to tasks.db
 //! goes through this module, and this module only runs inside the `nucleus`
@@ -49,7 +51,7 @@ use crate::claude_session::{infra_failure_description, Session};
 use crate::config::{Settings, TasksConfig};
 use crate::session_profile::{ProfileContext, SessionProfile};
 use crate::turn_tracker::{TrackEvent, TurnTracker};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
@@ -180,8 +182,7 @@ pub struct Task {
     /// Why the delivery was given up.
     pub delivery_error: Option<String>,
     /// Directory the worker session runs in; `None` = the workspace root.
-    /// Set only by in-process producers (the issue pipeline, ADR-036), never
-    /// from the CLI.
+    /// Never set from the CLI.
     pub workdir: Option<String>,
     /// The worker's tool posture ([`WorkerProfile`]): `agentic`,
     /// `read-only` or `code`.
@@ -197,73 +198,33 @@ pub struct Task {
 /// profile only adds refusals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerProfile {
-    /// Every tool the Settings posture allows (the default; chat and
-    /// operator tasks).
+    /// Every tool the Settings posture allows. The only profile since the
+    /// work pipeline, whose read-only and code workers used others, was
+    /// removed (ADR-052).
     Agentic,
-    /// Reads files only: no Bash, no file writes, no web access, no
-    /// subagents. The leads and reviewers of work runs.
-    ReadOnly,
-    /// Edits files and runs local commands in its working directory; no web
-    /// tools and no commands that reach a remote (push, fetch, gh, curl…).
-    /// The issue pipeline's implementation agent. Nucleus code does every
-    /// network step (ADR-036).
-    Code,
 }
 
 impl WorkerProfile {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Agentic => "agentic",
-            Self::ReadOnly => "read-only",
-            Self::Code => "code",
         }
     }
 
+    /// The stored profile of a task row. `read-only` and `code` rows of the
+    /// removed pipeline parse to nothing.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "agentic" => Self::Agentic,
-            "read-only" => Self::ReadOnly,
-            "code" => Self::Code,
             _ => return None,
         })
     }
 
     /// Tool patterns the profile refuses, on top of the Settings denylist
-    /// and the worker denylist. A denylist is not isolation: a `code`
-    /// session can still write a script that opens a socket. The OS write
-    /// tool refusals are part of the worker posture.
+    /// and the worker denylist.
     pub fn disallowed_tools(self) -> Vec<String> {
         match self {
             Self::Agentic => vec![],
-            Self::ReadOnly => {
-                ["Bash", "Edit", "MultiEdit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Task", "Agent"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            }
-            Self::Code => {
-                let mut v: Vec<String> = ["WebFetch", "WebSearch"].iter().map(|s| s.to_string()).collect();
-                for cmd in [
-                    "git push",
-                    "git fetch",
-                    "git pull",
-                    "git remote",
-                    "git clone",
-                    "git submodule",
-                    "gh",
-                    "curl",
-                    "wget",
-                    "ssh",
-                    "scp",
-                    "rsync",
-                    "nc",
-                    "npm publish",
-                    "cargo publish",
-                ] {
-                    v.push(format!("Bash({cmd}:*)"));
-                }
-                v
-            }
         }
     }
 
@@ -271,15 +232,6 @@ impl WorkerProfile {
     fn prompt(self) -> &'static str {
         match self {
             Self::Agentic => "",
-            Self::ReadOnly => {
-                "\n\nThis session is read-only: you can read and search files; you cannot run \
-                 commands, edit files or use the web. Answer from what you read."
-            }
-            Self::Code => {
-                "\n\nYou work in a local git checkout. Edit files and run local commands (build, \
-                 tests). Do not reach the network: no push, fetch, pull, gh, curl or web tools. \
-                 Nucleus pushes and opens the pull request after you finish."
-            }
         }
     }
 }
@@ -337,8 +289,8 @@ pub struct NewTask {
     /// Must be an existing absolute directory.
     pub workdir: Option<PathBuf>,
     pub profile: WorkerProfile,
-    /// The agent profile the worker runs as (ADR-042). Set only by
-    /// in-process producers (the issue pipeline), never from the CLI.
+    /// The agent profile the worker runs as (ADR-042). Never set from the
+    /// CLI.
     pub agent: Option<TaskAgent>,
 
 }
@@ -881,19 +833,6 @@ async fn finish_if(
     Ok(done)
 }
 
-/// Test support for other modules (the issue pipeline): end a task the way
-/// its worker would, without a session.
-#[cfg(test)]
-pub(crate) async fn finish_for_tests(
-    pool: &SqlitePool,
-    id: &str,
-    status: TaskStatus,
-    result: Option<&str>,
-    error: Option<&str>,
-) -> Result<bool> {
-    finish(pool, id, status, result, error).await
-}
-
 /// Stop a task: the transition to `cancelled` happens here, at once and
 /// atomically, for a queued or a running task; then the task's session
 /// windows are killed and the origin is told. A running worker sees the
@@ -1363,9 +1302,7 @@ pub async fn run_worker(
 // ── tasks stopped by an install (ADR-049 C1 fix round M2) ────────────────
 
 /// The `error` of a task whose worker an install stopped (the schema fence
-/// or the install gate refused it); the sweep sets it, and the work
-/// pipeline starts such a task's step again without counting an attempt
-/// or a refusal.
+/// or the install gate refused it); the sweep sets it.
 pub const INTERRUPTED_BY_INSTALL: &str =
     "the worker stopped because an install of a new Nucleus build was in progress or migrated the task database; the step starts again";
 
@@ -1491,14 +1428,11 @@ struct Supervisor {
     last_beat: Instant,
 }
 
+/// The longest run of a program without a window (the skill learner's
+/// automatic edit, `skill_learner::auto_edit`).
 pub(crate) const WINDOWLESS_MAX_HOURS: u32 = 12;
 
 impl Supervisor {
-    fn cap_windowless(&mut self) {
-        self.limit_hours = self.limit_hours.min(WINDOWLESS_MAX_HOURS);
-        self.limit = self.limit.min(Duration::from_secs(u64::from(WINDOWLESS_MAX_HOURS) * 3600));
-    }
-
 
     fn new(cfg: &TasksConfig, task_id: &str, pid: u32) -> Self {
         Self {
@@ -1554,9 +1488,7 @@ fn worker_profile(
         .window_name(format!("task-{}", &task_id[..8.min(task_id.len())]))
         .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
         .env(crate::caller::ENV_TASK_WORKER, task_id.to_string());
-    p.state_root(workspace_root)
-        .extend_disallowed_tools(denied)
-        .code_writes(profile == WorkerProfile::Code)
+    p.state_root(workspace_root).extend_disallowed_tools(denied)
 }
 
 /// What a session start records in the task's row (review C2-08, M3): the
@@ -1619,16 +1551,9 @@ async fn drive_session(
     };
     let profile = worker_profile(settings, workspace_root, &workdir, &task.id, posture);
     let brief = worker_message(task);
+    // A task worker follows its session's window and transcript.
     let runner = profile.spawn_options().runner;
-    if !runner.supports(crate::runner::Operation::Window) {
-        let mut profile = profile.program(windowless_program(settings, workspace_root, runner).await?);
-        if runner == crate::runner::RunnerId::Codex {
-            for (key, value) in crate::runner::codex::extra_env(&settings.agents.codex_env, |key| std::env::var(key).ok())? {
-                profile = profile.env(key, value);
-            }
-        }
-        return drive_windowless(workspace_root, pool, task, sup, profile, &brief).await;
-    }
+    ensure!(runner.supports(crate::runner::Operation::Window), "a task worker needs a runner with a window, not {}", runner.as_str());
     // The runner this session starts with, recorded with the session
     // (review P9-06).
     let (runner, model, profile_recorded) = start_record(&profile);
@@ -1691,43 +1616,12 @@ async fn drive_session(
     result
 }
 
-/// Most characters of a windowless run's result stored as the task's result
-/// (ADR-049 C3); a longer answer is cut at the end with a code-owned note.
-pub const WINDOWLESS_RESULT_MAX_CHARS: usize = 60_000;
-
-/// The record of a windowless run's process group (`<task>.command` under
-/// `memory/logs/tasks/`): the sweep ends the group from it when the worker
-/// died (ADR-049 C3, the P11 rule).
-pub fn run_group_record(workspace_root: &Path, task_id: &str) -> PathBuf {
-    crate::sandbox::command::CommandRecord::path(&workspace_root.join("memory/logs/tasks").join(task_id))
-}
-
 /// End the process group of task `task_id`'s windowless run from the
 /// record in its row (review C3-05): the group only when its leader still
 /// carries the run's marker, and every process with the marker.
 pub async fn end_task_group(pool: &SqlitePool, task_id: &str) -> usize {
     let line: Option<String> = sqlx::query_scalar("SELECT run_group FROM tasks WHERE id = ?1").bind(task_id).fetch_optional(pool).await.ok().flatten().flatten();
     line.as_deref().and_then(crate::sandbox::command::CommandRecord::from_line).map(|r| crate::sandbox::command::end_marked_stored(&r)).unwrap_or(0)
-}
-
-/// The pinned program a windowless runner starts (ADR-049 C3, ruling
-/// D3.1): Codex from its recorded agent pin, or the third runner from
-/// its canonical settings pin. The latter refuses unsupported platforms
-/// before validating the pin.
-pub async fn windowless_program(settings: &Settings, workspace_root: &Path, runner: crate::runner::RunnerId) -> Result<crate::runner::Program> {
-    match runner {
-        crate::runner::RunnerId::Codex => {
-            let learner = crate::skill_learner::open(workspace_root).await?;
-            let p = crate::runner::codex::pinned(&learner, &settings.agents.codex_bin).await;
-            learner.close().await;
-            p
-        }
-        crate::runner::RunnerId::OpenCode => {
-            if let Some(why)=crate::runner::opencode::platform_refusal(std::env::consts::OS) {bail!(why);}
-            crate::runner::opencode::pinned(&settings.agents)
-        }
-        crate::runner::RunnerId::ClaudeCode => bail!("Claude Code has a window"),
-    }
 }
 
 /// A runner process's private folder (`memory/runner-private/<random>`,
@@ -1864,140 +1758,6 @@ pub fn program_dir_refusal(workspace_root: &Path, dir: &Path) -> Option<String> 
         }
     }
     None
-}
-
-
-/// How a windowless run's answer or error becomes the task's outcome
-/// (ADR-049 C3): a limit or login message of the program, from the closed
-/// lists of [`crate::runner::codex::ProgramStop`], is a named reason and
-/// never a result; a result is bounded and stored as text.
-#[cfg(test)]
-pub(crate) fn windowless_result(answer: Result<String>, model: Option<&str>) -> std::result::Result<String, String> {
-    match windowless_outcome(answer, model) {
-        Outcome::Done { text, .. } => Ok(text),
-        Outcome::Failed(why) => Err(why),
-        Outcome::Superseded => Err("task-runner-failed: superseded".into()),
-    }
-}
-
-fn windowless_outcome(answer: Result<String>, model: Option<&str>) -> Outcome {
-    use crate::runner::codex::{says_model_unavailable, CodexRunError, ProgramStop};
-    match answer {
-        // An answer is a result: the program's messages are read only from
-        // a failed run's standard error (review C3-06).
-        Ok(text) => {
-            let n = text.chars().count();
-            let text = if n > WINDOWLESS_RESULT_MAX_CHARS {
-                let cut: String = text.chars().take(WINDOWLESS_RESULT_MAX_CHARS).collect();
-                format!("{cut}\n\n[Nucleus: the result was cut at {WINDOWLESS_RESULT_MAX_CHARS} of {n} characters]")
-            } else {
-                text
-            };
-            Outcome::Done { text }
-        }
-        Err(e) => {
-            let program = e.chain().find_map(|c| c.downcast_ref::<CodexRunError>()).cloned();
-            match program {
-                Some(CodexRunError::Exited { output, .. }) | Some(CodexRunError::NoAnswer { output }) if says_model_unavailable(&output) => {
-                    Outcome::Failed(crate::models::unavailable_text(model))
-                }
-                Some(CodexRunError::Exited { output, .. }) | Some(CodexRunError::NoAnswer { output }) if ProgramStop::of(&output).is_some() => {
-                    Outcome::Failed(ProgramStop::of(&output).map(ProgramStop::reason).unwrap_or_default().to_string())
-                }
-                Some(CodexRunError::TimedOut { secs }) => {
-                    Outcome::Failed(format!("task-runner-time-limit: the run did not end within the task's runtime limit ({secs} s)"))
-                }
-                Some(other) => Outcome::Failed(format!("task-runner-failed: {other}")),
-                None => Outcome::Failed(failure_text(&e)),
-            }
-        }
-    }
-}
-
-/// A task whose recorded runner has no window (ADR-049 C3): the session
-/// starts with the pinned program; the brief goes in as the run's one
-/// prompt (on the program's standard input, never on a command line);
-/// the answer, bounded, is the result. Cancel and the runtime limit stop
-/// the run and end its whole process group (and every process with its
-/// marker); a run ended by the limit records `task-runner-time-limit`.
-/// The heartbeat goes on from the supervisor while the run works.
-async fn drive_windowless(
-    workspace_root: &Path,
-    pool: &SqlitePool,
-    task: &Task,
-    sup: &mut Supervisor,
-    profile: SessionProfile,
-    brief: &str,
-) -> Result<Outcome> {
-    sup.cap_windowless();
-    let (runner_name, model, _) = start_record(&profile);
-    // Inside Nucleus's own command sandbox (review C3-03).
-    let program = profile.spawn_options().program.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| PathBuf::from(crate::runner::codex::DEFAULT_BIN));
-    let workdir = profile.spawn_options().workspace_root.clone();
-    let read_only = !crate::runner::codex::writes_checkout(profile.spawn_options());
-    // A runner this machine cannot start is refused with its code-owned
-    // prefix first (`models::RUNNER_REFUSALS`): the choice is skipped, the
-    // item counts no attempt.
-    let refused = |e: &anyhow::Error| {
-        let text = format!("{e:#}");
-        crate::models::RUNNER_REFUSALS.iter().find_map(|p| text.find(p).map(|i| text[i..].to_string()))
-    };
-    let (rs, private) = match if profile.spawn_options().runner == crate::runner::RunnerId::OpenCode {
-        crate::runner::opencode::sandbox(profile.spawn_options())
-    } else {
-        runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only, true)
-    } {
-        Ok(x) => x,
-        Err(e) => return refused(&e).map(Outcome::Failed).ok_or(e),
-    };
-    let profile = profile.runner_sandbox(rs);
-    let (mut session, _) = match profile.spawn().await {
-        Ok(x) => x,
-        Err(e) => return refused(&e).map(Outcome::Failed).ok_or(e),
-    };
-    let recorded = sqlx::query("UPDATE tasks SET session_id = ?2, runner = ?3, model = ?4, run_group = ?5 WHERE id = ?1")
-        .bind(&task.id)
-        .bind(session.session_id())
-        .bind(runner_name)
-        .bind(&model)
-        .bind(session.run_group().map(|g| g.to_line()))
-        .execute(pool)
-        .await;
-    if let Err(e) = recorded {
-        let _ = session.close().await;
-        return Err(e.into());
-    }
-    add_event(pool, &task.id, "windowless_run", &format!("{runner_name} run started; the brief went in on its standard input")).await?;
-    let max_wait = sup.limit.saturating_sub(sup.started.elapsed()).max(Duration::from_secs(1));
-    let opts = crate::claude_session::AskOptions { max_wait, quiescent_window: Duration::from_secs(0), await_turn_complete: true };
-    let outcome = {
-        let ask = session.ask(brief, opts);
-        tokio::pin!(ask);
-        loop {
-            tokio::select! {
-                r = &mut ask => break windowless_outcome(r, Some(model.as_str())),
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                    if let Some(o) = sup.check(pool).await? {
-                        // Cancel or the runtime limit: the run stops below.
-                        break match o {
-                            Outcome::Failed(why) => Outcome::Failed(format!("task-runner-time-limit: {why}")),
-                            other => other,
-                        };
-                    }
-                }
-            }
-        }
-    };
-    // The run's process and its whole group end, whatever ended it.
-    let _ = session.close().await;
-    end_task_group(pool, &task.id).await;
-    // Only the run's usage lines are kept (review C3-07); the private
-    // folder, with the rest of the program's log, goes.
-    if let Err(e) = crate::usage::codex::keep_usage_lines(&private.0.join(crate::runner::codex::CODEX_HOME_DIR).join("sessions"), &workspace_root.join(crate::usage::codex::RUN_USAGE_DIR)) {
-        tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: keeping the run's usage lines failed");
-    }
-    drop(private);
-    Ok(outcome)
 }
 
 /// A failed task's error text: a failed session start's named reason in
@@ -2919,45 +2679,6 @@ mod tests {
 
     // ── runners without a window (ADR-049 C3) ──
 
-    /// A fake Codex on a pinned test path: records its pid, its arguments,
-    /// its environment and its standard input; starts a child in its group
-    /// (`sleep 60 &`, its pid recorded); sleeps `sleep_s`; writes `answer`
-    /// to the `-o` file; prints `stderr` and exits `code`.
-    fn fake_codex(dir: &Path, answer: &str, stderr: &str, code: i32, sleep_s: u32) -> crate::runner::Program {
-        use std::os::unix::fs::PermissionsExt;
-        let d = dir.display();
-        let path = dir.join("codex");
-        std::fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\necho $$ > \"{d}/pid\"\nprintf '%s\\n' \"$@\" > \"{d}/args\"\nenv > \"{d}/env\"\ncat > \"{d}/stdin\"\n\
-                 sleep 60 &\necho $! > \"{d}/child\"\nout=''\nprev=''\nfor a in \"$@\"; do [ \"$prev\" = '-o' ] && out=\"$a\"; prev=\"$a\"; done\n\
-                 sleep {sleep_s}\nprintf '%s' '{answer}'\nprintf '%s' '{stderr}' >&2\nexit {code}\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let sha256 = crate::agents::trust::hash_file(&path).ok();
-        crate::runner::Program { path, sha256 }
-    }
-
-    fn pid_alive(pid: i32) -> bool {
-        // SAFETY: signal 0 only checks that the process exists.
-        unsafe { libc::kill(pid, 0) == 0 }
-    }
-
-    async fn read_pid(dir: &Path, name: &str) -> i32 {
-        for _ in 0..100 {
-            if let Some(p) = std::fs::read_to_string(dir.join(name)).ok().and_then(|t| t.trim().parse().ok()) {
-                return p;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("no {name} file");
-    }
-
-    /// A claimed code task of the dispatcher with a recorded Codex choice,
-    /// and the profile its worker starts (the fake program pinned).
     /// The operator's switch for windowless runners on macOS (review
     /// C3F-01), in workspace `ws`.
     fn allow_macos_runners(ws: &Path) {
@@ -3197,29 +2918,20 @@ mod tests {
         let (d, pool) = temp_pool().await;
         let t = create(&pool, new_task("default"), &Scope::Operator).await.unwrap();
         assert_eq!((t.profile.as_str(), t.workdir.as_deref()), ("agentic", None));
-        let mut ro = new_task("read-only");
-        ro.workdir = Some(d.path().to_path_buf());
-        ro.profile = WorkerProfile::ReadOnly;
-        let t = create(&pool, ro, &Scope::Operator).await.unwrap();
-        assert_eq!(t.profile, "read-only");
+        let mut with_dir = new_task("with a directory");
+        with_dir.workdir = Some(d.path().to_path_buf());
+        let t = create(&pool, with_dir, &Scope::Operator).await.unwrap();
         assert_eq!(t.workdir.as_deref(), Some(d.path().to_string_lossy().as_ref()));
         for bad in [d.path().join("missing"), PathBuf::from("relative/dir")] {
             let mut t = new_task("bad dir");
             t.workdir = Some(bad);
             assert!(create(&pool, t, &Scope::Operator).await.is_err());
         }
-        // The profiles only add refusals.
         assert!(WorkerProfile::Agentic.disallowed_tools().is_empty());
-        let ro = WorkerProfile::ReadOnly.disallowed_tools();
-        for tool in ["Bash", "Edit", "Write", "WebFetch"] {
-            assert!(ro.contains(&tool.to_string()), "{tool}");
-        }
-        let code = WorkerProfile::Code.disallowed_tools();
-        assert!(code.contains(&"Bash(git push:*)".to_string()) && code.contains(&"WebFetch".to_string()));
-        assert!(!code.contains(&"Bash".to_string()) && !code.contains(&"Edit".to_string()));
-        for p in [WorkerProfile::Agentic, WorkerProfile::ReadOnly, WorkerProfile::Code] {
-            assert_eq!(WorkerProfile::parse(p.as_str()), Some(p));
-        }
+        assert_eq!(WorkerProfile::parse("agentic"), Some(WorkerProfile::Agentic));
+        // Rows of the removed pipeline's workers do not parse.
+        assert_eq!(WorkerProfile::parse("read-only"), None);
+        assert_eq!(WorkerProfile::parse("code"), None);
     }
 
     #[tokio::test]

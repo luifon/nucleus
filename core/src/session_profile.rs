@@ -228,11 +228,6 @@ impl SessionProfile {
         self
     }
 
-    pub(crate) fn code_writes(mut self, enabled: bool) -> Self {
-        self.spawn.code_writes = enabled;
-        self
-    }
-
     /// Add tool patterns on top of the Settings denylist (never replaces it).
     pub fn extend_disallowed_tools(mut self, extra: Vec<String>) -> Self {
         self.spawn.disallowed_tools.extend(extra);
