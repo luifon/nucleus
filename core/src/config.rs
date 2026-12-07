@@ -1653,8 +1653,28 @@ pub struct DashboardConfig {
     /// `[[dashboard.local_pages]]`: folders of the operator's own static
     /// pages that the dashboard shows in a sandboxed frame. The dashboard
     /// checks each entry when it starts; a wrong entry is reported as not
-    /// available and never stops the settings from loading.
+    /// available and never stops the settings from loading. A value that is
+    /// not an array loads as one entry that names the problem.
+    #[serde(deserialize_with = "local_pages_lenient")]
     pub local_pages: Vec<LocalPageEntry>,
+}
+
+/// `dashboard.local_pages` without failing: an array gives one entry per
+/// member ([`LocalPageEntry`] reads each without failing); any other value
+/// gives one entry whose `unknown` says what the value is.
+fn local_pages_lenient<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<LocalPageEntry>, D::Error> {
+    match toml::Value::deserialize(d)? {
+        toml::Value::Array(items) => {
+            items.into_iter().map(|v| LocalPageEntry::deserialize(v).map_err(serde::de::Error::custom)).collect()
+        }
+        other => Ok(vec![LocalPageEntry {
+            unknown: vec![format!(
+                "dashboard.local_pages is a {} and not a list of tables (write each page as [[dashboard.local_pages]])",
+                other.type_str()
+            )],
+            ..Default::default()
+        }]),
+    }
 }
 
 /// One `[[dashboard.local_pages]]` entry as written. A field that is
@@ -2336,6 +2356,35 @@ mod dashboard_config_tests {
         assert_eq!(pages[1].unknown, vec!["unknown key color".to_string(), "slug is not a string".to_string()]);
         let empty: DashboardConfig = toml::from_str("").unwrap();
         assert!(empty.local_pages.is_empty());
+    }
+
+    /// `dashboard.local_pages` that is not an array loads as one entry that
+    /// names the problem, through figment and through the lenient load.
+    #[test]
+    fn a_local_pages_value_that_is_not_an_array_still_loads() {
+        use figment::providers::Format;
+        #[derive(Deserialize)]
+        struct T {
+            dashboard: DashboardConfig,
+        }
+        for (value, kind) in [("\"x\"", "string"), ("5", "integer"), ("{ slug = \"a\" }", "table"), ("true", "boolean")] {
+            let text = format!("[dashboard]\nlocal_pages = {value}\n");
+            let t: T = figment::Figment::new().merge(figment::providers::Toml::string(&text)).extract().unwrap();
+            let pages = t.dashboard.local_pages;
+            assert_eq!(pages.len(), 1, "{value}");
+            assert_eq!(pages[0].slug, None);
+            assert!(pages[0].unknown[0].contains(&format!("is a {kind} and not a list of tables")), "{:?}", pages[0].unknown);
+            let (t, ignored): (T, Vec<String>) = extract_ignoring_unknown(&text, None).unwrap();
+            assert!(ignored.is_empty());
+            assert_eq!(t.dashboard.local_pages.len(), 1);
+        }
+        // An array of mixed members: each one loads.
+        let text = "[dashboard]\nlocal_pages = [5, \"x\", { slug = \"a\", title = \"A\", dir = \"/x\" }]\n";
+        let t: T = figment::Figment::new().merge(figment::providers::Toml::string(text)).extract().unwrap();
+        let pages = t.dashboard.local_pages;
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].unknown, vec!["the entry is not a table".to_string()]);
+        assert_eq!(pages[2].slug.as_deref(), Some("a"));
     }
 }
 

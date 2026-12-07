@@ -285,10 +285,14 @@ fn check_dir(dir: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-/// Check every entry. A wrong entry is kept, not available, with the reason;
-/// a later entry with the slug of an earlier one is not available.
+/// Check every entry. A wrong entry is kept, not available, with the reason.
+/// One rule for duplicates: the first entry that passes every check takes
+/// its slug and its folder; a later entry with that slug, or with a folder
+/// that is the same as, inside or around a taken folder, is not available.
+/// An entry that fails a check takes nothing, so it cannot hide a later
+/// valid entry with its slug.
 pub fn check(entries: &[LocalPageEntry]) -> Vec<LocalPage> {
-    let mut seen = std::collections::HashSet::new();
+    let mut taken: Vec<(String, PathBuf)> = Vec::new();
     entries
         .iter()
         .map(|e| {
@@ -303,10 +307,17 @@ pub fn check(entries: &[LocalPageEntry]) -> Vec<LocalPage> {
                 };
                 check_slug(s)?;
                 check_title(t)?;
-                if !seen.insert(s.clone()) {
+                let dir = check_dir(d)?;
+                if taken.iter().any(|(other, _)| other == s) {
                     return Err(format!("slug {s:?} is used by an earlier entry"));
                 }
-                check_dir(d)
+                if let Some((other, _)) = taken.iter().find(|(_, o)| o.starts_with(&dir) || dir.starts_with(o)) {
+                    return Err(format!(
+                        "dir {d:?} overlaps the folder of the earlier page {other:?} (the same folder, or one inside the other)"
+                    ));
+                }
+                taken.push((s.clone(), dir.clone()));
+                Ok(dir)
             })();
             LocalPage { slug, title, dir }
         })
@@ -331,7 +342,8 @@ impl LocalPagesState {
     }
 
     fn available(&self, slug: &str) -> Option<&FsPath> {
-        self.pages.iter().find(|p| p.slug == slug).and_then(|p| p.dir.as_deref().ok())
+        // At most one entry per slug is available (`check`).
+        self.pages.iter().find_map(|p| if p.slug == slug { p.dir.as_deref().ok() } else { None })
     }
 }
 
@@ -534,6 +546,100 @@ mod tests {
         // The 40-character title is accepted (characters, not bytes).
         let ok40 = check(&[entry("t", &"é".repeat(40), &g)]);
         assert!(ok40[0].dir.is_ok());
+    }
+
+    /// Duplicates: the first entry that passes every check wins; a wrong
+    /// earlier entry with the same slug does not hide a later valid one,
+    /// in the check and at the file route.
+    #[tokio::test]
+    async fn the_first_valid_entry_wins_a_slug() {
+        let t = tempfile::tempdir().unwrap();
+        let a = page_dir(t.path(), "a");
+        let b = page_dir(t.path(), "b");
+        std::fs::write(b.join("index.html"), "from b").unwrap();
+        let entries = [
+            entry("dup", "Dup", "relative"),
+            LocalPageEntry { unknown: vec!["unknown key x".into()], ..entry("dup", "Dup", &a.to_string_lossy()) },
+            entry("dup", "Dup", &b.to_string_lossy()),
+            entry("dup", "Dup", &a.to_string_lossy()),
+        ];
+        let pages = check(&entries);
+        assert!(reason(&pages[0]).contains("absolute path"));
+        assert!(reason(&pages[1]).contains("unknown key x"));
+        assert_eq!(pages[2].dir, Ok(b.clone()));
+        assert!(reason(&pages[3]).contains("earlier entry"), "{:?}", pages[3].dir);
+        let grants = Arc::new(Grants::new(GRANT_LIFETIME).unwrap());
+        let state = Arc::new(LocalPagesState::load(&entries, grants));
+        let app = mounted(state.clone(), Arc::new(OperatorGate::open_for_tests()));
+        let u = format!("{FILES_PREFIX}/dup/{}/index.html", state.grants.issue(FILES_PREFIX, "dup"));
+        let (status, _, body) = get(&app, &u).await;
+        assert_eq!((status, body.as_slice()), (StatusCode::OK, b"from b".as_slice()));
+        let (_, _, body) = get(&app, LIST_PATH).await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let available: Vec<bool> = v.as_array().unwrap().iter().map(|p| p["available"].as_bool().unwrap()).collect();
+        assert_eq!(available, [false, false, true, false]);
+    }
+
+    /// A folder equal to, inside or around the folder of an earlier
+    /// available page is refused, so a grant for one page cannot read
+    /// another page's files.
+    #[test]
+    fn overlapping_folders_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let outer = page_dir(t.path(), "outer");
+        let inner = page_dir(&outer, "inner");
+        let side = page_dir(t.path(), "side");
+        let deeper = page_dir(&side, "deeper");
+        let s = |p: &PathBuf| p.to_string_lossy().to_string();
+        // The same folder through a symlink is the same folder.
+        std::os::unix::fs::symlink(&outer, t.path().join("outer-link")).unwrap();
+        let pages = check(&[
+            entry("outer", "O", &s(&outer)),
+            entry("same", "S", &s(&t.path().join("outer-link"))),
+            entry("inner", "I", &s(&inner)),
+            entry("deeper", "D", &s(&deeper)),
+            entry("side", "S", &s(&side)),
+        ]);
+        assert!(pages[0].dir.is_ok());
+        for i in [1, 2, 4] {
+            assert!(reason(&pages[i]).contains("overlaps the folder of the earlier page"), "{:?}", pages[i]);
+        }
+        assert!(pages[3].dir.is_ok());
+    }
+
+    /// An index.html that is a symlink out of the folder (or to a dotfile,
+    /// or to a folder) is refused at the check, as the file route would
+    /// refuse it; a symlink to a file inside is accepted.
+    #[test]
+    fn an_index_that_the_file_route_would_refuse_is_not_available() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("outside.html"), "x").unwrap();
+        let mk = |name: &str| {
+            let d = t.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            d.canonicalize().unwrap()
+        };
+        let out = mk("out");
+        std::os::unix::fs::symlink(t.path().join("outside.html"), out.join("index.html")).unwrap();
+        let dot = mk("dot");
+        std::fs::write(dot.join(".real.html"), "x").unwrap();
+        std::os::unix::fs::symlink(dot.join(".real.html"), dot.join("index.html")).unwrap();
+        let folder = mk("folder");
+        std::fs::create_dir_all(folder.join("index.html")).unwrap();
+        let inside = mk("inside");
+        std::fs::write(inside.join("real.html"), "x").unwrap();
+        std::os::unix::fs::symlink("real.html", inside.join("index.html")).unwrap();
+        let s = |p: &PathBuf| p.to_string_lossy().to_string();
+        let pages = check(&[
+            entry("out", "O", &s(&out)),
+            entry("dot", "D", &s(&dot)),
+            entry("folder", "F", &s(&folder)),
+            entry("inside", "I", &s(&inside)),
+        ]);
+        for p in &pages[..3] {
+            assert!(reason(p).contains("no index.html"), "{p:?}");
+        }
+        assert_eq!(pages[3].dir, Ok(inside));
     }
 
     struct Fixture {

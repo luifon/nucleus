@@ -28,17 +28,26 @@ dir = "/absolute/path/to/a/folder/with/index.html"
 
 `nucleus_core::config::LocalPageEntry` reads each entry without failing: a
 missing field, a field that is not a string, an unknown key or an entry that
-is not a table is recorded, and the settings load. The dashboard checks every
-entry when it starts (`handlers::local_pages::check`):
+is not a table is recorded, and the settings load. A `local_pages` value
+that is not an array (`local_pages = "x"`, a single inline table) loads as
+one entry that names the problem. The dashboard checks every entry when it
+starts (`handlers::local_pages::check`):
 
-- `slug`: 1 to 32 characters of `a-z`, `0-9` and `-`; unique (a later entry
-  with the same slug is not available); not in `RESERVED_SLUGS`, the routes
-  the dashboard already uses. A web test checks that every page of the web
-  app is in that list.
+- `slug`: 1 to 32 characters of `a-z`, `0-9` and `-`; not in
+  `RESERVED_SLUGS`, the routes the dashboard already uses. A web test checks
+  that every page of the web app is in that list.
 - `title`: 1 to 40 characters, not only spaces, no control characters.
-- `dir`: an absolute path to a directory that holds a regular `index.html`.
-  It is resolved once (symlinks included); files are served from the
-  resolved folder.
+- `dir`: an absolute path to a directory with an `index.html` that the file
+  route would serve (checked with the file route's own routine, below: a
+  symlink `index.html` that leaves the folder or reaches a dotfile is
+  refused). It is resolved once (symlinks included); files are served from
+  the resolved folder.
+- Duplicates, one rule: the first entry that passes every other check takes
+  its slug and its folder. A later entry with that slug, or with a folder
+  that is the same as, inside or around a taken folder, is not available.
+  An entry that fails a check takes nothing, so it cannot hide a later
+  valid entry with the same slug. Without the folder rule, a grant for the
+  outer page could read the inner page's files.
 
 A wrong entry is logged once and listed as not available with the reason. It
 never stops the dashboard. The list checks again, at each request, that
