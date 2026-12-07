@@ -14,6 +14,7 @@ members = [
     "chores/deploy",
     "nucleus-dashboard/api",
     "nucleus",
+    "needs-me",
     "tools/hooks/delete-guard",
 ]
 

@@ -3,7 +3,6 @@
 use anyhow::Result;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::path::Path;
-use std::str::FromStr;
 
 /// Check the restore gate and the schema fence before opening a workspace database.
 pub async fn admit(path: &Path) -> Result<()> {
@@ -65,11 +64,26 @@ async fn open_with_permissions(path: &Path, private: bool) -> Result<SqlitePool>
         }
         match file.open(path) {
             Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // An existing private database outside memory/ gets the
+                // same mode as a new one, whatever created it.
+                #[cfg(unix)]
+                if crate::restore_gate::root_of_db(path).is_none() {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let meta = std::fs::metadata(path)?;
+                    // SAFETY: geteuid has no preconditions.
+                    if meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 != 0 {
+                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                    }
+                }
+            }
             Err(err) => return Err(err.into()),
         }
     }
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
+    // The path is passed as a file name, not through SQLite's URL parser,
+    // so `%20` or `?` in a name selects that literal file.
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
@@ -90,8 +104,23 @@ async fn open_with_permissions(path: &Path, private: bool) -> Result<SqlitePool>
 /// same user work; busy_timeout absorbs the owner's writes.
 pub async fn open_read_only(path: &Path) -> Result<SqlitePool> {
     admit(path).await?;
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
         .read_only(true)
         .busy_timeout(std::time::Duration::from_secs(5));
     Ok(gated(path).connect_with(opts).await?)
+}
+
+/// Open a published copy of a database that another program replaces by
+/// rename: read-only and immutable, so SQLite creates no `-wal`, `-shm` or
+/// journal file next to it and writes nothing into its folder. Errors if
+/// the file is missing.
+pub async fn open_immutable(path: &Path) -> Result<SqlitePool> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true)
+        .immutable(true);
+    Ok(SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?)
 }

@@ -2098,6 +2098,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nucleus-needs-me"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "nucleus-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "num-bigint-dig"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

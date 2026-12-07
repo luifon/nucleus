@@ -1,0 +1,374 @@
+//! Dated copies of the homelab ledger and their restore (ADR-051, "One
+//! list on the homelab").
+//!
+//! The homelab job writes a consistent copy (`VACUUM INTO`) into
+//! `backups/` next to the database every hour, and keeps the newest hourly
+//! copies and the newest copy of each of the newest days.
+//! `needs-me restore --from <copy>` replaces the ledger's rows with the
+//! copy's rows; `--dry-run` only checks and compares.
+use super::pending::{private_dir, sync_dir};
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const PREFIX: &str = "attention-";
+const PRE_RESTORE: &str = "attention-pre-restore-";
+const TIME_FORMAT: &str = "%Y%m%dT%H%M%SZ";
+
+/// `backups/` next to the database file.
+pub fn backup_dir(db_path: &Path) -> PathBuf {
+    db_path.parent().map(|p| p.join("backups")).unwrap_or_else(|| PathBuf::from("backups"))
+}
+
+/// The lock file the homelab job holds while it runs, next to the database.
+pub fn job_lock_path(db_path: &Path) -> PathBuf {
+    let name = db_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    db_path.with_file_name(format!(".{name}.job.lock"))
+}
+
+/// An exclusive lock on the job lock file, held until dropped.
+pub struct JobLock(#[allow(dead_code)] std::fs::File);
+
+/// Take the job lock without waiting; `Ok(None)` when another process (the
+/// running job, or a restore) holds it.
+pub fn try_job_lock(db_path: &Path) -> Result<Option<JobLock>> {
+    let path = job_lock_path(db_path);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).with_context(|| format!("opening {}", path.display()))?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(JobLock(file))),
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(None),
+        Err(e) => Err(std::io::Error::from(e)).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
+/// The time of a scheduled copy from its name, or `None` for other files
+/// (temporary files, copies made before a restore).
+fn copy_time(name: &str) -> Option<DateTime<Utc>> {
+    if name.starts_with(PRE_RESTORE) {
+        return None;
+    }
+    let stamp = name.strip_prefix(PREFIX)?.strip_suffix(".db")?;
+    NaiveDateTime::parse_from_str(stamp, TIME_FORMAT).ok().map(|t| t.and_utc())
+}
+
+/// Scheduled copies in `dir`, newest first.
+pub fn copies(dir: &Path) -> Result<Vec<(DateTime<Utc>, PathBuf)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if let Some(time) = entry.file_name().to_str().and_then(copy_time) {
+            found.push((time, entry.path()));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(found)
+}
+
+/// Write a consistent copy of the ledger as `<dir>/<prefix><time>.db`
+/// (mode 0600, synced to disk before it gets its name).
+async fn write_copy(db: &SqlitePool, dir: &Path, prefix: &str, now: DateTime<Utc>) -> Result<PathBuf> {
+    private_dir(dir)?;
+    // A copy before a restore carries microseconds, so two restores in one
+    // second keep both copies.
+    let stamp = if prefix == PRE_RESTORE { now.format("%Y%m%dT%H%M%S%6fZ") } else { now.format(TIME_FORMAT) };
+    let target = dir.join(format!("{prefix}{stamp}.db"));
+    ensure!(!target.exists(), "{} exists already", target.display());
+    let temp = dir.join(format!(".{prefix}{}.tmp", std::process::id()));
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let temp_text = temp.to_str().context("the backup folder's path must be UTF-8")?;
+    sqlx::query("VACUUM INTO ?").bind(temp_text).execute(db).await.context("copying the ledger")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::File::open(&temp)?.sync_all()?;
+    std::fs::rename(&temp, &target)?;
+    sync_dir(dir)?;
+    Ok(target)
+}
+
+/// Write the scheduled copy for `now`.
+pub async fn write_backup(db: &SqlitePool, dir: &Path, now: DateTime<Utc>) -> Result<PathBuf> {
+    write_copy(db, dir, PREFIX, now).await
+}
+
+/// Whether a scheduled copy is due: no copy was made in the last `every`.
+/// A copy dated in the future (the clock was set back) does not count, so
+/// it cannot stop new copies.
+pub fn due(dir: &Path, now: DateTime<Utc>, every: TimeDelta) -> Result<bool> {
+    Ok(!copies(dir)?.iter().any(|(time, _)| *time <= now && now - *time < every))
+}
+
+/// Delete scheduled copies beyond the newest `hourly_keep` copies and the
+/// newest copy of each of the newest `daily_keep` days (UTC). Copies made
+/// before a restore are kept. Returns the deleted paths.
+pub fn prune(dir: &Path, hourly_keep: usize, daily_keep: usize) -> Result<Vec<PathBuf>> {
+    let all = copies(dir)?;
+    let mut keep: std::collections::HashSet<PathBuf> =
+        all.iter().take(hourly_keep).map(|(_, p)| p.clone()).collect();
+    let mut days: BTreeMap<chrono::NaiveDate, &PathBuf> = BTreeMap::new();
+    for (time, path) in &all {
+        // Newest first, so the first copy seen for a day is its newest.
+        days.entry(time.date_naive()).or_insert(path);
+    }
+    for (_, path) in days.iter().rev().take(daily_keep) {
+        keep.insert((*path).clone());
+    }
+    let mut deleted = Vec::new();
+    for (_, path) in all {
+        if !keep.contains(&path) {
+            std::fs::remove_file(&path).with_context(|| format!("deleting the old copy {}", path.display()))?;
+            deleted.push(path);
+        }
+    }
+    if !deleted.is_empty() {
+        sync_dir(dir)?;
+    }
+    Ok(deleted)
+}
+
+/// Every table and its columns (`name type notnull default pk`), and the
+/// foreign keys, for the schema comparison.
+async fn schema(db: &SqlitePool) -> Result<BTreeMap<String, Vec<String>>> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut out = BTreeMap::new();
+    for table in tables {
+        let mut lines: Vec<String> = sqlx::query_as::<_, (String, String, i64, Option<String>, i64)>(
+            "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_xinfo(?) ORDER BY cid",
+        )
+        .bind(&table)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .map(|(name, ty, notnull, default, pk)| format!("column {name} {ty} {notnull} {} {pk}", default.unwrap_or_default()))
+        .collect();
+        let keys: Vec<(String, String, String)> =
+            sqlx::query_as(r#"SELECT "table", "from", "to" FROM pragma_foreign_key_list(?) ORDER BY id, seq"#)
+                .bind(&table)
+                .fetch_all(db)
+                .await?;
+        lines.extend(keys.into_iter().map(|(to, from, col)| format!("foreign key {from} -> {to}({col})")));
+        out.insert(table, lines);
+    }
+    Ok(out)
+}
+
+/// Tables whose rows a restore replaces: every table except the migration
+/// record.
+async fn data_tables(db: &SqlitePool) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
+           AND name <> 'schema_migrations' ORDER BY name",
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+async fn counts(db: &SqlitePool) -> Result<BTreeMap<String, i64>> {
+    let mut found = BTreeMap::new();
+    for table in data_tables(db).await? {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM \"{}\"", table.replace('"', "\"\"")))
+            .fetch_one(db)
+            .await?;
+        found.insert(table, count);
+    }
+    Ok(found)
+}
+
+async fn open_items(db: &SqlitePool) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM attention_items WHERE owner='operator' AND status NOT IN ('completed','cancelled')",
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+#[derive(Serialize, Debug)]
+pub struct RestoreReport {
+    pub from: String,
+    pub dry_run: bool,
+    /// Row counts per table: the ledger now, and the copy.
+    pub current: BTreeMap<String, i64>,
+    pub copy: BTreeMap<String, i64>,
+    /// Open tasks in each (what the list shows).
+    pub current_open_items: i64,
+    pub copy_open_items: i64,
+    /// The copy of the state before the restore (not written in a dry run).
+    pub saved_before_restore: Option<String>,
+    pub restored: bool,
+}
+
+/// Check the copy at `path` against the ledger: SQLite's integrity and
+/// foreign-key checks, and the same tables with the same columns and
+/// foreign keys (which also means the same schema version's shape).
+async fn check_copy(db: &SqlitePool, path: &Path) -> Result<(BTreeMap<String, i64>, i64)> {
+    let copy = crate::db::open_immutable(path)
+        .await
+        .with_context(|| format!("opening the copy {}", path.display()))?;
+    let checked = async {
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&copy).await?;
+        ensure!(integrity == "ok", "the copy fails SQLite's integrity check: {integrity}");
+        let broken: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(&copy)
+            .await?;
+        ensure!(broken.is_empty(), "the copy has rows whose foreign key has no parent in {:?}", broken);
+        let (ours, theirs) = (schema(db).await?, schema(&copy).await?);
+        if ours != theirs {
+            let mut differences = Vec::new();
+            for table in ours.keys().chain(theirs.keys()).collect::<std::collections::BTreeSet<_>>() {
+                match (ours.get(table), theirs.get(table)) {
+                    (Some(_), None) => differences.push(format!("{table}: missing in the copy")),
+                    (None, Some(_)) => differences.push(format!("{table}: only in the copy")),
+                    (Some(a), Some(b)) if a != b => differences.push(format!("{table}: the ledger has {a:?}, the copy {b:?}")),
+                    _ => {}
+                }
+            }
+            bail!("the copy's schema differs from the ledger's: {}", differences.join("; "));
+        }
+        let versions = |db: &SqlitePool| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT version FROM schema_migrations ORDER BY version")
+                    .fetch_all(&db)
+                    .await
+            }
+        };
+        let (ours, theirs) = (versions(db).await?, versions(&copy).await?);
+        ensure!(ours == theirs, "the copy has the migration versions {theirs:?}, the ledger {ours:?}");
+        Ok::<_, anyhow::Error>((counts(&copy).await?, open_items(&copy).await?))
+    }
+    .await;
+    copy.close().await;
+    checked
+}
+
+/// Replace the ledger's rows with those of the copy `from`.
+///
+/// The copy is first copied to a private file in `backups`, and only that
+/// file is checked and read, so the named file cannot change between the
+/// check and the restore. Refused while the homelab job holds its lock
+/// (unless `while_job_runs`); the lock is held during the restore, so the
+/// job cannot start in the middle. The restore takes the ledger's write
+/// lock first, then saves the current state as
+/// `<backups>/attention-pre-restore-<time>.db` from another connection
+/// (readers are not blocked by the write lock), then replaces every table's
+/// rows and commits: a write by another program waits for the lock and
+/// lands after the restore, never between the saved copy and the restore.
+pub async fn restore(
+    db: &SqlitePool,
+    db_path: &Path,
+    from: &Path,
+    backups: &Path,
+    dry_run: bool,
+    while_job_runs: bool,
+) -> Result<RestoreReport> {
+    ensure!(from.is_file(), "no copy at {}", from.display());
+    let lock = try_job_lock(db_path)?;
+    if lock.is_none() && !while_job_runs {
+        bail!(
+            "the homelab job is running (it holds {}); stop it first, or pass --while-job-runs",
+            job_lock_path(db_path).display()
+        );
+    }
+    private_dir(backups)?;
+    let staged = backups.join(format!(".restore-source-{}.db", std::process::id()));
+    std::fs::copy(from, &staged).with_context(|| format!("copying {}", from.display()))?;
+    let result = restore_staged(db, from, &staged, backups, dry_run).await;
+    let _ = std::fs::remove_file(&staged);
+    drop(lock);
+    result
+}
+
+async fn restore_staged(db: &SqlitePool, from: &Path, staged: &Path, backups: &Path, dry_run: bool) -> Result<RestoreReport> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let (copy_counts, copy_open_items) = check_copy(db, staged).await?;
+    let mut report = RestoreReport {
+        from: from.display().to_string(),
+        dry_run,
+        current: counts(db).await?,
+        copy: copy_counts,
+        current_open_items: open_items(db).await?,
+        copy_open_items,
+        saved_before_restore: None,
+        restored: false,
+    };
+    if dry_run {
+        return Ok(report);
+    }
+    let path = staged.to_str().context("the backup folder's path must be UTF-8")?;
+    let mut conn = db.acquire().await?;
+    sqlx::query("ATTACH DATABASE ? AS restore_source").bind(path).execute(&mut *conn).await?;
+    let result = async {
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let copied = async {
+            let saved = write_copy(db, backups, PRE_RESTORE, Utc::now()).await?;
+            sqlx::query("PRAGMA defer_foreign_keys = ON").execute(&mut *conn).await?;
+            for table in data_tables(db).await? {
+                let quoted = table.replace('"', "\"\"");
+                let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                    .bind(&table)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                let list = columns.iter().map(|c| format!("\"{}\"", c.replace('"', "\"\""))).collect::<Vec<_>>().join(",");
+                sqlx::query(&format!("DELETE FROM main.\"{quoted}\"")).execute(&mut *conn).await?;
+                sqlx::query(&format!(
+                    "INSERT INTO main.\"{quoted}\" ({list}) SELECT {list} FROM restore_source.\"{quoted}\""
+                ))
+                .execute(&mut *conn)
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(saved)
+        }
+        .await;
+        match copied {
+            Ok(saved) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(saved)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    }
+    .await;
+    let detached = sqlx::query("DETACH DATABASE restore_source").execute(&mut *conn).await;
+    drop(conn);
+    let saved = result?;
+    report.saved_before_restore = Some(saved.display().to_string());
+    if let Err(e) = detached {
+        bail!("the restore is committed, but detaching the copy failed: {e}");
+    }
+    report.current = counts(db).await?;
+    report.current_open_items = open_items(db).await?;
+    report.restored = true;
+    Ok(report)
+}

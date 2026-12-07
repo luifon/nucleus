@@ -1,0 +1,22 @@
+[package]
+name = "nucleus-needs-me"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The operator's list on the machine that holds it, without a Nucleus workspace (ADR-051)"
+
+[[bin]]
+name = "needs-me"
+path = "src/main.rs"
+
+[dependencies]
+nucleus-core = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+chrono = { workspace = true }
+tempfile = "3"

@@ -1,6 +1,10 @@
 //! Operator actions surfaced by the vault home and other local clients.
+pub mod backup;
 pub mod holidays;
+pub mod pending;
+pub mod remote;
 pub mod series;
+pub mod snapshot;
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -108,8 +112,67 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema {
             name: "per-field attention edit times",
             step: crate::migrate::Step::Rust(item_field_times),
         },
+        crate::migrate::Migration {
+            version: 6,
+            name: "applied changes, pending files and problems",
+            step: crate::migrate::Step::Rust(homelab_tables),
+        },
     ],
 };
+
+/// Tables of the ledger on the homelab (ADR-051, "One list on the
+/// homelab"). `applied_changes`: the change id of every add that came with
+/// one (an add over SSH or a pending file) and the task it filed, written in
+/// the add's own transaction, so the same change applied twice files one
+/// task. `pending_seen`: when the homelab first saw each pending file.
+/// `problems`: failed and long-waiting pending files for the agents to
+/// report. `attention_items.requested_at`: when the add was requested (the
+/// requesting machine's time), for the window that joins repeated adds.
+const HOMELAB_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS applied_changes (
+    change_id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES attention_items(id),
+    applied_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_seen (
+    name TEXT PRIMARY KEY,
+    first_seen_at TEXT NOT NULL,
+    reported INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS problems (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    reported_at TEXT,
+    UNIQUE(kind, subject)
+);
+";
+
+fn homelab_tables(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        for statement in HOMELAB_SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query(statement).execute(&mut *tx).await?;
+            let table = statement
+                .trim_start_matches("CREATE TABLE IF NOT EXISTS ")
+                .split_whitespace()
+                .next()
+                .context("missing table name")?;
+            crate::migrate::require_table_definition(&mut tx, table, statement).await?;
+        }
+        add_item_column(
+            &mut tx,
+            "requested_at",
+            "ALTER TABLE attention_items ADD COLUMN requested_at TEXT",
+            ("TEXT", 0, None, 0),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    })
+}
 
 fn series_v2(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
     Box::pin(async move {
@@ -224,7 +287,7 @@ fn item_field_times(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<
     })
 }
 
-#[derive(FromRow, Serialize, Deserialize, ts_rs::TS)]
+#[derive(FromRow, Serialize, Deserialize, Debug, Clone, ts_rs::TS)]
 #[ts(export, rename = "AttentionItem")]
 pub struct Item {
     pub id: String,
@@ -259,13 +322,13 @@ pub struct Item {
     pub holiday: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Listing {
     pub categories: Vec<String>,
     pub items: Vec<Item>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NewItem {
     pub category: String,
@@ -306,9 +369,11 @@ pub struct Edit {
 impl Edit {
     pub fn parse(fields: &Value) -> Result<Self> {
         for field in ["id", "source", "source_key", "created_at"] {
-            ensure!(fields.get(field).is_none(), "{field} cannot be edited");
+            if fields.get(field).is_some() {
+                return Err(Refused(format!("{field} cannot be edited")).into());
+            }
         }
-        Ok(serde_json::from_value(fields.clone())?)
+        serde_json::from_value(fields.clone()).map_err(|e| Refused(e.to_string()).into())
     }
 }
 
@@ -341,15 +406,62 @@ pub(crate) async fn open_at(path: &Path) -> Result<SqlitePool> {
     Ok(pool)
 }
 
+/// Open the ledger at a literal file path outside a Nucleus workspace (the
+/// homelab program). A missing file is created only with `create`, so a
+/// mistyped path is an error, not a new empty list. An existing file gets
+/// mode 0600. A file written by a newer program is refused before anything
+/// is written.
+pub async fn open_file(path: &Path, create: bool) -> Result<SqlitePool> {
+    ensure!(
+        path.parent().and_then(Path::file_name).is_none_or(|name| name != "memory"),
+        "keep the homelab ledger in a folder that is not named memory: {}",
+        path.display()
+    );
+    if !create && !path.try_exists()? {
+        bail!(
+            "there is no ledger at {}; check the path, or create it with `needs-me init`",
+            path.display()
+        );
+    }
+    crate::migrate::fence_file_as(path, &SCHEMA).await?;
+    let pool = crate::db::open_private(path).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
+    Ok(pool)
+}
+
 fn timestamp() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+/// The request breaks the ledger's rules (an empty title, a bad date, an
+/// unknown status). The homelab program answers it as a refusal of the
+/// input, which is the only answer that lets the Mac delete the copy of an
+/// add it kept (ADR-051, "One list on the homelab").
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Refused(pub String);
+
+/// The add names a category the ledger does not have.
+#[derive(Debug, thiserror::Error)]
+#[error("category not found: {0}")]
+pub struct UnknownCategory(pub String);
+
+/// True when `error` is the ledger refusing the request itself, as opposed
+/// to a busy database, a missing file or another failure of the machine.
+pub fn is_refusal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<Refused>()
+            || cause.is::<UnknownCategory>()
+            || cause.is::<FilingConflict>()
+            || cause.is::<Conflict>()
+            || matches!(cause.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::RowNotFound))
+    })
+}
+
 fn required(value: &str, field: &str, max: usize) -> Result<()> {
-    ensure!(
-        !value.trim().is_empty() && value.len() <= max && !value.contains('\0'),
-        "{field} must contain 1 to {max} bytes"
-    );
+    if value.trim().is_empty() || value.len() > max || value.contains('\0') {
+        return Err(Refused(format!("{field} must contain 1 to {max} bytes")).into());
+    }
     Ok(())
 }
 
@@ -393,7 +505,7 @@ fn date(value: Option<&str>) -> Result<Option<String>> {
         .map(|value| match AttentionDate::parse(value) {
             Some(AttentionDate::Day(day)) => Ok(day.to_string()),
             Some(AttentionDate::Instant(instant)) => Ok(instant.to_rfc3339()),
-            _ => bail!("use YYYY-MM-DD or an RFC 3339 timestamp"),
+            _ => Err(Refused("use YYYY-MM-DD or an RFC 3339 timestamp".into()).into()),
         })
         .transpose()
 }
@@ -440,7 +552,7 @@ pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
     Ok(Listing { categories, items })
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 #[ts(export)]
 pub struct AttentionHistory {
     #[ts(type = "unknown")]
@@ -448,7 +560,7 @@ pub struct AttentionHistory {
     pub events: Vec<AttentionEvent>,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 #[ts(export)]
 pub struct AttentionEvent {
     pub id: String,
@@ -490,97 +602,206 @@ pub async fn history(db: &SqlitePool, id: &str) -> Result<AttentionHistory> {
 }
 
 async fn canonical_category(conn: &mut sqlx::SqliteConnection, name: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT name FROM categories WHERE name = ?")
+    sqlx::query_scalar::<_, String>("SELECT name FROM categories WHERE name = ?")
         .bind(name)
-        .fetch_one(conn)
-        .await
-        .context("category not found")
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| UnknownCategory(name.to_owned()).into())
 }
 
 const TITLE_MAX_BYTES: usize = 300;
 
-pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
+/// An add without a source key joins an open task with the same source and
+/// the same details whose add was requested within this time before or
+/// after it (a rolling window, so two requests a few seconds apart always
+/// match, whatever the hour). It catches an add repeated by hand after its
+/// answer was lost. Two tasks with the same details within this time need
+/// different text or a source key.
+pub const REPEAT_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+
+/// The checked fields of an add, before any database work.
+pub struct CheckedNew {
+    input: NewItem,
+    due_at: Option<String>,
+    planned_at: Option<String>,
+    urgent: bool,
+}
+
+impl CheckedNew {
+    pub fn input(&self) -> &NewItem {
+        &self.input
+    }
+}
+
+/// Check an add's fields without the ledger: every rule except the
+/// category, which only the ledger knows. The Mac runs this before it keeps
+/// an add, so a pending file never holds input the homelab would refuse.
+pub fn check_new(input: NewItem) -> Result<CheckedNew> {
     required(&input.title, "title", TITLE_MAX_BYTES)?;
     required(&input.source, "source", 120)?;
+    required(&input.category, "category", 80)?;
     if let Some(key) = &input.source_key {
         required(key, "source key", 500)?;
     }
     let due_at = date(input.due_at.as_deref())?;
     let planned_at = date(input.planned_at.as_deref())?;
     let urgent = input.urgent == Some(true);
-    let id = uuid::Uuid::new_v4().to_string();
+    Ok(CheckedNew { input, due_at, planned_at, urgent })
+}
+
+fn micros(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+pub async fn add(db: &SqlitePool, input: NewItem) -> Result<Item> {
+    add_with(db, input, None, Utc::now()).await
+}
+
+/// File a task. `change_id`, when given, is recorded with the task in the
+/// same transaction; the same id given again returns that task and changes
+/// nothing. `requested_at` is when the add was requested (for an add kept
+/// on another machine, that machine's time when it was kept); it places the
+/// add in the [`REPEAT_WINDOW`].
+pub async fn add_with(
+    db: &SqlitePool,
+    input: NewItem,
+    change_id: Option<&str>,
+    requested_at: DateTime<Utc>,
+) -> Result<Item> {
+    let CheckedNew { input, due_at, planned_at, urgent } = check_new(input)?;
+    if let Some(change) = change_id {
+        required(change, "change id", 100)?;
+    }
     let now = timestamp();
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(change) = change_id {
+        let applied: Option<String> =
+            sqlx::query_scalar("SELECT item_id FROM applied_changes WHERE change_id = ?")
+                .bind(change)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(item_id) = applied {
+            let item = sqlx::query_as::<_, Item>("SELECT * FROM attention_items WHERE id = ?")
+                .bind(item_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(item);
+        }
+    }
     let category = canonical_category(&mut tx, &input.category).await?;
     let filing = serde_json::json!({
         "title": input.title.trim(), "category": category, "description": input.description,
         "source_url": input.source_url, "due_at": due_at, "planned_at": planned_at, "urgent": urgent,
     });
-    let item = sqlx::query_as::<_, Item>(
-        "INSERT INTO attention_items
-         (id,category,title,description,source,source_key,source_url,status,owner,priority,due_at,planned_at,created_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,'open','operator',?,?,?,?,?)
-         ON CONFLICT(source,source_key) DO NOTHING RETURNING *")
-        .bind(&id).bind(&category).bind(input.title.trim())
-        .bind(&input.description).bind(&input.source).bind(&input.source_key)
-        .bind(&input.source_url).bind(if urgent {"urgent"} else {"normal"})
-        .bind(&due_at).bind(&planned_at).bind(&now).bind(&now).fetch_optional(&mut *tx).await?;
-    let item = match item {
-        Some(item) => {
-            sqlx::query("INSERT INTO attention_events VALUES (?,?, 'created',?, ?)")
-                .bind(uuid::Uuid::new_v4().to_string())
-                .bind(&id)
-                .bind(&now)
-                .bind(serde_json::json!({"filing": filing}).to_string())
-                .execute(&mut *tx)
-                .await?;
-            item
-        }
+    let repeated = match input.source_key {
+        Some(_) => None,
         None => {
-            let prior: Item =
-                sqlx::query_as("SELECT * FROM attention_items WHERE source=? AND source_key=?")
-                    .bind(&input.source)
-                    .bind(&input.source_key)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            let detail: Option<String> = sqlx::query_scalar(
-                "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1"
-            ).bind(&prior.id).fetch_optional(&mut *tx).await?;
-            let detail: Value = detail
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?
-                .unwrap_or_default();
-            let matches = match detail.get("filing") {
-                Some(original) => {
-                    let mut original = original.clone();
-                    if original
-                        .get("category")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&category))
-                    {
-                        original["category"] = Value::from(category.as_str());
-                    }
-                    original == filing
-                }
-                // Older rows have no original filing receipt. Compare values
-                // still present on the row and refuse an ambiguous mismatch.
-                None => {
-                    prior.title == input.title.trim()
-                        && prior.category.eq_ignore_ascii_case(&category)
-                        && prior.description == input.description
-                        && prior.source_url == input.source_url
-                        && date(prior.due_at.as_deref()).ok().as_ref() == Some(&due_at)
-                        && date(prior.planned_at.as_deref()).ok().as_ref() == Some(&planned_at)
-                        && (prior.priority == "urgent") == urgent
-                }
-            };
-            if !matches {
-                return Err(FilingConflict.into());
-            }
-            prior
+            let candidates: Vec<Item> = sqlx::query_as(
+                "SELECT * FROM attention_items
+                 WHERE source = ? AND source_key IS NULL AND status = 'open'
+                   AND requested_at IS NOT NULL AND requested_at >= ? AND requested_at <= ?
+                 ORDER BY requested_at DESC, id",
+            )
+            .bind(&input.source)
+            .bind(micros(requested_at - REPEAT_WINDOW))
+            .bind(micros(requested_at + REPEAT_WINDOW))
+            .fetch_all(&mut *tx)
+            .await?;
+            candidates.into_iter().find(|prior| {
+                prior.title == input.title.trim()
+                    && prior.category == category
+                    && prior.description == input.description
+                    && prior.source_url == input.source_url
+                    && prior.due_at == due_at
+                    && prior.planned_at == planned_at
+                    && (prior.priority == "urgent") == urgent
+            })
         }
     };
+    let item = if let Some(prior) = repeated {
+        prior
+    } else {
+        let id = uuid::Uuid::new_v4().to_string();
+        let item = sqlx::query_as::<_, Item>(
+            "INSERT INTO attention_items
+             (id,category,title,description,source,source_key,source_url,status,owner,priority,due_at,planned_at,created_at,updated_at,requested_at)
+             VALUES (?,?,?,?,?,?,?,'open','operator',?,?,?,?,?,?)
+             ON CONFLICT(source,source_key) DO NOTHING RETURNING *")
+            .bind(&id).bind(&category).bind(input.title.trim())
+            .bind(&input.description).bind(&input.source).bind(&input.source_key)
+            .bind(&input.source_url).bind(if urgent {"urgent"} else {"normal"})
+            .bind(&due_at).bind(&planned_at).bind(&now).bind(&now).bind(micros(requested_at))
+            .fetch_optional(&mut *tx).await?;
+        match item {
+            Some(item) => {
+                let mut detail = serde_json::json!({"filing": filing});
+                if let Some(change) = change_id {
+                    detail["change_id"] = Value::from(change);
+                }
+                sqlx::query("INSERT INTO attention_events VALUES (?,?, 'created',?, ?)")
+                    .bind(uuid::Uuid::new_v4().to_string())
+                    .bind(&id)
+                    .bind(&now)
+                    .bind(detail.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                item
+            }
+            None => {
+                let prior: Item =
+                    sqlx::query_as("SELECT * FROM attention_items WHERE source=? AND source_key=?")
+                        .bind(&input.source)
+                        .bind(&input.source_key)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let detail: Option<String> = sqlx::query_scalar(
+                    "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1"
+                ).bind(&prior.id).fetch_optional(&mut *tx).await?;
+                let detail: Value = detail
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default();
+                let matches = match detail.get("filing") {
+                    Some(original) => {
+                        let mut original = original.clone();
+                        if original
+                            .get("category")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&category))
+                        {
+                            original["category"] = Value::from(category.as_str());
+                        }
+                        original == filing
+                    }
+                    // Older rows have no original filing receipt. Compare values
+                    // still present on the row and refuse an ambiguous mismatch.
+                    None => {
+                        prior.title == input.title.trim()
+                            && prior.category.eq_ignore_ascii_case(&category)
+                            && prior.description == input.description
+                            && prior.source_url == input.source_url
+                            && date(prior.due_at.as_deref()).ok().as_ref() == Some(&due_at)
+                            && date(prior.planned_at.as_deref()).ok().as_ref() == Some(&planned_at)
+                            && (prior.priority == "urgent") == urgent
+                    }
+                };
+                if !matches {
+                    return Err(FilingConflict.into());
+                }
+                prior
+            }
+        }
+    };
+    if let Some(change) = change_id {
+        sqlx::query("INSERT INTO applied_changes(change_id, item_id, applied_at) VALUES (?,?,?)")
+            .bind(change)
+            .bind(&item.id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(item)
 }
@@ -627,13 +848,12 @@ pub async fn edit(
         &previous.source_url
     };
     let status = input.status.as_deref().unwrap_or(&previous.status);
-    ensure!(
-        matches!(
-            status,
-            "open" | "in_progress" | "waiting" | "deferred" | "completed" | "cancelled"
-        ),
-        "invalid task status"
-    );
+    if !matches!(
+        status,
+        "open" | "in_progress" | "waiting" | "deferred" | "completed" | "cancelled"
+    ) {
+        return Err(Refused("invalid task status".into()).into());
+    }
     let now = timestamp();
     let completed_at = if status == "completed" {
         previous.completed_at.as_deref().or(Some(now.as_str()))
@@ -849,6 +1069,9 @@ pub async fn import(db: &SqlitePool, input: Import) -> Result<Value> {
 }
 
 #[cfg(test)]
+mod homelab_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -892,7 +1115,7 @@ mod tests {
                     .fetch_all(&db)
                     .await
                     .unwrap();
-            assert_eq!(versions, [1, 2, 3, 4, 5]);
+            assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
             // Opening again runs nothing.
             open_at(&path).await.unwrap();
         }
@@ -973,7 +1196,7 @@ mod tests {
                     .fetch_all(&db)
                     .await
                     .unwrap();
-            assert_eq!(versions, [1, 2, 3, 4, 5]);
+            assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
             let name: String =
                 sqlx::query_scalar("SELECT name FROM schema_migrations WHERE version = 2")
                     .fetch_one(&db)
