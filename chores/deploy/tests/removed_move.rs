@@ -1,6 +1,11 @@
 use std::path::{Path, PathBuf};
 fn files(dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
+    // A folder that is not in git (nucleus-dashboard/web/public exists only
+    // after a local build) has no files to check.
+    if !dir.exists() {
+        return out;
+    }
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
