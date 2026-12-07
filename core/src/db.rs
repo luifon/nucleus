@@ -132,6 +132,13 @@ pub async fn open_read_only(path: &Path) -> Result<SqlitePool> {
     Ok(gated(path).connect_with(opts).await?)
 }
 
+/// A private in-memory database on one connection (a reference schema to
+/// compare with); no file is opened.
+pub(crate) async fn open_memory() -> Result<SqlitePool> {
+    let opts = SqliteConnectOptions::new().in_memory(true).foreign_keys(true);
+    Ok(SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?)
+}
+
 /// Open a copy of a database that this process made itself (a snapshot
 /// being prepared, a test fixture): outside the restore gate, with a
 /// rollback journal, never created. Not for a store.

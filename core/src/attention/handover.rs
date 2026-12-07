@@ -97,6 +97,8 @@ pub async fn export(source: &Path, target: &Path, hand_over: Option<&str>) -> Re
     let folder = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     ensure!(folder.is_dir(), "the folder {} does not exist", folder.display());
     check_file(source).await?;
+    // The restore gate and the schema fence, as for every store.
+    crate::db::admit(source).await?;
     let opts = SqliteConnectOptions::new()
         .filename(source)
         .create_if_missing(false)

@@ -512,10 +512,7 @@ pub(crate) async fn shape(db: &SqlitePool) -> Result<std::collections::BTreeMap<
 /// tables).
 async fn check_shape(db: &SqlitePool) -> Result<()> {
     let expected = {
-        let memory = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().in_memory(true).foreign_keys(true))
-            .await?;
+        let memory = crate::db::open_memory().await?;
         crate::migrate::migrate_steps(&memory, SCHEMA.migrations).await?;
         let expected = shape(&memory).await;
         memory.close().await;
