@@ -1,5 +1,5 @@
 import { useParams } from "react-router-dom";
-import { AppWindow, TriangleAlert } from "lucide-react";
+import { AppWindow, ExternalLink, TriangleAlert } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import EmptyBox from "@/components/EmptyBox";
 import { useFetch } from "@/lib/hooks";
@@ -11,6 +11,60 @@ import { getLocalPages, type LocalPageView } from "@/lib/api";
 // cannot read the dashboard's cookies, storage or page, and cannot call the
 // dashboard's API. The list is read again on every visit, so the frame URL
 // carries a fresh grant.
+//
+// A live page is a web app at another origin, framed by its own address.
+// `allow-same-origin` gives it its own origin's storage and cookies, never
+// the dashboard's (the server refuses an address on the dashboard's own
+// origin or host). No `allow` features, no popups, no top navigation. The
+// line above the frame names the outside host and links to the page in a
+// new tab. The browser does not tell this page when the other app refuses
+// to be framed (X-Frame-Options, frame-ancestors), so the hint under the
+// title is always shown.
+
+/** The sandbox of a live page's frame. */
+export const LIVE_SANDBOX = "allow-scripts allow-same-origin allow-forms allow-downloads";
+
+/** A live page: the line with its title, its host and the new-tab link,
+ *  the hint for an app that refuses to be framed, and the frame. */
+export function LiveFrame({ title, url }: { title: string; url: string }) {
+  let host = url;
+  try {
+    host = new URL(url).host;
+  } catch {
+    // The server checked the address; keep it as written if it does not parse here.
+  }
+  return (
+    <div className="flex h-full w-full flex-col">
+      <div className="border-b border-[var(--color-nucleus-border)] px-3 py-1.5 font-mono text-xs">
+        <div className="flex items-center gap-3">
+          <span className="text-[var(--color-nucleus-text)]">{title}</span>
+          <span className="text-[var(--color-nucleus-faint)]">outside address: {host}</span>
+          <a
+            href={url}
+            target="_blank"
+            rel="noopener noreferrer"
+            referrerPolicy="no-referrer"
+            className="ml-auto inline-flex items-center gap-1 text-[var(--color-nucleus-accent)] hover:underline"
+          >
+            open in a new tab <ExternalLink size={12} aria-hidden />
+          </a>
+        </div>
+        <p className="mt-0.5 text-[10px] text-[var(--color-nucleus-faint)]">
+          If the frame stays empty or shows an error, that app does not allow this dashboard to frame it (X-Frame-Options or
+          frame-ancestors, set on that app).
+        </p>
+      </div>
+      <iframe
+        key={url}
+        src={url}
+        title={title}
+        sandbox={LIVE_SANDBOX}
+        referrerPolicy="no-referrer"
+        className="block w-full flex-1 border-0 bg-[var(--color-nucleus-bg)]"
+      />
+    </div>
+  );
+}
 
 export default function LocalPage() {
   const { slug = "" } = useParams();
@@ -61,6 +115,9 @@ export function LocalPageBody({
         <EmptyBox Icon={TriangleAlert}>not available: {page.reason ?? "no reason given"}</EmptyBox>
       </PageShell>
     );
+  }
+  if (page.kind === "live") {
+    return <LiveFrame title={page.title} url={page.frame_url} />;
   }
   return (
     <iframe

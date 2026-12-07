@@ -1397,7 +1397,8 @@ pub(crate) fn ignore_legacy_services<'de, D: serde::Deserializer<'de>>(deseriali
 #[serde(default)]
 pub struct DashboardConfig {
     /// `[[dashboard.local_pages]]`: folders of the operator's own static
-    /// pages that the dashboard shows in a sandboxed frame. The dashboard
+    /// pages (`dir`) or addresses of his own web apps (`url`) that the
+    /// dashboard shows in a sandboxed frame. The dashboard
     /// checks each entry when it starts; a wrong entry is reported as not
     /// available and never stops the settings from loading. A value that is
     /// not an array loads as one entry that names the problem.
@@ -1431,8 +1432,12 @@ pub struct LocalPageEntry {
     pub slug: Option<String>,
     pub title: Option<String>,
     pub dir: Option<String>,
-    /// What else the entry holds: keys other than `slug`, `title` and
-    /// `dir`, a field that is not a string, or an entry that is not a table.
+    /// The address of a live page (ADR-053, live kind). The dashboard
+    /// checks that an entry has exactly one of `dir` and `url`.
+    pub url: Option<String>,
+    /// What else the entry holds: keys other than `slug`, `title`, `dir`
+    /// and `url`, a field that is not a string, or an entry that is not a
+    /// table.
     pub unknown: Vec<String>,
 }
 
@@ -1444,13 +1449,15 @@ impl<'de> Deserialize<'de> for LocalPageEntry {
         };
         let text = |k: &str| table.get(k).and_then(toml::Value::as_str).map(str::to_string);
         let mut unknown: Vec<String> =
-            table.keys().filter(|k| !matches!(k.as_str(), "slug" | "title" | "dir")).map(|k| format!("unknown key {k}")).collect();
-        for k in ["slug", "title", "dir"] {
+            table.keys().filter(|k| !matches!(k.as_str(), "slug" | "title" | "dir" | "url"))
+            .map(|k| format!("unknown key {k}"))
+            .collect();
+        for k in ["slug", "title", "dir", "url"] {
             if table.get(k).is_some_and(|v| !v.is_str()) {
                 unknown.push(format!("{k} is not a string"));
             }
         }
-        Ok(LocalPageEntry { slug: text("slug"), title: text("title"), dir: text("dir"), unknown })
+        Ok(LocalPageEntry { slug: text("slug"), title: text("title"), dir: text("dir"), url: text("url"), unknown })
     }
 }
 
@@ -2081,7 +2088,9 @@ mod dashboard_config_tests {
     fn a_wrong_local_page_entry_still_loads() {
         use figment::providers::Format;
         let text = "[[dashboard.local_pages]]\nslug = \"a\"\ntitle = \"A\"\ndir = \"/x\"\n\
-                    [[dashboard.local_pages]]\nslug = 5\ncolor = \"red\"\n";
+                    [[dashboard.local_pages]]\nslug = 5\ncolor = \"red\"\n\
+                    [[dashboard.local_pages]]\nslug = \"b\"\ntitle = \"B\"\nurl = \"https://app.example.test/\"\n\
+                    [[dashboard.local_pages]]\nslug = \"c\"\nurl = 7\n";
         #[derive(Deserialize)]
         struct T {
             dashboard: DashboardConfig,
@@ -2090,10 +2099,21 @@ mod dashboard_config_tests {
         let pages = t.dashboard.local_pages;
         assert_eq!(
             pages[0],
-            LocalPageEntry { slug: Some("a".into()), title: Some("A".into()), dir: Some("/x".into()), unknown: vec![] }
+            LocalPageEntry { slug: Some("a".into()), title: Some("A".into()), dir: Some("/x".into()), url: None, unknown: vec![] }
         );
         assert_eq!(pages[1].slug, None);
         assert_eq!(pages[1].unknown, vec!["unknown key color".to_string(), "slug is not a string".to_string()]);
+        assert_eq!(
+            pages[2],
+            LocalPageEntry {
+                slug: Some("b".into()),
+                title: Some("B".into()),
+                dir: None,
+                url: Some("https://app.example.test/".into()),
+                unknown: vec![]
+            }
+        );
+        assert_eq!((pages[3].url.as_deref(), pages[3].unknown.clone()), (None, vec!["url is not a string".to_string()]));
         let empty: DashboardConfig = toml::from_str("").unwrap();
         assert!(empty.local_pages.is_empty());
     }

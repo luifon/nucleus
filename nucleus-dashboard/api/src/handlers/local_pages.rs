@@ -5,9 +5,17 @@
 //! outside this repository; this module only checks the settings and serves
 //! the files.
 //!
+//! An entry with `url` instead of `dir` is a live page: a web app at another
+//! origin that the browser frames by its address. The dashboard never
+//! fetches it and gives it nothing; [`check_url`] refuses an address on the
+//! dashboard's own origin or host ([`conflict`]), and the web app's page
+//! allows frames only of the file route and the live origins
+//! ([`LocalPagesState::page_csp`]).
+//!
 //!   GET /api/local-pages                       — class read: every entry
-//!       (slug, title, available, reason) and, for an available page, the
-//!       frame's URL with a grant (`route_policy::Grants`)
+//!       (slug, title, kind, available, reason) and, for an available page,
+//!       the frame's URL: a static page's with a grant
+//!       (`route_policy::Grants`), a live page's address
 //!   GET /local-pages/{slug}/{grant}/{*path}    — class grant: one file of
 //!       that page's folder
 //!
@@ -36,6 +44,7 @@ use axum::{
 use nucleus_core::config::LocalPageEntry;
 use serde::Serialize;
 use tower_http::set_header::SetResponseHeaderLayer;
+use url::Url;
 
 use crate::route_policy::Grants;
 
@@ -74,17 +83,23 @@ pub const SCOPED_CSP_WITHOUT_HOST: &str = "default-src 'none'";
 /// could not hold as written.
 pub fn scoped_csp(host: &str, slug: &str, grant: &str) -> Option<String> {
     let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !usable_host(host) || !safe(slug) || !safe(grant) {
+        return None;
+    }
+    let p = format!("{host}{FILES_PREFIX}/{slug}/{grant}/");
+    Some(format!("default-src 'none'; img-src {p} data:; style-src {p} 'unsafe-inline'; script-src {p}; font-src {p}"))
+}
+
+/// Whether a `Host` header can be written into a CSP source as it is:
+/// `name` or `name:port`, the name of letters, digits, `.` and `-`.
+fn usable_host(host: &str) -> bool {
     let (name, port) = match host.rsplit_once(':') {
         Some((n, p)) => (n, Some(p)),
         None => (host, None),
     };
     let name_ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
     let port_ok = port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
-    if !name_ok || !port_ok || !safe(slug) || !safe(grant) {
-        return None;
-    }
-    let p = format!("{host}{FILES_PREFIX}/{slug}/{grant}/");
-    Some(format!("default-src 'none'; img-src {p} data:; style-src {p} 'unsafe-inline'; script-src {p}; font-src {p}"))
+    name_ok && port_ok
 }
 
 /// Slugs that name a route the dashboard already uses (a page of the web
@@ -259,13 +274,148 @@ fn read_in_root(root: &FsPath, segs: &[&str]) -> Result<(Vec<u8>, &'static str),
     Ok((bytes, ctype))
 }
 
+/// The two kinds of local page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum LocalPageKind {
+    /// A folder of static files (`dir`), served by the file route.
+    Static,
+    /// A web app at another origin (`url`), framed directly by the browser.
+    Live,
+}
+
+/// Where an available page comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The folder of a static page (canonical).
+    Dir(PathBuf),
+    /// The address of a live page, checked by [`check_url`].
+    Live(Url),
+}
+
 /// One configured page after the check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPage {
     pub slug: String,
     pub title: String,
-    /// The folder (canonical), or why the page is not available.
-    pub dir: Result<PathBuf, String>,
+    /// The kind the entry asks for: live when it has `url` and no `dir`.
+    pub kind: LocalPageKind,
+    /// The folder or the address, or why the page is not available.
+    pub source: Result<Source, String>,
+}
+
+impl LocalPage {
+    /// The address of an available live page.
+    pub fn live_url(&self) -> Option<&Url> {
+        match &self.source {
+            Ok(Source::Live(u)) => Some(u),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `host` is a loopback address or `localhost`.
+fn is_loopback(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(a) => a.is_loopback(),
+        url::Host::Ipv6(a) => a.is_loopback(),
+    }
+}
+
+/// Why the live address `live` cannot be shown by the dashboard at
+/// `dashboard`, or `None`. The same origin is refused: a page there runs
+/// with the dashboard's origin, so it could read the dashboard's storage
+/// and page and call its API with its cookies. The same host on another
+/// port or scheme is refused too, except on a loopback address: cookies are
+/// kept per host, not per port, so a page there could set cookies the
+/// dashboard then receives.
+pub fn conflict(live: &Url, dashboard: &Url) -> Option<String> {
+    if live.origin() == dashboard.origin() {
+        return Some(format!(
+            "url {:?} is on the dashboard's own origin {}: a page there could read the dashboard's storage and call its API",
+            live.as_str(),
+            dashboard.origin().ascii_serialization()
+        ));
+    }
+    let (Some(a), Some(b)) = (live.host(), dashboard.host()) else {
+        return None;
+    };
+    if a.to_string().eq_ignore_ascii_case(&b.to_string()) && !is_loopback(&a) {
+        return Some(format!(
+            "url {:?} is on the dashboard's own host {a}: cookies are kept per host, so a page there could set cookies the dashboard receives",
+            live.as_str()
+        ));
+    }
+    None
+}
+
+/// The origins the dashboard is configured with: each of `configured`
+/// that parses (the public URL, the passkey origin), and the loopback
+/// address it listens on, `port`, by number and by name.
+pub fn dashboard_origins(configured: &[&str], port: u16) -> Vec<Url> {
+    let mut out: Vec<Url> = configured.iter().filter(|s| !s.trim().is_empty()).filter_map(|s| Url::parse(s.trim()).ok()).collect();
+    for h in ["127.0.0.1", "localhost"] {
+        if let Ok(u) = Url::parse(&format!("http://{h}:{port}/")) {
+            out.push(u);
+        }
+    }
+    out
+}
+
+/// The address of a live page, when it is an absolute `https` URL (`http`
+/// only for a loopback address), names a host a Content-Security-Policy can
+/// hold (a name or an IPv4 address), has no credentials and no fragment,
+/// and does not [`conflict`] with any of `dashboard`.
+pub fn check_url(url: &str, dashboard: &[Url]) -> Result<Url, String> {
+    let u = Url::parse(url).map_err(|e| format!("url {url:?} is not an absolute address: {e}"))?;
+    let host = u.host().ok_or_else(|| format!("url {url:?} has no host"))?;
+    match u.scheme() {
+        "https" => {}
+        "http" if is_loopback(&host) => {}
+        _ => return Err(format!("url {url:?} must use https (http only for a loopback address)")),
+    }
+    match &host {
+        url::Host::Ipv6(_) => {
+            return Err(format!("url {url:?} has an IPv6 address, which a Content-Security-Policy cannot name; use a host name"))
+        }
+        url::Host::Domain(d) if !d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') => {
+            return Err(format!("url {url:?} has a host with a character a Content-Security-Policy cannot name"))
+        }
+        _ => {}
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(format!("url {url:?} must not contain credentials"));
+    }
+    if u.fragment().is_some() {
+        return Err(format!("url {url:?} must not have a fragment (#…)"));
+    }
+    if let Some(why) = dashboard.iter().find_map(|d| conflict(&u, d)) {
+        return Err(why);
+    }
+    Ok(u)
+}
+
+/// The dashboard as the request reached it: its `Host` header read with
+/// the scheme of `live` (the scheme of the request is not known behind a
+/// proxy). `None` without a usable `Host`.
+fn request_dashboard(host: Option<&str>, live: &Url) -> Option<Url> {
+    let host = host?;
+    if host.is_empty() || host.contains(['/', '?', '#', '@', '\\']) {
+        return None;
+    }
+    Url::parse(&format!("{}://{host}/", live.scheme())).ok()
+}
+
+/// Whether the live address `live`, accepted at start, may be shown to a
+/// request with the `Host` header `host`: not when it [`conflict`]s with
+/// the dashboard as this request reached it.
+pub fn live_now(live: &Url, host: Option<&str>) -> Result<(), String> {
+    match request_dashboard(host, live).and_then(|d| conflict(live, &d)) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
 }
 
 fn check_slug(slug: &str) -> Result<(), String> {
@@ -319,41 +469,55 @@ fn check_dir(dir: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-/// Check every entry. A wrong entry is kept, not available, with the reason.
-/// One rule for duplicates: the first entry that passes every check takes
-/// its slug and its folder; a later entry with that slug, or with a folder
-/// that is the same as, inside or around a taken folder, is not available.
-/// An entry that fails a check takes nothing, so it cannot hide a later
-/// valid entry with its slug.
-pub fn check(entries: &[LocalPageEntry]) -> Vec<LocalPage> {
-    let mut taken: Vec<(String, PathBuf)> = Vec::new();
+/// Check every entry against the dashboard's own origins (`dashboard`,
+/// [`dashboard_origins`]). A wrong entry is kept, not available, with the
+/// reason. An entry has exactly one of `dir` (a static page) and `url` (a
+/// live page). One rule for duplicates: the first entry that passes every
+/// check takes its slug, and a static page its folder; a later entry with
+/// that slug, or a static page with a folder that is the same as, inside or
+/// around a taken folder, is not available. An entry that fails a check
+/// takes nothing, so it cannot hide a later valid entry with its slug. Two
+/// live pages may have the same origin.
+pub fn check(entries: &[LocalPageEntry], dashboard: &[Url]) -> Vec<LocalPage> {
+    let mut slugs: Vec<String> = Vec::new();
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
     entries
         .iter()
         .map(|e| {
             let slug = e.slug.clone().unwrap_or_default();
             let title = e.title.clone().unwrap_or_default();
-            let dir = (|| {
+            let kind = if e.url.is_some() && e.dir.is_none() { LocalPageKind::Live } else { LocalPageKind::Static };
+            let source = (|| {
                 if !e.unknown.is_empty() {
                     return Err(e.unknown.join("; "));
                 }
-                let (Some(s), Some(t), Some(d)) = (&e.slug, &e.title, &e.dir) else {
-                    return Err("slug, title and dir are all required".to_string());
+                let (Some(s), Some(t)) = (&e.slug, &e.title) else {
+                    return Err("slug and title are both required".to_string());
                 };
                 check_slug(s)?;
                 check_title(t)?;
-                let dir = check_dir(d)?;
-                if taken.iter().any(|(other, _)| other == s) {
+                let source = match (&e.dir, &e.url) {
+                    (Some(_), Some(_)) => return Err("set dir (a static page) or url (a live page), not both".to_string()),
+                    (None, None) => return Err("dir (a static page) or url (a live page) is required".to_string()),
+                    (Some(d), None) => Source::Dir(check_dir(d)?),
+                    (None, Some(u)) => Source::Live(check_url(u, dashboard)?),
+                };
+                if slugs.contains(s) {
                     return Err(format!("slug {s:?} is used by an earlier entry"));
                 }
-                if let Some((other, _)) = taken.iter().find(|(_, o)| o.starts_with(&dir) || dir.starts_with(o)) {
-                    return Err(format!(
-                        "dir {d:?} overlaps the folder of the earlier page {other:?} (the same folder, or one inside the other)"
-                    ));
+                if let Source::Dir(dir) = &source {
+                    if let Some((other, _)) = dirs.iter().find(|(_, o)| o.starts_with(dir) || dir.starts_with(o)) {
+                        return Err(format!(
+                            "dir {:?} overlaps the folder of the earlier page {other:?} (the same folder, or one inside the other)",
+                            e.dir.as_deref().unwrap_or_default()
+                        ));
+                    }
+                    dirs.push((s.clone(), dir.clone()));
                 }
-                taken.push((s.clone(), dir.clone()));
-                Ok(dir)
+                slugs.push(s.clone());
+                Ok(source)
             })();
-            LocalPage { slug, title, dir }
+            LocalPage { slug, title, kind, source }
         })
         .collect()
 }
@@ -364,21 +528,60 @@ pub struct LocalPagesState {
 }
 
 impl LocalPagesState {
-    /// Check `entries` and log every page that is not available.
-    pub fn load(entries: &[LocalPageEntry], grants: Arc<Grants>) -> LocalPagesState {
-        let pages = check(entries);
+    /// Check `entries` against the dashboard's own origins and log every
+    /// page that is not available.
+    pub fn load(entries: &[LocalPageEntry], dashboard: &[Url], grants: Arc<Grants>) -> LocalPagesState {
+        let pages = check(entries, dashboard);
         for p in &pages {
-            if let Err(why) = &p.dir {
+            if let Err(why) = &p.source {
                 tracing::warn!("nucleus-dashboard: local page {:?} is not available: {why}", p.slug);
             }
         }
         LocalPagesState { pages, grants }
     }
 
+    /// The folder of the available static page `slug`.
     fn available(&self, slug: &str) -> Option<&FsPath> {
         // At most one entry per slug is available (`check`).
-        self.pages.iter().find_map(|p| if p.slug == slug { p.dir.as_deref().ok() } else { None })
+        self.pages.iter().find_map(|p| match &p.source {
+            Ok(Source::Dir(d)) if p.slug == slug => Some(d.as_path()),
+            _ => None,
+        })
     }
+
+    /// The `Content-Security-Policy` of the web app's page for a request
+    /// with the `Host` header `host`: [`frame_src`] of the static route and
+    /// the origins of the live pages this request may show ([`live_now`]).
+    pub fn page_csp(&self, host: Option<&str>) -> String {
+        let mut origins: Vec<String> = self
+            .pages
+            .iter()
+            .filter_map(LocalPage::live_url)
+            .filter(|u| live_now(u, host).is_ok())
+            .map(|u| u.origin().ascii_serialization())
+            .collect();
+        origins.sort();
+        origins.dedup();
+        frame_src(host, &origins)
+    }
+}
+
+/// The dashboard page's `Content-Security-Policy` (ADR-053): only
+/// `frame-src`, so it limits frames and nothing else. A frame may show the
+/// file route of the static pages, `{host}/local-pages/` (written like
+/// [`scoped_csp`], from the request's `Host`, without a scheme), and the
+/// origins of the live pages, `live_origins`. Without a usable `Host` the
+/// static route is left out; with nothing to allow it is `frame-src 'none'`.
+pub fn frame_src(host: Option<&str>, live_origins: &[String]) -> String {
+    let mut sources: Vec<String> = Vec::new();
+    if let Some(h) = host.filter(|h| usable_host(h)) {
+        sources.push(format!("{h}{FILES_PREFIX}/"));
+    }
+    sources.extend(live_origins.iter().cloned());
+    if sources.is_empty() {
+        return "frame-src 'none'".to_string();
+    }
+    format!("frame-src {}", sources.join(" "))
 }
 
 /// One entry of `GET /api/local-pages` (ADR-053).
@@ -387,10 +590,14 @@ impl LocalPagesState {
 pub struct LocalPageView {
     pub slug: String,
     pub title: String,
+    /// `static` (a folder served by the dashboard) or `live` (a web app at
+    /// another origin, framed by the browser).
+    pub kind: LocalPageKind,
     pub available: bool,
     /// Why the page is not available.
     pub reason: Option<String>,
-    /// The frame's URL with a grant, for an available page.
+    /// The frame's URL: for a static page the file route's URL with a
+    /// grant; for a live page its address. Only for an available page.
     pub frame_url: Option<String>,
 }
 
@@ -441,36 +648,27 @@ pub fn prefix_not_found() -> Response {
     r
 }
 
-async fn list(State(s): State<Arc<LocalPagesState>>) -> Json<Vec<LocalPageView>> {
+async fn list(State(s): State<Arc<LocalPagesState>>, headers: axum::http::HeaderMap) -> Json<Vec<LocalPageView>> {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
     let views = s
         .pages
         .iter()
         .map(|p| {
-            // A folder that was available at start may be gone now.
-            let now = match &p.dir {
-                Ok(d) => check_index(d).map_err(|r| index_reason(&d.display().to_string(), r, " now")),
+            let now = match &p.source {
+                // A folder that was available at start may be gone now.
+                Ok(Source::Dir(d)) => check_index(d)
+                    .map(|()| format!("{FILES_PREFIX}/{}/{}/index.html", p.slug, s.grants.issue(FILES_PREFIX, &p.slug)))
+                    .map_err(|r| index_reason(&d.display().to_string(), r, " now")),
+                // The dashboard as this request reached it may be at the
+                // page's origin or host.
+                Ok(Source::Live(u)) => live_now(u, host).map(|()| u.as_str().to_string()),
                 Err(why) => Err(why.clone()),
             };
-            match now {
-                Ok(()) => LocalPageView {
-                    slug: p.slug.clone(),
-                    title: p.title.clone(),
-                    available: true,
-                    reason: None,
-                    frame_url: Some(format!(
-                        "{FILES_PREFIX}/{}/{}/index.html",
-                        p.slug,
-                        s.grants.issue(FILES_PREFIX, &p.slug)
-                    )),
-                },
-                Err(why) => LocalPageView {
-                    slug: p.slug.clone(),
-                    title: p.title.clone(),
-                    available: false,
-                    reason: Some(why),
-                    frame_url: None,
-                },
-            }
+            let (available, reason, frame_url) = match now {
+                Ok(url) => (true, None, Some(url)),
+                Err(why) => (false, Some(why), None),
+            };
+            LocalPageView { slug: p.slug.clone(), title: p.title.clone(), kind: p.kind, available, reason, frame_url }
         })
         .collect();
     Json(views)
@@ -563,7 +761,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn entry(slug: &str, title: &str, dir: &str) -> LocalPageEntry {
-        LocalPageEntry { slug: Some(slug.into()), title: Some(title.into()), dir: Some(dir.into()), unknown: vec![] }
+        LocalPageEntry { slug: Some(slug.into()), title: Some(title.into()), dir: Some(dir.into()), url: None, unknown: vec![] }
     }
 
     /// A folder with an index.html.
@@ -574,8 +772,12 @@ mod tests {
         d.canonicalize().unwrap()
     }
 
+    fn check_all(entries: &[LocalPageEntry]) -> Vec<LocalPage> {
+        check(entries, &[])
+    }
+
     fn reason(p: &LocalPage) -> String {
-        p.dir.clone().err().unwrap_or_default()
+        p.source.clone().err().unwrap_or_default()
     }
 
     #[test]
@@ -606,20 +808,20 @@ mod tests {
             (entry("d3", "D", &a_file), Some("not a directory")),
             (entry("d4", "D", &empty), Some("no index.html")),
             (entry("example-1", "Again", &g), Some("earlier entry")),
-            (LocalPageEntry { slug: Some("m".into()), ..Default::default() }, Some("all required")),
+            (LocalPageEntry { slug: Some("m".into()), ..Default::default() }, Some("both required")),
             (LocalPageEntry { unknown: vec!["unknown key color".into()], ..entry("u", "U", &g) }, Some("unknown key color")),
         ];
         let entries: Vec<LocalPageEntry> = cases.iter().map(|(e, _)| e.clone()).collect();
-        let pages = check(&entries);
+        let pages = check(&entries, &[]);
         for (page, (e, want)) in pages.iter().zip(&cases) {
             match want {
-                None => assert_eq!(page.dir, Ok(good.clone()), "{e:?}"),
-                Some(w) => assert!(reason(page).contains(w), "{e:?}: {:?}", page.dir),
+                None => assert_eq!(page.source, Ok(Source::Dir(good.clone())), "{e:?}"),
+                Some(w) => assert!(reason(page).contains(w), "{e:?}: {:?}", page.source),
             }
         }
         // The 40-character title is accepted (characters, not bytes).
-        let ok40 = check(&[entry("t", &"é".repeat(40), &g)]);
-        assert!(ok40[0].dir.is_ok());
+        let ok40 = check_all(&[entry("t", &"é".repeat(40), &g)]);
+        assert!(ok40[0].source.is_ok());
     }
 
     /// Duplicates: the first entry that passes every check wins; a wrong
@@ -637,13 +839,13 @@ mod tests {
             entry("dup", "Dup", &b.to_string_lossy()),
             entry("dup", "Dup", &a.to_string_lossy()),
         ];
-        let pages = check(&entries);
+        let pages = check(&entries, &[]);
         assert!(reason(&pages[0]).contains("absolute path"));
         assert!(reason(&pages[1]).contains("unknown key x"));
-        assert_eq!(pages[2].dir, Ok(b.clone()));
-        assert!(reason(&pages[3]).contains("earlier entry"), "{:?}", pages[3].dir);
+        assert_eq!(pages[2].source, Ok(Source::Dir(b.clone())));
+        assert!(reason(&pages[3]).contains("earlier entry"), "{:?}", pages[3].source);
         let grants = Arc::new(Grants::new(GRANT_LIFETIME).unwrap());
-        let state = Arc::new(LocalPagesState::load(&entries, grants));
+        let state = Arc::new(LocalPagesState::load(&entries, &[], grants));
         let app = mounted(state.clone(), Arc::new(OperatorGate::open_for_tests()));
         let u = format!("{FILES_PREFIX}/dup/{}/index.html", state.grants.issue(FILES_PREFIX, "dup"));
         let (status, _, body) = get(&app, &u).await;
@@ -667,18 +869,18 @@ mod tests {
         let s = |p: &PathBuf| p.to_string_lossy().to_string();
         // The same folder through a symlink is the same folder.
         std::os::unix::fs::symlink(&outer, t.path().join("outer-link")).unwrap();
-        let pages = check(&[
+        let pages = check_all(&[
             entry("outer", "O", &s(&outer)),
             entry("same", "S", &s(&t.path().join("outer-link"))),
             entry("inner", "I", &s(&inner)),
             entry("deeper", "D", &s(&deeper)),
             entry("side", "S", &s(&side)),
         ]);
-        assert!(pages[0].dir.is_ok());
+        assert!(pages[0].source.is_ok());
         for i in [1, 2, 4] {
             assert!(reason(&pages[i]).contains("overlaps the folder of the earlier page"), "{:?}", pages[i]);
         }
-        assert!(pages[3].dir.is_ok());
+        assert!(pages[3].source.is_ok());
     }
 
     /// An index.html that is a symlink out of the folder (or to a dotfile,
@@ -704,7 +906,7 @@ mod tests {
         std::fs::write(inside.join("real.html"), "x").unwrap();
         std::os::unix::fs::symlink("real.html", inside.join("index.html")).unwrap();
         let s = |p: &PathBuf| p.to_string_lossy().to_string();
-        let pages = check(&[
+        let pages = check_all(&[
             entry("out", "O", &s(&out)),
             entry("dot", "D", &s(&dot)),
             entry("folder", "F", &s(&folder)),
@@ -713,7 +915,7 @@ mod tests {
         for p in &pages[..3] {
             assert!(reason(p).contains("no index.html"), "{p:?}");
         }
-        assert_eq!(pages[3].dir, Ok(inside));
+        assert_eq!(pages[3].source, Ok(Source::Dir(inside)));
     }
 
     struct Fixture {
@@ -751,7 +953,7 @@ mod tests {
             entry("broken", "Broken", "relative"),
         ];
         let grants = Arc::new(Grants::new(GRANT_LIFETIME).unwrap());
-        let state = Arc::new(LocalPagesState::load(&entries, grants));
+        let state = Arc::new(LocalPagesState::load(&entries, &[], grants));
         let app = mounted(state.clone(), Arc::new(gate));
         Fixture { root, app, state, _t: t }
     }
@@ -910,7 +1112,7 @@ mod tests {
     async fn the_file_prefix_with_a_trailing_slash_has_the_same_policy() {
         let f = fixture(OperatorGate::open_for_tests());
         let web = page_dir(f._t.path(), "web");
-        let app = crate::with_spa(f.app, &web);
+        let app = crate::with_spa(f.app, &web, Some(f.state.clone()));
         let (status, headers, _) = get(&app, &format!("{FILES_PREFIX}/")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_file_headers(&headers);
@@ -1108,7 +1310,7 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let f = fixture(OperatorGate::open_for_tests());
         let web = page_dir(f._t.path(), "web");
-        let app = crate::with_spa(f.app.clone(), &web);
+        let app = crate::with_spa(f.app.clone(), &web, Some(f.state.clone()));
         let grant = f.state.grants.issue(FILES_PREFIX, "site");
         // Tests on other threads register the same callsites without a
         // subscriber, and a callsite can keep the interest "never" it got
@@ -1134,7 +1336,7 @@ mod tests {
     async fn no_path_of_the_file_prefix_reaches_the_web_app() {
         let f = fixture(OperatorGate::open_for_tests());
         let web = page_dir(f._t.path(), "web");
-        let app = crate::with_spa(f.app.clone(), &web);
+        let app = crate::with_spa(f.app.clone(), &web, Some(f.state.clone()));
         let grant = f.state.grants.issue(FILES_PREFIX, "site");
         for path in [
             FILES_PREFIX.to_string(),
@@ -1208,5 +1410,197 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn live(slug: &str, url: &str) -> LocalPageEntry {
+        LocalPageEntry { slug: Some(slug.into()), title: Some("Live".into()), url: Some(url.into()), ..Default::default() }
+    }
+
+    /// The dashboard's own origins in the tests: a made-up public address
+    /// and the loopback port 8787.
+    fn own() -> Vec<Url> {
+        dashboard_origins(&["https://dash.example.test", ""], 8787)
+    }
+
+    #[test]
+    fn the_settings_check_of_a_live_page() {
+        let t = tempfile::tempdir().unwrap();
+        let g = page_dir(t.path(), "good").to_string_lossy().to_string();
+        let both = LocalPageEntry { dir: Some(g.clone()), ..live("both", "https://app.example.test/") };
+        let neither = LocalPageEntry { url: None, ..live("neither", "x") };
+        // Credentials in the address (written in parts).
+        let user = concat!("https://user", "@", "app.example.test/");
+        let pass = concat!("https://user:pw", "@", "app.example.test/");
+        let cases: Vec<(LocalPageEntry, Result<&str, &str>)> = vec![
+            (live("ok", "https://app.example.test/"), Ok("https://app.example.test/")),
+            (live("path", "https://app.example.test:8443/app/?view=1"), Ok("https://app.example.test:8443/app/?view=1")),
+            (live("loop", "http://127.0.0.1:9000/"), Ok("http://127.0.0.1:9000/")),
+            (live("loop-name", "http://localhost:9000/x"), Ok("http://localhost:9000/x")),
+            (both, Err("not both")),
+            (neither, Err("dir (a static page) or url (a live page) is required")),
+            (live("rel", "/app/"), Err("not an absolute address")),
+            (live("plain", "http://app.example.test/"), Err("must use https")),
+            (live("ftp", "ftp://app.example.test/"), Err("must use https")),
+            (live("js", "javascript:alert(1)"), Err("has no host")),
+            (live("data", "data:text/html,x"), Err("has no host")),
+            (live("user", user), Err("must not contain credentials")),
+            (live("pass", pass), Err("must not contain credentials")),
+            (live("frag", "https://app.example.test/#x"), Err("must not have a fragment")),
+            (live("v6", "http://[::1]:9000/"), Err("IPv6")),
+            (live("under", "https://a_b.example.test/"), Err("cannot name")),
+            (live("same", "https://dash.example.test/other"), Err("the dashboard's own origin")),
+            (live("same-port", "https://dash.example.test:443/"), Err("the dashboard's own origin")),
+            (live("same-host", "https://dash.example.test:8443/"), Err("the dashboard's own host")),
+            (live("same-loop", "http://127.0.0.1:8787/x"), Err("the dashboard's own origin")),
+            (live("same-loop-name", "http://localhost:8787/"), Err("the dashboard's own origin")),
+            (live("Bad", "https://app.example.test/"), Err("1 to 32 characters")),
+            (live("ok", "https://other.example.test/"), Err("earlier entry")),
+            // Two live pages may share an origin.
+            (live("ok2", "https://app.example.test/second"), Ok("https://app.example.test/second")),
+        ];
+        let entries: Vec<LocalPageEntry> = cases.iter().map(|(e, _)| e.clone()).collect();
+        let pages = check(&entries, &own());
+        for (page, (e, want)) in pages.iter().zip(&cases) {
+            match want {
+                Ok(u) => {
+                    assert_eq!(page.live_url().map(Url::as_str), Some(*u), "{e:?}: {:?}", page.source);
+                    assert_eq!(page.kind, LocalPageKind::Live);
+                }
+                Err(w) => assert!(reason(page).contains(w), "{e:?}: {:?}", page.source),
+            }
+        }
+        // Both keys: the entry is reported as the static kind it also asks for.
+        assert_eq!(pages[4].kind, LocalPageKind::Static);
+        // A static page and a live page cannot share a slug either.
+        let mixed = check(&[entry("x", "X", &g), live("x", "https://app.example.test/")], &own());
+        assert!(mixed[0].source.is_ok());
+        assert!(reason(&mixed[1]).contains("earlier entry"));
+    }
+
+    #[test]
+    fn the_dashboard_origins_are_the_configured_ones_and_the_loopback_port() {
+        let o: Vec<String> = dashboard_origins(&["https://dash.example.test/", " ", "not a url"], 8787)
+            .iter()
+            .map(|u| u.origin().ascii_serialization())
+            .collect();
+        assert_eq!(o, ["https://dash.example.test", "http://127.0.0.1:8787", "http://localhost:8787"]);
+    }
+
+    async fn get_host(app: &Router, path: &str, host: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (parts, body) = r.into_parts();
+        (parts.status, parts.headers, to_bytes(body, 1 << 25).await.unwrap().to_vec())
+    }
+
+    fn live_state(entries: &[LocalPageEntry]) -> Arc<LocalPagesState> {
+        Arc::new(LocalPagesState::load(entries, &own(), Arc::new(Grants::new(GRANT_LIFETIME).unwrap())))
+    }
+
+    /// The list gives a live page's kind and address, never a grant, and
+    /// refuses it for a request that reached the dashboard at the page's
+    /// origin or host.
+    #[tokio::test]
+    async fn the_list_gives_a_live_page_its_kind_and_address() {
+        let t = tempfile::tempdir().unwrap();
+        let g = page_dir(t.path(), "site").to_string_lossy().to_string();
+        let state = live_state(&[
+            entry("site", "Site", &g),
+            live("app", "https://app.example.test/start?x=1"),
+            live("bad", "http://app.example.test/"),
+        ]);
+        let app = mounted(state, Arc::new(OperatorGate::open_for_tests()));
+        let (status, _, body) = get_host(&app, LIST_PATH, "dash.example.test").await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v[0]["kind"], "static");
+        assert!(v[0]["frame_url"].as_str().unwrap().starts_with("/local-pages/site/"));
+        assert_eq!(
+            v[1],
+            serde_json::json!({
+                "slug": "app", "title": "Live", "kind": "live", "available": true, "reason": null,
+                "frame_url": "https://app.example.test/start?x=1"
+            })
+        );
+        assert_eq!((v[2]["kind"].as_str(), v[2]["available"].as_bool()), (Some("live"), Some(false)));
+        assert!(v[2]["reason"].as_str().unwrap().contains("must use https"));
+        assert!(v[2]["frame_url"].is_null());
+        // The same dashboard reached at the page's host (another name for
+        // it): the page is not available to that request.
+        for host in ["app.example.test", "app.example.test:443", "app.example.test:8080"] {
+            let (_, _, body) = get_host(&app, LIST_PATH, host).await;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v[1]["available"], false, "{host}");
+            assert!(v[1]["reason"].as_str().unwrap().contains("the dashboard's own"), "{host}: {}", v[1]["reason"]);
+            assert!(v[1]["frame_url"].is_null());
+        }
+    }
+
+    #[test]
+    fn frame_src_names_the_static_route_and_exactly_the_live_origins() {
+        assert_eq!(frame_src(None, &[]), "frame-src 'none'");
+        assert_eq!(frame_src(Some("dash.example.test"), &[]), "frame-src dash.example.test/local-pages/");
+        assert_eq!(
+            frame_src(Some("127.0.0.1:8787"), &["https://app.example.test".into()]),
+            "frame-src 127.0.0.1:8787/local-pages/ https://app.example.test"
+        );
+        assert_eq!(
+            frame_src(Some("dash.example.test"), &["https://a.example.test".into(), "https://b.example.test:8443".into()]),
+            "frame-src dash.example.test/local-pages/ https://a.example.test https://b.example.test:8443"
+        );
+        // A Host that a policy cannot hold as written is left out.
+        assert_eq!(frame_src(Some("x y"), &["https://a.example.test".into()]), "frame-src https://a.example.test");
+        assert_eq!(frame_src(Some("[::1]:8787"), &[]), "frame-src 'none'");
+    }
+
+    /// The web app's page carries `frame-src` with zero, one and two live
+    /// origins: each origin once, only for available pages, never a path.
+    #[tokio::test]
+    async fn the_page_csp_with_zero_one_and_two_live_pages() {
+        let t = tempfile::tempdir().unwrap();
+        let web = page_dir(t.path(), "web");
+        let cases: Vec<(Vec<LocalPageEntry>, &str)> = vec![
+            (vec![], "frame-src dash.example.test/local-pages/"),
+            (
+                vec![live("a", "https://a.example.test/app/"), live("bad", "https://dash.example.test/")],
+                "frame-src dash.example.test/local-pages/ https://a.example.test",
+            ),
+            (
+                vec![
+                    live("b", "https://b.example.test:8443/x"),
+                    live("a", "https://a.example.test/app/"),
+                    live("a2", "https://a.example.test/other"),
+                ],
+                "frame-src dash.example.test/local-pages/ https://a.example.test https://b.example.test:8443",
+            ),
+        ];
+        for (entries, want) in cases {
+            let state = live_state(&entries);
+            let app = crate::with_spa(mounted(state.clone(), Arc::new(OperatorGate::open_for_tests())), &web, Some(state));
+            for path in ["/", "/pages/a", "/news"] {
+                let (status, h, _) = get_host(&app, path, "dash.example.test").await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(h[header::CONTENT_SECURITY_POLICY], want, "{path}");
+            }
+        }
+        // A request that reached the dashboard at a live page's host does
+        // not allow that page's origin.
+        let state = live_state(&[live("a", "https://a.example.test/")]);
+        let app = crate::with_spa(Router::new(), &web, Some(state));
+        let (_, h, _) = get_host(&app, "/", "a.example.test:9000").await;
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], "frame-src a.example.test:9000/local-pages/");
+        // Without local pages (the logins dashboard), no frame at all.
+        let app = crate::with_spa(Router::new(), &web, None);
+        let (_, h, _) = get_host(&app, "/", "dash.example.test").await;
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], "frame-src 'none'");
     }
 }

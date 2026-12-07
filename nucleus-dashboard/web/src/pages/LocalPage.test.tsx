@@ -7,8 +7,17 @@ import type { LocalPageView } from "@/lib/api";
 import { LocalPageBody } from "./LocalPage";
 
 const PAGES: LocalPageView[] = [
-  { slug: "example", title: "Example", available: true, reason: null, frame_url: "/local-pages/example/1-ab/index.html" },
-  { slug: "broken", title: "Broken", available: false, reason: "dir \"x\" must be an absolute path", frame_url: null },
+  { slug: "example", title: "Example", kind: "static", available: true, reason: null, frame_url: "/local-pages/example/1-ab/index.html" },
+  { slug: "broken", title: "Broken", kind: "static", available: false, reason: "dir \"x\" must be an absolute path", frame_url: null },
+  { slug: "app", title: "Example app", kind: "live", available: true, reason: null, frame_url: "https://app.example.test:8443/start?x=1" },
+  {
+    slug: "same",
+    title: "Same",
+    kind: "live",
+    available: false,
+    reason: "url \"https://dash.example.test/\" is on the dashboard's own origin https://dash.example.test",
+    frame_url: null,
+  },
 ];
 
 const render = (slug: string, pages: LocalPageView[] | null, error: string | null = null) =>
@@ -39,5 +48,44 @@ describe("local page", () => {
     const failed = render("example", null, "ApiError: 401");
     expect(failed).toContain("could not be read: ApiError: 401");
     expect(failed).not.toContain("<iframe");
+  });
+
+  test("a live page is a frame of its address with its own origin and no features", () => {
+    const html = render("app", PAGES);
+    const frame = html.match(/<iframe[^>]*>/)?.[0] ?? "";
+    expect(frame).toContain('src="https://app.example.test:8443/start?x=1"');
+    expect(frame).toContain('sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"');
+    expect(frame).not.toMatch(/allow-(top-navigation|popups|modals|storage-access|presentation|pointer-lock)/);
+    expect(frame).not.toMatch(/\sallow=/);
+    expect(frame).toContain('referrerPolicy="no-referrer"');
+    expect(frame).toContain('title="Example app"');
+  });
+
+  test("a live page has the line with its title, its host and a new-tab link", () => {
+    const html = render("app", PAGES);
+    const line = html.slice(0, html.indexOf("<iframe"));
+    expect(line).toContain(">Example app</span>");
+    expect(line).toContain("outside address: app.example.test:8443");
+    const link = line.match(/<a [^>]*>/)?.[0] ?? "";
+    expect(link).toContain('href="https://app.example.test:8443/start?x=1"');
+    expect(link).toContain('target="_blank"');
+    expect(link).toContain('rel="noopener noreferrer"');
+    expect(line).toContain("open in a new tab");
+  });
+
+  test("a live page that refuses to be framed: the hint and the link are always shown", () => {
+    // The browser does not tell the dashboard when the other app refuses
+    // the frame, so the hint is part of every live page's line.
+    const line = render("app", PAGES).split("<iframe")[0];
+    expect(line).toContain("If the frame stays empty or shows an error, that app does not allow this dashboard to frame it");
+    expect(line).toContain("X-Frame-Options or frame-ancestors, set on that app");
+    expect(line).toContain("open in a new tab");
+  });
+
+  test("a live page that is not available shows its reason, with no frame and no link", () => {
+    const html = render("same", PAGES);
+    expect(html).not.toContain("<iframe");
+    expect(html).not.toContain("open in a new tab");
+    expect(html).toContain("not available: url &quot;https://dash.example.test/&quot; is on the dashboard&#x27;s own origin");
   });
 });

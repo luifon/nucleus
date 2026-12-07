@@ -34,6 +34,7 @@ async-trait = { workspace = true }
 zeroize = "1"
 ring = "0.17"
 libc = "0.2"
+url = "2"
 
 [dev-dependencies]
 nucleus-core = { workspace = true, features = ["test-soft"] }

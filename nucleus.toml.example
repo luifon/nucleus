@@ -45,7 +45,7 @@ widgets = [
 # this repository. Each entry adds a sidebar item that shows the folder's
 # index.html at /pages/<slug> in a sandboxed frame (scripts run, with no
 # access to the dashboard, and load nothing outside the page's own folder;
-# a page can still navigate its own frame elsewhere). slug: 1-32 of a-z, 0-9 and -;
+# and the frame cannot navigate to another site). slug: 1-32 of a-z, 0-9 and -;
 # title: 1-40 characters; dir: an absolute path to a folder with index.html.
 # A wrong entry is skipped and shown as not available, with the reason.
 # The pages are under the dashboard's read policy ([operator_auth] reads):
@@ -54,6 +54,18 @@ widgets = [
 # slug = "example"
 # title = "Example"
 # dir = "/absolute/path/to/a/folder/with/index.html"
+#
+# A live page: a web app of yours that runs elsewhere, shown in a frame by
+# its address instead of a folder (url instead of dir; exactly one of the
+# two). url: https (http only for a loopback address), no credentials, no
+# fragment, and not on the dashboard's own origin or host. The dashboard
+# never fetches it and gives it nothing: it runs with its own origin's
+# storage and cookies. The other app must allow this dashboard's origin to
+# frame it (Content-Security-Policy frame-ancestors on that app).
+# [[dashboard.local_pages]]
+# slug = "example-app"
+# title = "Example app"
+# url = "https://app.example.test/"
 
 # Where the operator's list is (ADR-051, "One list on the homelab"). Without
 # this table, or with mode = "local", it is memory/attention.db of this

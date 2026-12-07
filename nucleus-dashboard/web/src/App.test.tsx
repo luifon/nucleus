@@ -26,20 +26,33 @@ describe("local pages (ADR-053)", () => {
   const page = (slug: string, title: string): LocalPageView => ({
     slug,
     title,
+    kind: "static",
     available: true,
     reason: null,
     frame_url: `/local-pages/${slug}/1-ab/index.html`,
+  });
+  const livePage = (slug: string, title: string): LocalPageView => ({
+    slug,
+    title,
+    kind: "live",
+    available: true,
+    reason: null,
+    frame_url: "https://app.example.test/",
   });
 
   test("the navigation lists each local page after the built-in groups", () => {
     const html = renderToStaticMarkup(
       <MemoryRouter initialEntries={["/pages/beta"]}>
-        <LocalPagesNav pages={[page("alpha", "Alpha"), page("beta", "Beta")]} onNavigate={() => {}} />
+        <LocalPagesNav pages={[page("alpha", "Alpha"), page("beta", "Beta"), livePage("gamma", "Gamma")]} onNavigate={() => {}} />
       </MemoryRouter>,
     );
     expect(html).toContain(">local</div>");
     expect(html).toContain('href="/pages/alpha"');
     expect(html).toContain('href="/pages/beta"');
+    // A live page is listed in the same section, by its dashboard path.
+    expect(html).toContain('href="/pages/gamma"');
+    expect(html.match(/>local<\/div>/g)).toHaveLength(1);
+    expect(html).not.toContain("app.example.test");
     expect(html.indexOf("Alpha")).toBeLessThan(html.indexOf("Beta"));
     // The open page is marked active with the accent colour.
     expect(html).toMatch(/href="\/pages\/beta"[^>]*aria-current="page"|aria-current="page"[^>]*href="\/pages\/beta"/);

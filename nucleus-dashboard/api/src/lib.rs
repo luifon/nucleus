@@ -218,11 +218,17 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     // Local pages (ADR-053) — the operator's own static pages, named in
     // `[[dashboard.local_pages]]`. A wrong entry is logged and listed as not
     // available; it never stops the dashboard.
+    // A live page's address must not be one of the dashboard's own origins.
+    let configured: Vec<&str> = [settings.public_urls.nucleus.as_deref(), Some(settings.operator_auth.passkey_origin.as_str())]
+        .into_iter()
+        .flatten()
+        .collect();
     let local_pages = Arc::new(handlers::local_pages::LocalPagesState::load(
         &settings.dashboard.local_pages,
+        &handlers::local_pages::dashboard_origins(&configured, settings.ports.nucleus_dashboard),
         Arc::new(route_policy::Grants::new(handlers::local_pages::GRANT_LIFETIME)?),
     ));
-    app = app.merge(handlers::local_pages::mounted(local_pages, operator_gate.clone()));
+    app = app.merge(handlers::local_pages::mounted(local_pages.clone(), operator_gate.clone()));
 
     // Diary router — per ADR-004, every bot writes to
     // memory/diaries/<agent>/<YYYY-MM-DD>.md.
@@ -272,7 +278,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     }
 
     Ok(with_spa(app.nest(handlers::documents::FILES_PREFIX,
-        handlers::documents::files_router(documents_state_for_files, operator_gate.clone())), web_dist))
+        handlers::documents::files_router(documents_state_for_files, operator_gate.clone())), web_dist, Some(local_pages)))
 }
 
 /// The logins dashboard: hardened (no core dump, no debugger), serving only
@@ -334,7 +340,7 @@ fn logins_router(
     let app = Router::new()
         .nest("/api", infra_routes(gate))
         .nest(handlers::broker::PREFIX, handlers::broker::router(broker_routes));
-    with_spa(app, web_dist)
+    with_spa(app, web_dist, None)
 }
 
 /// `/api/health`: class open, no content. `/api/role` (ADR-049 S7): this
@@ -348,8 +354,10 @@ fn infra_routes(gate: Arc<handlers::operator_gate::OperatorGate>) -> Router {
 
 
 /// The page: `/assets` and the SPA fallback (index.html for every path that
-/// is not an API path, a JSON 404 for an unknown API path).
-fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
+/// is not an API path, a JSON 404 for an unknown API path). The page's
+/// `Content-Security-Policy` is `frame-src` of the local pages
+/// (`LocalPagesState::page_csp`); without them, `frame-src 'none'`.
+fn with_spa(app: Router, web_dist: &std::path::Path, local_pages: Option<Arc<handlers::local_pages::LocalPagesState>>) -> Router {
     // SPA fallback — any path that ServeDir can't resolve (React Router
     // routes like /news, /chat) returns index.html with 200 so the
     // client-side router takes over. ServeDir's own not_found_service
@@ -366,8 +374,9 @@ fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
     route_policy::record_static("/assets/{file}", "the page's built scripts and styles; no data");
     route_policy::record_static("/{page}", "the fallback: index.html for a page path, a JSON 404 for an unknown API path; no data");
     app.nest_service("/assets", ServeDir::new(web_dist.join("assets")))
-        .fallback(move |uri: axum::http::Uri| {
+        .fallback(move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
             let path = index_html_path.clone();
+            let pages = local_pages.clone();
             async move {
                 // An unmatched API path must NOT get the SPA shell — returning
                 // HTML 200 for `/x/api/...` makes the frontend's jsonGet throw a
@@ -387,7 +396,25 @@ fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
                         .into_response();
                 }
                 match tokio::fs::read_to_string(path.as_ref()).await {
-                    Ok(html) => Html(html).into_response(),
+                    Ok(html) => {
+                        // ADR-053: the page may frame only the static pages'
+                        // file route and the live pages' origins.
+                        let host = headers.get(axum::http::header::HOST).and_then(|h| h.to_str().ok());
+                        let csp = match &pages {
+                            Some(pages) => pages.page_csp(host),
+                            None => handlers::local_pages::frame_src(None, &[]),
+                        };
+                        let mut r = Html(html).into_response();
+                        if let Ok(v) = axum::http::HeaderValue::from_str(&csp) {
+                            r.headers_mut().insert(axum::http::header::CONTENT_SECURITY_POLICY, v);
+                        } else {
+                            r.headers_mut().insert(
+                                axum::http::header::CONTENT_SECURITY_POLICY,
+                                axum::http::HeaderValue::from_static("frame-src 'none'"),
+                            );
+                        }
+                        r
+                    }
                     Err(e) => {
                         tracing::error!("nucleus-dashboard: reading SPA index.html: {}", e);
                         (
