@@ -624,9 +624,13 @@ open `memory/attention.db` or the vault's `.needs-me/` folder directly. With
 the homelab and the command reaches it over SSH. When the homelab does not
 answer, a read shows the copy and says from when (`origin`), `add` keeps the
 task in a block labelled "pending, not yet on the list", and every other
-write is refused: tell the operator the change was not made and do it again
-when the homelab is back. Do not retry in a loop, and do not report a kept
-add as being on the list.
+write ends with one of three messages, which mean different things: "The
+change was not made" (tell the operator it was not made; do it again when
+the homelab is back), "It is not confirmed whether the change was made" (do
+NOT repeat it; the next read asks the homelab and shows the outcome under
+`pending.changes`), or "The homelab refused the change" (say why). A refused
+add moves to `pending/failed/`; file it again with `needs-me refile <file>`.
+Do not retry in a loop, and do not report a kept add as being on the list.
 
 ## When in doubt
 

@@ -28,5 +28,5 @@ sync_dir = "/home/__USER__/__VAULT__/.needs-me"
 # covers.
 # backup_dir = "../data/backups"
 # backup_every_minutes = 60
-# backup_hourly_keep = 48
+# backup_hourly_keep = 48          # at least 1; the newest copy is always kept
 # backup_daily_keep = 30

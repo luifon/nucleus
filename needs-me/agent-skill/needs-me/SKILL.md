@@ -100,7 +100,8 @@ Each problem has `kind` (`failed-file`: the item could not be applied, the
 minutes, usually for a category this list does not have), `subject` (the
 file name) and `recorded_at`. Tell him in one or two plain sentences per
 problem: the item's title if known, what went wrong, and what he can do
-(add the category, or add the item again). Then `ack` it. Do not edit or
+(add the category, or add the item again). He can file a failed item again
+from his computer (`needs-me refile <file>`). Then `ack` it. Do not edit or
 delete anything to make a problem go away.
 
 # Failure modes
@@ -117,3 +118,6 @@ delete anything to make a problem go away.
 - **The program cannot open the list** (`there is no ledger at …`, a busy
   database): report it to him as an error of the list; do not retry in a
   loop and do not create a database.
+- **The list was handed over** (`this copy of the list was handed over`):
+  the list moved to another machine. Stop using it and tell him; do not
+  copy or edit the database file.

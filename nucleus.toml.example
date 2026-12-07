@@ -58,8 +58,10 @@ widgets = [
 # run_as = "your-user"                       # through runuser; empty: the SSH login
 # program = "/absolute/path/to/needs-me"     # on the other machine
 # sync_dir = "/absolute/path/to/vault/.needs-me"   # on this machine
+# state_dir = "/absolute/path/outside/the/vault"   # default <workspace>/memory/needs-me
 # connect_timeout_secs = 3
 # call_timeout_secs = 6                      # 2 to 7: FreeDesk stops reads at 8 s
+# `mode` is required once the table exists; a table without it is an error.
 
 [news]
 # Informational — the real schedule is the plist's StartCalendarInterval
