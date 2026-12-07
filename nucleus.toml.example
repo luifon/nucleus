@@ -109,15 +109,6 @@ claude_code_fallback = "claude-opus-4-8"
 # provider's weekly limit; unset = on for a claude-code provider (the
 # subscription your own sessions use), off for others. `true` is refused on a
 # runner without a reading of its limit (codex).
-# model_list: where the daily `nucleus models check` reads the provider's
-# model list (ADR-049 C6): "none" (or absent: the read is "not available"),
-# or { url, format, prefix }. format: "json" (an array of ids, or an object
-# whose data/models array holds ids or objects with id), "lines" (one id per
-# line) or "markdown-code" (inline code spans that start with prefix; the
-# public model pages list ids that way). Only HTTPS URLs are accepted. Pages
-# read 2026-11-19 (both answer without a key):
-#   claude-code: https://platform.claude.com/docs/en/models/overview.md, prefix "claude-"
-#   codex:       https://learn.chatgpt.com/docs/models.md, prefix "gpt-"
 [[models.provider]]
 name = "anthropic"
 runner = "claude-code"
@@ -126,7 +117,6 @@ no_training = { checked_on = "2026-11-20", source = "https://example.com/the-pro
 allowed = ["claude-opus-4-8"]
 allow_default = true
 max_sessions = 0
-model_list = { url = "https://platform.claude.com/docs/en/models/overview.md", format = "markdown-code", prefix = "claude-" }
 
 # Optional third runner (Linux only), no actual provider is selected here.
 # [[models.provider]]

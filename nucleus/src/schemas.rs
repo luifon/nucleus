@@ -22,7 +22,6 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::broker::alert::SCHEMA,
     &nucleus_core::chore_state::SCHEMA,
     &nucleus_core::chore_state::MACHINE_SCHEMA,
-    &nucleus_core::models::check::SCHEMA,
     &nucleus_core::session_index::SCHEMA,
     &nucleus_core::skill_learner::SCHEMA,
     &nucleus_core::tasks::SCHEMA,
@@ -96,7 +95,6 @@ mod tests {
             (nucleus_core::skill_learner::SCHEMA.db, nucleus_core::skill_learner::open(root).await.unwrap()),
             (nucleus_core::usage::schema::SCHEMA.db, nucleus_core::usage::open(root).await.unwrap()),
             (nucleus_core::vault::check::SCHEMA.db, nucleus_core::vault::check::open(root).await.unwrap()),
-            (nucleus_core::models::check::SCHEMA.db, nucleus_core::models::check::open(root).await.unwrap()),
             (reminders::store::SCHEMA.db, reminders::store::open(&root.join(reminders::store::SCHEMA.db)).await.unwrap()),
         ];
         for (db, pool) in opened {

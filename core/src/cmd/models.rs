@@ -1,4 +1,5 @@
-//! Display the model provider settings and run the model list check.
+//! Display the model provider settings. The model list check and the
+//! monthly comparison were removed (ADR-052, third round).
 
 use crate::models::ModelsConfig;
 use anyhow::Result;
@@ -20,122 +21,11 @@ enum Cmd {
     /// when the table passes every rule (review C2-02). The WhatsApp bot
     /// runs this in its workspace root.
     Fallback,
-    /// The daily read of each provider's model list (the `models-check`
-    /// job): stores the ids in memory/models.db and names new models.
-    Check {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show the stored provider model lists.
-    Record {
-        #[arg(long)]
-        json: bool,
-        /// The monthly comparison's input: the stored lists (ids inside a
-        /// data fence). The comparison is
-        /// recorded when its reply is delivered.
-        #[arg(long)]
-        for_comparison: bool,
-    },
-    /// Exit 0 when the monthly comparison is due (none this month, or a
-    /// provider added a model since the last one); 1 otherwise.
-    Due,
-    /// The comparison's open recommendation.
-    Recommendation {
-        #[command(subcommand)]
-        cmd: RecommendationCmd,
-    },
-}
-
-#[derive(Subcommand)]
-enum RecommendationCmd {
-    /// Print it (plain text).
-    Show,
-    /// Close it (the operator's terminal).
-    Dismiss,
 }
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     match cli.cmd {
-        Cmd::Check { json } => {
-            let settings = crate::config::Settings::load()?;
-            let ws = settings.workspace_root()?;
-            let reads = crate::models::check::check(&ws, &settings.models, false, chrono::Utc::now()).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&reads)?);
-                return Ok(());
-            }
-            for r in &reads {
-                match r.status.as_str() {
-                    "ok" => println!("{}: {} model(s){}", r.provider, r.models, if r.new_models.is_empty() { String::new() } else { format!("; new: {}", r.new_models.join(", ")) }),
-                    "not-available" => println!("{}: not available ({})", r.provider, r.detail),
-                    _ => println!("{}: the read failed ({})", r.provider, r.detail),
-                }
-            }
-            if reads.is_empty() {
-                println!("no provider in [models]");
-            }
-            Ok(())
-        }
-        Cmd::Record { json, for_comparison } => {
-            let settings = crate::config::Settings::load()?;
-            let ws = settings.workspace_root()?;
-            let lists = match crate::models::check::open_read_only(&ws).await? {
-                Some(pool) => {
-                    let l = crate::models::check::lists(&pool).await;
-                    pool.close().await;
-                    l?
-                }
-                None => Default::default(),
-            };
-            if for_comparison {
-                // Review C6R-4: printing the input records nothing; the
-                // fire's delivery records the comparison.
-                print!("{}", crate::models::check::comparison_input(&lists));
-                return Ok(());
-            }
-            if json {
-                println!("{}", serde_json::to_string_pretty(&lists)?);
-            } else {
-                for (provider, ids) in lists {
-                    println!("{provider}: {}", ids.join(", "));
-                }
-            }
-            Ok(())
-        }
-        Cmd::Due => {
-            let settings = crate::config::Settings::load()?;
-            let ws = settings.workspace_root()?;
-            let pool = crate::models::check::open(&ws).await?;
-            let due = crate::models::check::due(&pool, chrono::Utc::now(), crate::claude_session::nucleus_tz()).await;
-            pool.close().await;
-            std::process::exit(if due? { 0 } else { 1 });
-        }
-        Cmd::Recommendation { cmd } => {
-            let settings = crate::config::Settings::load()?;
-            let ws = settings.workspace_root()?;
-            match cmd {
-                RecommendationCmd::Show => {
-                    let Some(pool) = crate::models::check::open_read_only(&ws).await? else {
-                        println!("no recommendation");
-                        return Ok(());
-                    };
-                    match crate::models::check::open_recommendation(&pool).await? {
-                        Some((id, text, at)) => println!("recommendation #{id} (filed {at}; model text, not applied):\n{text}"),
-                        None => println!("no recommendation"),
-                    }
-                    pool.close().await;
-                }
-                RecommendationCmd::Dismiss => {
-                    super::agents::require_human(&crate::caller::detect(&ws).await?, "dismiss a model recommendation")?;
-                    let pool = crate::models::check::open(&ws).await?;
-                    let done = crate::models::check::dismiss_recommendation(&pool).await?;
-                    pool.close().await;
-                    println!("{}", if done { "dismissed" } else { "no recommendation was open" });
-                }
-            }
-            Ok(())
-        }
         Cmd::Fallback => {
             let root = std::env::current_dir()?;
             println!("{}", serde_json::to_string(&crate::models::fallback_report(&root))?);

@@ -170,14 +170,3 @@ claude = true
 systemd_service = ["KillMode=process"]
 launchd_abandon_process_group = true
 log = "generations-supervisor.log"
-
-[[job]]
-name = "models-check"
-description = "Nucleus daily read of the providers' model lists (ADR-049 C6)"
-notes = """
-ADR-049 §4.2: each provider's model list is read once a day from the source
-its [models] entry names (model_list); a provider without one is recorded as
-"not available". Stores model ids only, in memory/models.db."""
-command = ["{bin}", "models", "check"]
-calendar = [{ hour = 6, minute = 20 }]
-log = "models-check.log"

@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-pub mod check;
-
 /// The task link with the runner the task's session starts in.
 pub const RUNNER_LINK: &str = "runner";
 /// The task link with the model; [`DEFAULT_MODEL`] for the program's
@@ -171,11 +169,10 @@ pub struct Provider {
     /// reading of its limit exists.
     #[serde(default)]
     pub usage_guard: Option<bool>,
-    /// Where the daily check reads this provider's model list (ADR-049
-    /// §4.2, C6): `"none"` or absent (the read is "not available"), or a
-    /// source `{ url, format, prefix }` (`check::ListSource`).
-    #[serde(default)]
-    pub model_list: Option<check::ModelList>,
+    /// The model check that read `model_list` was removed (ADR-052, third
+    /// round); an old key loads with one warning.
+    #[serde(default, rename = "model_list", skip_serializing, deserialize_with = "ignore_legacy_model_list")]
+    _legacy_model_list: (),
 }
 
 impl Provider {
@@ -203,6 +200,13 @@ fn ignore_legacy_levels<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Re
     Ok(())
 }
 
+fn ignore_legacy_model_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| eprintln!("warning: ignoring the removed model_list of [[models.provider]] in nucleus.toml"));
+    Ok(())
+}
+
 /// Why a table is refused. Code-owned texts; each starts with its rule's
 /// name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,7 +220,6 @@ pub enum TableError {
     BadDate { what: String, value: String },
     FallbackNotAllowed(String),
     GuardWithoutReading(String),
-    ModelListBad { provider: String, why: String },
 }
 
 impl std::fmt::Display for TableError {
@@ -231,9 +234,7 @@ impl std::fmt::Display for TableError {
             NoTraining(p) => write!(f, "models-no-training: provider {p} has no no_training = {{ checked_on, source }}: a provider is used only after its terms were read and exclude training on the operator's content"),
             BadDate { what, value } => write!(f, "models-bad-date: {what} is {value:?}, not a date YYYY-MM-DD"),
             FallbackNotAllowed(m) => write!(f, "models-fallback-not-allowed: claude_code_fallback is {m}, which is not an allowed model of a claude-code provider"),
-            GuardWithoutReading(p) => write!(f, "models-guard-without-reading: provider {p} states usage_guard = true, but only a claude-code provider has a reading of its weekly limit"),
-            ModelListBad { provider, why } => write!(f, "models-list-bad: provider {provider}'s model_list {why}"),
-        }
+            GuardWithoutReading(p) => write!(f, "models-guard-without-reading: provider {p} states usage_guard = true, but only a claude-code provider has a reading of its weekly limit"),        }
     }
 }
 
@@ -272,9 +273,6 @@ impl ModelsConfig {
             }
             if p.usage_guard == Some(true) && RunnerId::parse(&p.runner) != Some(RunnerId::ClaudeCode) {
                 return Err(TableError::GuardWithoutReading(p.name.clone()));
-            }
-            if let Some(l) = &p.model_list {
-                l.validate().map_err(|why| TableError::ModelListBad { provider: p.name.clone(), why })?;
             }
             match &p.no_training {
                 None => return Err(TableError::NoTraining(p.name.clone())),

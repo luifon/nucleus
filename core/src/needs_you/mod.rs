@@ -56,10 +56,6 @@ pub enum Kind {
     FailedFire,
     /// Job applications that need action.
     JobApplication,
-    /// ADR-049 C2: a model that answered for an entry without `model` and
-    /// is not in its provider's `allowed` list; ADR-049 C6: the monthly
-    /// comparison's open recommendation.
-    Model,
 }
 
 impl Kind {
@@ -73,7 +69,6 @@ impl Kind {
             Kind::Backup => "backup",
             Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
-            Kind::Model => "model",
         }
     }
 }
@@ -129,9 +124,6 @@ pub enum Pending {
     FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
     /// A job application that needs action.
     JobApplication { id: i64 },
-    /// ADR-049 C6: the monthly comparison's open recommendation `id` (its
-    /// text is source text, dashboard only).
-    ModelRecommendation { id: i64 },
     /// A standing session start problem: its cause and how many starts
     /// failed on it (`runner::start_problems`).
     StartProblem { cause: crate::runner::StartError, count: u64 },
@@ -167,7 +159,6 @@ impl Pending {
             Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
             Pending::StartProblem { .. } => Kind::SessionStart,
-            Pending::ModelRecommendation { .. } => Kind::Model,
         }
     }
 
@@ -276,12 +267,6 @@ impl Pending {
                 format!("act on application #{id}"),
                 format!("/needs-you?application={id}"),
             ),
-            Pending::ModelRecommendation { id } => w(
-                id,
-                "the monthly model comparison recommends a change".into(),
-                "read it on the dashboard; apply it yourself in nucleus.toml, or dismiss it with `nucleus models recommendation dismiss`".into(),
-                format!("/needs-you?model_recommendation={id}"),
-            ),
             Pending::StartProblem { ref cause, count } => Written {
                 numbered: false,
                 ..w(
@@ -326,7 +311,6 @@ impl Pending {
             Pending::SkillSuggestion { .. } => {
                 Some("the suggestion's rationale (reviewer text)")
             }
-            Pending::ModelRecommendation { .. } => Some("the model comparison's recommendation (model text)"),
             _ => None,
         }
     }
@@ -485,7 +469,6 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::AutoEdits { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::ModelTable { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::StartProblems { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
@@ -511,7 +494,6 @@ mod tests {
                 "skill suggestions",
                 "learned changes",
                 "off-site backup",
-                "model table",
                 "session start problems",
                 "job applications"
             ]
@@ -567,10 +549,6 @@ mod tests {
             (
                 Pending::JobApplication { id: 3 },
                 "job application #3 · needs action → act on application #3",
-            ),
-            (
-                Pending::ModelRecommendation { id: 4 },
-                "model #4 · the monthly model comparison recommends a change → read it on the dashboard; apply it yourself in nucleus.toml, or dismiss it with `nucleus models recommendation dismiss`",
             ),
             (
                 Pending::StartProblem { cause: crate::runner::StartError::AddedFolderConfirmation, count: 3 },
@@ -637,19 +615,19 @@ mod tests {
         let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
             "s",
             vec![
-                Entry::new(Pending::ModelRecommendation { id: 3 }).with_source_text(long),
+                Entry::new(Pending::SkillSuggestion { waiting: 1, patches: 0 }).with_source_text(long),
                 // A kind without a source label never shows source text.
                 Entry::new(Pending::JobApplication { id: 2 }).with_source_text("MODEL TEXT"),
             ],
         ))];
         let list = collect(&sources, &rules).await;
-        let skill = list.lines.iter().find(|l| l.kind == Kind::Model).unwrap();
+        let skill = list.lines.iter().find(|l| l.kind == Kind::SkillSuggestion).unwrap();
         let text = skill.source_text.as_deref().unwrap();
         assert!(!text.contains("supersecretvalue123"));
         assert!(text.contains("[redacted]"));
         assert!(text.chars().count() <= SOURCE_TEXT_CHARS);
         assert!(text.ends_with('…'));
-        assert!(skill.source_label.as_deref().unwrap().contains("recommendation"));
+        assert!(skill.source_label.as_deref().unwrap().contains("rationale"));
         assert!(!skill.text.contains("Use it daily"), "the line never carries source text");
         let work = list.lines.iter().find(|l| l.kind == Kind::JobApplication).unwrap();
         assert_eq!((work.source_text.as_deref(), work.source_label.as_deref()), (None, None));
@@ -674,15 +652,11 @@ mod tests {
                 Entry::new(Pending::JobApplication { id: 9 }),
                 Entry::new(Pending::FailedFire { reminder: 1, failures: 1, paused: true, one_shot: true }),
                 Entry::new(Pending::JobApplication { id: 2 }),
-                Entry::new(Pending::ModelRecommendation { id: 4 }),
             ],
         ))];
         let list = collect(&sources, &CredentialRules::default()).await;
         let order: Vec<(Kind, i64)> = list.lines.iter().map(|l| (l.kind, l.number)).collect();
-        assert_eq!(
-            order,
-            vec![(Kind::FailedFire, 1), (Kind::JobApplication, 2), (Kind::JobApplication, 9), (Kind::Model, 4)]
-        );
+        assert_eq!(order, vec![(Kind::FailedFire, 1), (Kind::JobApplication, 2), (Kind::JobApplication, 9)]);
         assert_eq!(
             list.lines[0].text,
             "reminder #1 · paused after 1 failed fire → fix reminder #1, then resume or cancel it"

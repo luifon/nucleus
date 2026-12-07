@@ -368,11 +368,6 @@ bot, ADR-052; a stored reminder that still names it fails on that channel):
   on `--channels calendar` create one event per fire — fine for
   occasional recurrence, wrong for "every weekday" (you'd flood the
   calendar). Prefer `whatsapp-dm` or `ntfy` for those.
-- `model-recommendation` — only for the monthly model comparison
-  (ADR-049 C6): the skill-fire's reply is filed as the one open model
-  recommendation in `memory/models.db` (a needs-you item; the dashboard
-  shows its text, nothing is sent anywhere). A reply of exactly
-  `HEARTBEAT_OK` files nothing.
 - `ntfy` — push notification to the operator's phone through the ntfy
   server in `NUCLEUS_NTFY_URL` (ADR-037), on the topic in
   `NUCLEUS_NTFY_TOPIC`, with the publish-only token in

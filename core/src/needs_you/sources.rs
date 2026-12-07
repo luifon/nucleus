@@ -405,31 +405,6 @@ mod connected_tests {
 
 }
 
-/// Recommendations from the model comparison store.
-pub struct ModelTable {
-    pub workspace_root: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl Source for ModelTable {
-    fn name(&self) -> &'static str {
-        "model table"
-    }
-
-    async fn pending(&self) -> Result<Vec<Entry>> {
-        use crate::models::check;
-        let mut out = Vec::new();
-        if let Some(pool) = check::open_read_only(&self.workspace_root).await? {
-            let r = check::open_recommendation(&pool).await;
-            pool.close().await;
-            if let Some((id, text, filed_at)) = r? {
-                out.push(Entry::new(Pending::ModelRecommendation { id }).with_source_text(text).since(filed_at));
-            }
-        }
-        Ok(out)
-    }
-}
-
 
 
 

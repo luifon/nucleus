@@ -13,7 +13,6 @@ export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
   { kind: "backup", label: "off-site backup" },
   { kind: "failed_fire", label: "failed reminder fires" },
   { kind: "job_application", label: "job applications" },
-  { kind: "model", label: "models" },
 ];
 
 export type KindGroup = { kind: NeedsYouKind; label: string; lines: NeedsYouLine[] };

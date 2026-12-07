@@ -73,7 +73,6 @@ async fn migrate(root: &Path) -> Result<()> {
         core::chore_state::MACHINE_SCHEMA,
         core::chore_state::open_machine(root)
     );
-    store!(core::models::check::SCHEMA, core::models::check::open(root));
     store!(core::session_index::SCHEMA, core::session_index::open(root));
     store!(core::skill_learner::SCHEMA, core::skill_learner::open(root));
     store!(core::tasks::SCHEMA, core::tasks::open(root));

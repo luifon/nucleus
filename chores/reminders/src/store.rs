@@ -22,16 +22,12 @@
 //!                       Calendar MCP (ADR-007)
 //!   - "ntfy"          → push notification to the operator's phone through
 //!                       the ntfy server in NUCLEUS_NTFY_URL (ADR-037)
-//!   - "model-recommendation" → the reply of the monthly model comparison
-//!                       (ADR-049 C6) is filed as the one open
-//!                       recommendation in memory/models.db: a needs-you
-//!                       item whose text the dashboard shows; nothing is
-//!                       sent anywhere
 //!
 //! Rows that name "discord-home" remain from the removed Discord bot
 //! (ADR-052, third round). They load and are listed; a new reminder cannot
 //! name it, and a due one fails on that channel with a message that says how
-//! to change it.
+//! to change it. "model-recommendation" was removed in the same round with
+//! the model check; a new reminder cannot name it either.
 //!
 //! Brain-dump group routing is NOT exposed as a reminder channel: the
 //! brain-dump pipeline owns that surface (capture-only). Reminders go
@@ -57,15 +53,11 @@ pub const CHANNEL_CALENDAR: &str = "calendar";
 /// Push notification through ntfy (ADR-037). Unavailable unless the three
 /// NUCLEUS_NTFY_* variables are set.
 pub const CHANNEL_NTFY: &str = "ntfy";
-/// ADR-049 C6: file the skill-fire's reply as the model comparison's
-/// recommendation (`nucleus_core::models::check::file_recommendation`).
-pub const CHANNEL_MODEL_RECOMMENDATION: &str = "model-recommendation";
 
 pub const KNOWN_CHANNELS: &[&str] = &[
     CHANNEL_WHATSAPP_DM,
     CHANNEL_CALENDAR,
     CHANNEL_NTFY,
-    CHANNEL_MODEL_RECOMMENDATION,
 ];
 
 /// Per-channel retry budget before marking the channel `failed` for this fire.
