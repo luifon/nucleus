@@ -127,6 +127,11 @@
 .home-page .home-overdue { color: #ff8386; }
 .home-page .home-urgent { color: var(--home-amber); }
 .home-page .home-holiday, .home-page .home-holiday-note { color: var(--home-amber); }
+.home-page .home-offline { color: var(--home-amber); font-size: 11px; margin: 4px 0; }
+.home-pending { border: 1px dashed var(--home-line); border-radius: 4px; padding: 4px 8px; margin: 6px 0; font-size: 11px; }
+.home-pending h4 { margin: 0 0 4px; color: var(--home-muted); font-size: 11px; font-weight: normal; }
+.home-pending ul { margin: 0; padding-left: 16px; }
+.home-pending small { color: var(--home-muted); }
 .home-filters { margin: 8px 0; }
 .home-filters summary { color: var(--home-muted); font-size: 11px; }
 .home-filters .home-controls { margin-top: 6px; }

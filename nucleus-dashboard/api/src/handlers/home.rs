@@ -6,7 +6,10 @@ use axum::{
 };
 use chrono::{NaiveDate, Utc};
 use nucleus_core::{
-    attention,
+    attention::{
+        self,
+        remote::{Added, Offline, Remote},
+    },
     claude_session::nucleus_tz,
     home,
 };
@@ -71,7 +74,33 @@ fn unavailable(error: anyhow::Error) -> HomeError {
     )
 }
 
+/// An error of the list on the homelab. The homelab's refusals arrive as
+/// text, so they are recognised by the texts of the local errors.
+fn remote_error(error: anyhow::Error) -> HomeError {
+    if error.is::<Offline>() {
+        return HomeError(StatusCode::SERVICE_UNAVAILABLE, error.to_string());
+    }
+    let text = format!("{error:#}");
+    let conflict = [attention::Conflict.to_string(), attention::FilingConflict.to_string()];
+    if conflict.iter().any(|c| text.contains(c.as_str())) {
+        return HomeError(StatusCode::CONFLICT, text);
+    }
+    if text.contains("task not found") {
+        return HomeError(StatusCode::NOT_FOUND, "Task not found.".into());
+    }
+    if text.contains("category not found") {
+        return HomeError(StatusCode::BAD_REQUEST, "Choose a category from the attention ledger.".into());
+    }
+    if text.starts_with("The homelab is not reachable") {
+        return HomeError(StatusCode::SERVICE_UNAVAILABLE, text);
+    }
+    HomeError(StatusCode::BAD_REQUEST, text)
+}
+
 fn ledger_error(error: anyhow::Error) -> HomeError {
+    if error.is::<attention::UnknownCategory>() {
+        return HomeError(StatusCode::BAD_REQUEST, "Choose a category from the attention ledger.".into());
+    }
     if error.is::<attention::Conflict>() || error.is::<attention::FilingConflict>() {
         return HomeError(StatusCode::CONFLICT, error.to_string());
     }
@@ -106,6 +135,13 @@ impl HomeState {
         Ok(())
     }
 
+    /// The list on the homelab, when `[needs_me] mode = "remote"`. Read for
+    /// each request, so a switch of the mode needs no restart.
+    fn remote(&self) -> Result<Option<Remote>, HomeError> {
+        self.ensure_attention()?;
+        Remote::for_workspace(&self.workspace).map_err(unavailable)
+    }
+
     async fn read_ledger(&self, confirmed: bool) -> Result<Option<SqlitePool>, HomeError> {
         if confirmed {
             return self.ledger().await.map(Some);
@@ -115,6 +151,10 @@ impl HomeState {
     }
 
     pub(crate) async fn prepare_ledger(&self) {
+        // In remote mode the local file is not opened at all.
+        if matches!(Remote::for_workspace(&self.workspace), Ok(Some(_))) {
+            return;
+        }
         if self.config.has(home::WidgetId::Attention) {
             match attention::open_existing(&self.workspace).await {
                 Ok(Some(ledger)) => ledger.close().await,
@@ -180,6 +220,10 @@ async fn queue(
     State(state): State<Arc<HomeState>>,
     confirmed: Option<Extension<ConfirmedRead>>,
 ) -> ApiResult<home::AttentionHome> {
+    if let Some(remote) = state.remote()? {
+        let (listing, origin, pending) = remote.listing(true).await.map_err(remote_error)?;
+        return Ok(Json(home::attention_home_from(listing, origin, pending, Utc::now(), nucleus_tz())));
+    }
     let listing = match state.read_ledger(confirmed.is_some()).await? {
         Some(pool) => attention::listing(&pool, true).await.map_err(unavailable)?,
         None => attention::Listing { categories: Vec::new(), items: Vec::new() },
@@ -195,7 +239,7 @@ async fn file(
     State(state): State<Arc<HomeState>>,
     headers: HeaderMap,
     Json(fields): Json<FileAttention>,
-) -> ApiResult<attention::Item> {
+) -> Result<Response, HomeError> {
     same_origin(&headers)?;
     state.ensure_attention()?;
     let input = attention::NewItem {
@@ -209,11 +253,19 @@ async fn file(
         due_at: fields.due_at,
         urgent: Some(fields.urgent),
     };
+    if let Some(remote) = state.remote()? {
+        // 202: the homelab did not answer; the task is kept and added later.
+        return Ok(match remote.add(input).await.map_err(remote_error)? {
+            Added::Filed(item) => Json(item).into_response(),
+            kept => (StatusCode::ACCEPTED, Json(kept.into_output())).into_response(),
+        });
+    }
     Ok(Json(
         attention::add(&state.ledger().await?, input)
             .await
             .map_err(ledger_error)?,
-    ))
+    )
+    .into_response())
 }
 
 async fn edit(
@@ -227,6 +279,12 @@ async fn edit(
     let Json(fields) = payload.map_err(|error| HomeError(error.status(), error.body_text()))?;
     let input = attention::Edit::parse(&fields)
         .map_err(|error| HomeError(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+    if let Some(remote) = state.remote()? {
+        let args = ["edit".to_owned(), "--from-dashboard".into(), id];
+        let value = remote.write(&args, &fields.to_string()).await.map_err(remote_error)?;
+        drop(input);
+        return serde_json::from_value(value).map(Json).map_err(|e| unavailable(e.into()));
+    }
     Ok(Json(
         attention::edit(&state.ledger().await?, &id, input, &fields, "dashboard")
             .await
@@ -239,6 +297,10 @@ async fn history(
     Path(id): Path<String>,
     confirmed: Option<Extension<ConfirmedRead>>,
 ) -> ApiResult<attention::AttentionHistory> {
+    if let Some(remote) = state.remote()? {
+        let (history, _) = remote.history(&id).await.map_err(remote_error)?;
+        return Ok(Json(home::project_history(history, nucleus_tz())));
+    }
     let pool = state.read_ledger(confirmed.is_some()).await?
         .ok_or_else(|| HomeError(StatusCode::NOT_FOUND, "Attention item not found.".into()))?;
     let history = attention::history(&pool, &id)
@@ -547,5 +609,63 @@ mod tests {
             data["recent"],
             json!([{"title":"Stable example", "path":"0-Inbox/sample.md"}])
         );
+    }
+
+    /// ADR-051, "One list on the homelab": with the homelab unreachable the
+    /// queue comes from the copy and says so, a filed task is kept (202)
+    /// and shown apart from the list, and an edit is refused with the
+    /// plain message. The local file is never created.
+    #[tokio::test]
+    async fn an_offline_homelab_shows_the_copy_keeps_adds_and_refuses_edits() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let sync = root.path().join("vault/.needs-me");
+        let ssh = root.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\necho 'ssh: Could not resolve hostname' >&2\nexit 255\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            root.path().join("nucleus.toml"),
+            format!(
+                "[needs_me]\nmode = \"remote\"\nssh_host = \"h\"\nprogram = \"/needs-me\"\nsync_dir = \"{}\"\nssh_program = \"{}\"\ncall_timeout_secs = 2\nconnect_timeout_secs = 1\n",
+                sync.display(),
+                ssh.display()
+            ),
+        )
+        .unwrap();
+        let homelab = attention::open_file(&root.path().join("homelab/attention.db"), true).await.unwrap();
+        attention::add_category(&homelab, "Example").await.unwrap();
+        attention::add(&homelab, serde_json::from_value(json!({"category":"Example","title":"On the list","source":"cli"})).unwrap())
+            .await
+            .unwrap();
+        let dir = attention::pending::SyncDir::new(&sync);
+        attention::snapshot::publish(&homelab, &dir, Utc::now(), chrono::TimeDelta::hours(1)).await.unwrap();
+        let state = Arc::new(HomeState {
+            config: home::HomeConfig::default(),
+            sources: home::Sources::default(),
+            workspace: root.path().to_owned(),
+            vault: root.path().to_owned(),
+        });
+        state.prepare_ledger().await;
+        let app = router(state, open_gate());
+        let file_body = json!({
+            "request_id": uuid::Uuid::new_v4(), "title": "Filed offline",
+            "category": "Example", "urgent": false
+        });
+        let (status, kept) = request(&app, "/attention", Some(file_body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{kept}");
+        assert_eq!(kept["pending"]["title"], "Filed offline");
+        let (status, queue) = request(&app, "/attention", None).await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        assert_eq!(queue["origin"]["source"], "snapshot");
+        assert!(queue["origin"]["taken_at"].is_string());
+        assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "the kept add is not in the list");
+        assert_eq!(queue["pending"]["label"], "pending, not yet on the list");
+        assert_eq!(queue["pending"]["adds"][0]["title"], "Filed offline");
+        let id = queue["rows"][0]["item"]["id"].as_str().unwrap().to_owned();
+        let edit = json!({"expected_updated_at": queue["rows"][0]["item"]["updated_at"], "status": "completed"});
+        let (status, refused) = request(&app, &format!("/attention/{id}"), Some(edit)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused["error"].as_str().unwrap().contains("The change was not made. Do it again when the homelab is back."));
+        assert!(!root.path().join("memory/attention.db").exists());
     }
 }

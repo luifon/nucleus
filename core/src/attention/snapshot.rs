@@ -121,8 +121,7 @@ pub async fn digest(db: &SqlitePool, tables: Option<&[&str]>) -> Result<Digest> 
 }
 
 /// The row a published snapshot carries.
-#[derive(Serialize, Debug, Clone, PartialEq, Eq, ts_rs::TS)]
-#[ts(export, rename = "SnapshotInfo")]
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct Info {
     /// When the homelab made the copy (its own clock).
     pub taken_at: String,

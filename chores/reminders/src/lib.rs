@@ -1187,8 +1187,15 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
     // delays a reminder. Ledger errors are logged; pending filings stay in
     // reminders.db and are retried on the next tick.
     file_pending_series(&pool, workspace_root).await;
-    if let Err(e) = materialize_series(workspace_root, Utc::now()).await {
-        tracing::warn!(err = %format!("{e:#}"), "recurring series pass failed");
+    match nucleus_core::attention::remote::Remote::for_workspace(workspace_root) {
+        // The homelab job runs the schedule pass next to the list.
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Err(e) = materialize_series(workspace_root, Utc::now()).await {
+                tracing::warn!(err = %format!("{e:#}"), "recurring series pass failed");
+            }
+        }
+        Err(e) => tracing::warn!(err = %format!("{e:#}"), "reading the needs_me settings failed"),
     }
     Ok(())
 }
@@ -1231,25 +1238,54 @@ async fn file_pending_series(pool: &sqlx::SqlitePool, workspace_root: &Path) {
             return;
         }
     };
-    let db = match nucleus_core::attention::open(workspace_root).await {
-        Ok(db) => Some(db),
+    use nucleus_core::attention::remote::{Offline, Remote};
+    // In remote mode each filing is one SSH call to the homelab. After the
+    // first call the homelab does not answer, the rest wait for the next
+    // tick without a call, so one tick spends at most one call deadline on
+    // an unreachable homelab.
+    let remote = match Remote::for_workspace(workspace_root) {
+        Ok(remote) => remote,
         Err(e) => {
-            tracing::warn!(err = %format!("{e:#}"), "opening the attention ledger failed");
-            None
+            tracing::warn!(err = %format!("{e:#}"), "reading the needs_me settings failed");
+            return;
         }
     };
-    for (reminder_id, slot, attempts) in pending {
-        let result = match (&db, chrono::NaiveDate::parse_from_str(&slot, "%Y-%m-%d")) {
-            (None, _) => Err(anyhow!("attention ledger unavailable")),
-            (_, Err(e)) => Err(anyhow!("stored slot {slot:?} is not a date: {e}")),
-            (Some(db), Ok(day)) => {
-                nucleus_core::attention::series::reminder_fired(db, reminder_id, day).await
+    let db = match &remote {
+        Some(_) => None,
+        None => match nucleus_core::attention::open(workspace_root).await {
+            Ok(db) => Some(db),
+            Err(e) => {
+                tracing::warn!(err = %format!("{e:#}"), "opening the attention ledger failed");
+                None
             }
+        },
+    };
+    let mut offline = false;
+    for (reminder_id, slot, attempts) in pending {
+        if offline {
+            break;
+        }
+        let result: Result<usize> = match (&remote, &db, chrono::NaiveDate::parse_from_str(&slot, "%Y-%m-%d")) {
+            (_, _, Err(e)) => Err(anyhow!("stored slot {slot:?} is not a date: {e}")),
+            (Some(remote), _, Ok(day)) => {
+                let args = ["reminder-fired".to_owned(), reminder_id.to_string(), day.to_string()];
+                match remote.write(&args, "").await {
+                    Ok(value) => Ok(value.as_array().map_or(0, Vec::len)),
+                    Err(e) => {
+                        offline = e.is::<Offline>();
+                        Err(e)
+                    }
+                }
+            }
+            (None, None, _) => Err(anyhow!("attention ledger unavailable")),
+            (None, Some(db), Ok(day)) => nucleus_core::attention::series::reminder_fired(db, reminder_id, day)
+                .await
+                .map(|filed| filed.len()),
         };
         let error = match &result {
             Ok(filed) => {
-                if !filed.is_empty() {
-                    tracing::info!(id = reminder_id, count = filed.len(), %slot, "reminder fire filed series tasks");
+                if *filed > 0 {
+                    tracing::info!(id = reminder_id, count = filed, %slot, "reminder fire filed series tasks");
                 }
                 None
             }
@@ -2200,6 +2236,38 @@ mod series_filing_tests {
         let items = attention::listing(&db, false).await.unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Monthly statements");
+    }
+
+    /// ADR-051, "One list on the homelab": with the list on an unreachable
+    /// homelab, one tick makes one SSH call, the filings stay recorded for
+    /// the next tick, and the local ledger is not created.
+    #[tokio::test]
+    async fn an_unreachable_homelab_costs_one_call_per_tick_and_keeps_the_filings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let calls = root.join("calls");
+        let ssh = root.join("ssh");
+        std::fs::write(&ssh, format!("#!/bin/sh\necho call >> '{}'\nexit 255\n", calls.display())).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            root.join("nucleus.toml"),
+            format!(
+                "[needs_me]\nmode = \"remote\"\nssh_host = \"h\"\nprogram = \"/needs-me\"\nsync_dir = \"{}\"\nssh_program = \"{}\"\n",
+                root.join("sync").display(),
+                ssh.display()
+            ),
+        )
+        .unwrap();
+        let pool = store::open(&root.join("memory/reminders.db")).await.unwrap();
+        store::record_series_filing(&pool, 46, "2026-12-01").await.unwrap();
+        store::record_series_filing(&pool, 47, "2026-12-01").await.unwrap();
+        store::record_series_filing(&pool, 48, "2026-12-01").await.unwrap();
+        file_pending_series(&pool, root).await;
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        assert_eq!(store::pending_series_filings(&pool).await.unwrap().len(), 3);
+        assert!(!root.join("memory/attention.db").exists());
     }
 }
 

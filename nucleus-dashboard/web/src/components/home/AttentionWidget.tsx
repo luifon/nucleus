@@ -5,6 +5,8 @@ import type { AttentionEdit } from "@/lib/api/generated/AttentionEdit";
 import type { AttentionHistory } from "@/lib/api/generated/AttentionHistory";
 import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
 import type { AttentionItem } from "@/lib/api/generated/AttentionItem";
+import type { LedgerOrigin } from "@/lib/api/generated/LedgerOrigin";
+import type { PendingBlock } from "@/lib/api/generated/PendingBlock";
 import { useFetch, usePollWhile } from "@/lib/hooks";
 import { color, dateInput, displayDate, palette, SettingWarning, SourceError, Tile } from "./shared";
 
@@ -63,6 +65,8 @@ export default function AttentionWidget({ filters, colors, timezone, refresh, se
     <SettingWarning active={settingsWarning} />
     <SourceError error={queue.error} retained={!!data} />
     {queue.loading && <p className="home-muted">Loading tasks…</p>}
+    {data?.origin && <OfflineNote origin={data.origin} timezone={timezone} />}
+    {data?.pending && <PendingAdds block={data.pending} timezone={timezone} />}
     {data && <>
       <div className="home-controls">
         {(["Attention", "By date", "History"] as const).map((option) =>
@@ -119,6 +123,35 @@ export default function AttentionWidget({ filters, colors, timezone, refresh, se
       </div>
     </>}
   </Tile>;
+}
+
+const copyTime: Intl.DateTimeFormatOptions = { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" };
+
+/// Shown when the list was read from the homelab's copy.
+export function OfflineNote({ origin, timezone }: { origin: LedgerOrigin; timezone: string }) {
+  if (origin.source !== "snapshot") return null;
+  return <p className="home-offline" role="status" title={origin.note}>
+    Homelab offline, copy of {origin.taken_at ? displayDate(origin.taken_at, timezone, copyTime) : "unknown time"}.
+    {" "}Only new tasks can be filed until it is back.
+  </p>;
+}
+
+/// Adds kept on this machine that are not on the list yet, and the ones the
+/// homelab could not apply. Shown apart from the list.
+export function PendingAdds({ block, timezone }: { block: PendingBlock; timezone: string }) {
+  return <section className="home-pending" aria-label={block.label}>
+    <h4>{block.label}</h4>
+    <ul>
+      {block.adds.map((entry) => <li key={entry.file}>
+        {entry.title ?? entry.file}{entry.category && <small> {entry.category}</small>}
+        {entry.made_at && <small> kept {displayDate(entry.made_at, timezone, copyTime)}</small>}
+        {entry.reason && <small className="home-overdue"> {entry.reason}</small>}
+      </li>)}
+      {block.failed.map((entry) => <li key={entry.file} className="home-overdue">
+        Not applied: {entry.title ?? entry.file}{entry.reason && <small> {entry.reason}</small>}
+      </li>)}
+    </ul>
+  </section>;
 }
 
 function TaskDate({ value, label, timezone }: { value: string | null; label: string; timezone: string }) {

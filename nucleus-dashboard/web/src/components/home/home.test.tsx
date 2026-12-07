@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
-import { historyDetails, keepEditedRow } from "./AttentionWidget";
+import { historyDetails, keepEditedRow, OfflineNote, PendingAdds } from "./AttentionWidget";
 import { dateInput, displayDate, SettingWarning } from "./shared";
 
 test("history shows who changed each field and both values", () => {
@@ -27,6 +27,27 @@ test("a malformed imported date has a display fallback and an empty date editor"
   expect(dateInput("undated import", "UTC")).toBe("");
   expect(displayDate("2025-02-30", "UTC")).toBe("Date unavailable");
   expect(dateInput("2025-01-02T02:00:00+00:00", "America/Los_Angeles")).toBe("2025-01-01");
+});
+
+test("a list read from the homelab's copy says so with the date and time of the copy", () => {
+  const html = renderToStaticMarkup(<OfflineNote timezone="UTC"
+    origin={{ source: "snapshot", taken_at: "2026-12-06T14:05:00Z", note: "The homelab is not reachable." }} />);
+  expect(html).toContain("Homelab offline, copy of");
+  expect(html).toContain("2026");
+  expect(html).toMatch(/14:05|02:05/);
+  expect(renderToStaticMarkup(<OfflineNote timezone="UTC" origin={{ source: "homelab" }} />)).toBe("");
+});
+
+test("pending adds and failed files are listed apart from the list", () => {
+  const html = renderToStaticMarkup(<PendingAdds timezone="UTC" block={{
+    label: "pending, not yet on the list",
+    adds: [{ file: "add-1.json", title: "Water the plants", category: "Home", made_at: "2026-12-06T14:00:00Z" }],
+    failed: [{ file: "add-2.json", title: "Book hotel", reason: "category not found: Trips" }],
+  }} />);
+  expect(html).toContain("pending, not yet on the list");
+  expect(html).toContain("Water the plants");
+  expect(html).toContain("Not applied: Book hotel");
+  expect(html).toContain("category not found: Trips");
 });
 
 test("only the affected widget renders a settings note", () => {
