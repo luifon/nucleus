@@ -1162,6 +1162,54 @@ mod cookie_tests {
         assert!(set.iter().any(|c| c.starts_with(&format!("{OLD_CEREMONY}=;")) && c.contains(&format!("Path={OLD_CEREMONY_PATH}"))), "{set:?}");
     }
 
+    #[tokio::test]
+    async fn a_restart_preserves_only_device_confirmation_and_revocation_still_applies() {
+        use axum::http::StatusCode;
+
+        let d = tempfile::tempdir().unwrap();
+        let before = gate(d.path());
+        let https = headers(HTTPS);
+        let unlock = value_of(&unlock(&before, &https, 5).unwrap());
+        let device = value_of(before.device_cookie(&https).unwrap().to_str().unwrap());
+        let after = std::sync::Arc::new(OperatorGate::new(before.cfg.clone()));
+        let app = app(after.clone());
+
+        let (status, _) = call(&app, "/act", HTTPS, &format!("{OLD_UNLOCK}={unlock}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, set) = call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}={device}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let device_cookie = set
+            .iter()
+            .filter_map(|cookie| cookie.split(';').next())
+            .find(|pair| pair.starts_with(&format!("{}=", HTTPS_NAMES.device)))
+            .expect("a migrated device cookie");
+        assert_eq!(call(&app, "/act", HTTPS, device_cookie).await.0, StatusCode::UNAUTHORIZED);
+
+        after.lock_devices(&https).unwrap();
+        assert_eq!(call(&app, "/read", HTTPS, device_cookie).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call(&app, "/read", HTTPS, &format!("{OLD_DEVICE}={device}")).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn the_parser_finds_a_confirmation_after_unrelated_cookies() {
+        let d = tempfile::tempdir().unwrap();
+        let g = gate(d.path());
+        let device = value_of(g.device_cookie(&headers(HTTPS)).unwrap().to_str().unwrap());
+        let mut h = headers(HTTPS);
+        for index in 0..16 {
+            let pair = format!("preference_{index}={}", "x".repeat(1024));
+            h.append(header::COOKIE, HeaderValue::from_str(&pair).unwrap());
+        }
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{}={device}", HTTPS_NAMES.device)).unwrap(),
+        );
+        assert_eq!(g.check_device(&h), Ok(()));
+    }
+
     /// Locking clears the names of the request's transport.
     #[test]
     fn locking_clears_this_transports_names() {
