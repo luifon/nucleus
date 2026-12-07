@@ -676,6 +676,42 @@ async fn the_export_is_complete_changes_nothing_and_a_later_write_is_found() {
     assert!(found.different.contains(&"attention_items".to_owned()));
 }
 
+/// Review 5, finding 5: with `--retire-source` the export moves the old
+/// list away and blocks its path inside the locked step. A writer that
+/// already had the list open writes only into the moved file (found by
+/// `compare`); a program started later can neither open the old path nor
+/// create a new list there.
+#[tokio::test]
+async fn the_export_retires_the_old_list_under_its_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("attention.db");
+    let target = dir.path().join("export.db");
+    let retired = dir.path().join("retired");
+    let db = ledger(dir.path()).await;
+    let task = add_with(&db, new_item("Before the export", "Home"), None, Utc::now()).await.unwrap();
+    // The folder must exist and be on the same file system.
+    assert!(super::transfer::export_with_retire(&source, &target, Some(&retired)).await.is_err());
+    assert!(!target.exists() && source.is_file());
+    std::fs::create_dir(&retired).unwrap();
+    let exported = super::transfer::export_with_retire(&source, &target, Some(&retired)).await.unwrap();
+    let moved = exported.retired.as_ref().unwrap();
+    assert_eq!(PathBuf::from(&moved.database), retired.join("attention.db"));
+    assert!(source.is_dir(), "a folder blocks the old path");
+    // A program started now cannot open or create the list there.
+    assert!(open_file(&source, false).await.is_err());
+    assert!(open_file(&source, true).await.is_err());
+    assert!(open_at(&source).await.is_err());
+    // The process that had the list open writes into the moved file.
+    add_with(&db, new_item("Late write", "Home"), None, Utc::now()).await.unwrap();
+    db.close().await;
+    let found = super::transfer::compare(&retired.join("attention.db"), &target).await.unwrap();
+    assert!(!found.same && found.different.contains(&"attention_items".to_owned()));
+    let copy = open_at(&target).await.unwrap();
+    assert_eq!(listing(&copy, true).await.unwrap().items.iter().map(|i| i.id.clone()).collect::<Vec<_>>(), [task.id]);
+    // A second export into the same folder is refused: the names are taken.
+    assert!(super::transfer::export_with_retire(&retired.join("attention.db"), &dir.path().join("again.db"), Some(&retired)).await.is_err());
+}
+
 #[tokio::test]
 async fn compare_finds_a_changed_row_after_a_migration_added_columns() {
     let dir = tempfile::tempdir().unwrap();

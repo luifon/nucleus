@@ -124,6 +124,12 @@ enum Top {
         /// The new file; must not exist.
         #[arg(long)]
         to: PathBuf,
+        /// For a move: still holding the lock, move the list's files (the
+        /// database, `-wal`, `-shm`) into this existing folder on the same
+        /// file system, and make a folder at the list's path, so no program
+        /// can open or recreate the list there.
+        #[arg(long)]
+        retire_source: Option<PathBuf>,
     },
 }
 
@@ -336,9 +342,11 @@ async fn run_command(cli: Standalone, reply: &mut Reply) -> Result<Value> {
             ensure!(found.same, "the tables {:?} differ between {} and {}", found.different, ledger.display(), to.display());
             return Ok(serde_json::to_value(found)?);
         }
-        Top::Export { from, to } => {
+        Top::Export { from, to, retire_source } => {
             let source = from.clone().map_or_else(need_db, Ok)?;
-            return Ok(serde_json::to_value(transfer::export(&source, to).await?)?);
+            return Ok(serde_json::to_value(
+                transfer::export_with_retire(&source, to, retire_source.as_deref()).await?,
+            )?);
         }
         _ => {}
     }
