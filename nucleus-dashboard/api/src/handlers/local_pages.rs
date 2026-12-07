@@ -47,11 +47,45 @@ pub const LIST_PATH: &str = "/api/local-pages";
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// How long a frame URL from the list stays valid.
 pub const GRANT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
-/// The Content-Security-Policy of every answer of the file route: resources
-/// only from the dashboard's origin (and the grant limits that to the page's
-/// own folder), no network access, no form posts, no other framing.
-pub const CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; \
-                       font-src 'self'; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+/// The Content-Security-Policy of every answer of the file route. `sandbox
+/// allow-scripts` gives the document an opaque origin wherever it is shown,
+/// in the dashboard's frame or opened directly by its URL, so its scripts
+/// never run with the dashboard's origin, storage or cookies. Resources only
+/// from the dashboard's origin, no `fetch`/XHR/WebSocket, no form posts, no
+/// framing by another site. A served file also gets [`scoped_csp`], which
+/// limits its resources to its own page's grant path.
+pub const CSP: &str = "sandbox allow-scripts; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
+                       script-src 'self'; font-src 'self'; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'; \
+                       form-action 'none'";
+
+/// The second policy of a served file when the request has no usable
+/// `Host`: no resource at all (the page shows without its stylesheets,
+/// scripts and images; a browser always sends `Host`).
+pub const SCOPED_CSP_WITHOUT_HOST: &str = "default-src 'none'";
+
+/// The second policy of a served file: every resource from under
+/// `{host}/local-pages/{slug}/{grant}/`. A browser enforces both policies,
+/// so a resource must pass both: [`CSP`] limits it to the dashboard's
+/// origin, this one to the page's own path. A CSP source with a path must
+/// name a host; Chromium does not match a page's own files with `*` as the
+/// host, so the host is the request's `Host` header (`host` or
+/// `host:port`), written without a scheme so that it matches the scheme of
+/// the page. `None` when the host, slug or grant has a character a policy
+/// could not hold as written.
+pub fn scoped_csp(host: &str, slug: &str, grant: &str) -> Option<String> {
+    let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let (name, port) = match host.rsplit_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    let name_ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    if !name_ok || !port_ok || !safe(slug) || !safe(grant) {
+        return None;
+    }
+    let p = format!("{host}{FILES_PREFIX}/{slug}/{grant}/");
+    Some(format!("default-src 'none'; img-src {p} data:; style-src {p} 'unsafe-inline'; script-src {p}; font-src {p}"))
+}
 
 /// Slugs that name a route the dashboard already uses (a page of the web
 /// app or a server prefix). `web/src/App.test.tsx` checks that every page
@@ -371,7 +405,9 @@ pub fn mounted(state: Arc<LocalPagesState>, gate: Arc<super::operator_gate::Oper
     let files = Routes::new(FILES_PREFIX, gate)
         .grant(Get, "/{scope}/{grant}/{*path}", state.grants.clone(), file)
         .finish_with_not_found("no such local page file")
-        .layer(SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)))
+        // A served file sets [`CSP`] and its [`scoped_csp`] itself; every
+        // other answer gets [`CSP`] here.
+        .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)))
         .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
@@ -478,8 +514,10 @@ fn plain_segments(path: &str) -> Option<Vec<&str>> {
 
 async fn file(
     State(s): State<Arc<LocalPagesState>>,
-    Path((slug, _grant, path)): Path<(String, String, String)>,
+    Path((slug, grant, path)): Path<(String, String, String)>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string);
     let Some(root) = s.available(&slug) else {
         return refuse(StatusCode::NOT_FOUND, "no such local page");
     };
@@ -498,7 +536,19 @@ async fn file(
     .await
     .unwrap_or(Err(Refusal::NotFound));
     match read {
-        Ok((bytes, ctype)) => ([(header::CONTENT_TYPE, ctype)], bytes).into_response(),
+        Ok((bytes, ctype)) => {
+            let mut r = ([(header::CONTENT_TYPE, ctype)], bytes).into_response();
+            let h = r.headers_mut();
+            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+            // `scoped_csp` checks every character before it enters a header;
+            // without a usable Host the page gets no resource at all.
+            let scoped = host
+                .and_then(|host| scoped_csp(&host, &slug, &grant))
+                .and_then(|p| HeaderValue::from_str(&p).ok())
+                .unwrap_or(HeaderValue::from_static(SCOPED_CSP_WITHOUT_HOST));
+            h.append(header::CONTENT_SECURITY_POLICY, scoped);
+            r
+        }
         Err(Refusal::NotFound) => refuse(StatusCode::NOT_FOUND, "no such file"),
         Err(Refusal::Type) => refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "this file type is not served"),
         Err(Refusal::TooLarge) => refuse(StatusCode::PAYLOAD_TOO_LARGE, "the file is larger than the limit"),
@@ -971,6 +1021,52 @@ mod tests {
         assert!(open_in_root(&root, &["a", "back.html"]).is_ok());
         assert_eq!(open_in_root(&root, &["loop1.css"]).unwrap_err(), Refusal::NotFound);
         assert_eq!(open_in_root(&root, &["a"]).unwrap_err(), Refusal::Type);
+    }
+
+    /// Every answer carries the sandbox; a served file also carries the
+    /// second policy limited to its own page's grant path. A refusal has
+    /// only the first.
+    #[tokio::test]
+    async fn every_answer_is_sandboxed_and_a_file_is_limited_to_its_grant_path() {
+        let f = fixture(OperatorGate::open_for_tests());
+        assert!(CSP.starts_with("sandbox allow-scripts;"));
+        assert!(!CSP.contains("allow-same-origin"));
+        let grant = f.state.grants.issue(FILES_PREFIX, "site");
+        let uri = format!("{FILES_PREFIX}/site/{grant}/index.html");
+        let policies_for = |host: Option<&'static str>| {
+            let app = f.app.clone();
+            let uri = uri.clone();
+            async move {
+                let mut r = axum::http::Request::get(&uri);
+                if let Some(h) = host {
+                    r = r.header(header::HOST, h);
+                }
+                let resp = app.oneshot(r.body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                resp.headers()
+                    .get_all(header::CONTENT_SECURITY_POLICY)
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let p = format!("dash.example:8092/local-pages/site/{grant}/");
+        assert_eq!(
+            policies_for(Some("dash.example:8092")).await,
+            [CSP.to_string(), format!("default-src 'none'; img-src {p} data:; style-src {p} 'unsafe-inline'; script-src {p}; font-src {p}")]
+        );
+        // No Host, or one a policy cannot hold: no resource at all.
+        for host in [None, Some("a b"), Some("x;y"), Some("[::1]:80"), Some("h:"), Some("h:123456")] {
+            assert_eq!(policies_for(host).await, [CSP, SCOPED_CSP_WITHOUT_HOST], "{host:?}");
+        }
+        for path in ["missing.css", "notes.txt"] {
+            let (_, h, _) = get(&f.app, &format!("{FILES_PREFIX}/site/{grant}/{path}")).await;
+            let policies: Vec<_> = h.get_all(header::CONTENT_SECURITY_POLICY).iter().collect();
+            assert_eq!(policies, [CSP], "{path}");
+        }
+        assert_eq!(scoped_csp("h", "site", "1-ab; script-src *"), None);
+        assert_eq!(scoped_csp("h", "", "1-ab"), None);
+        assert!(scoped_csp("localhost", "site", "1-ab").is_some());
     }
 
     #[test]

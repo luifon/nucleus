@@ -168,19 +168,60 @@ folder.
 
 Every answer of the route, refusals included, carries:
 
-- `Content-Security-Policy: default-src 'none'; img-src 'self' data:;
-  style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self';
-  connect-src 'none'; frame-ancestors 'self'; base-uri 'none';
-  form-action 'none'`;
+- `Content-Security-Policy: sandbox allow-scripts; default-src 'none';
+  img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';
+  font-src 'self'; connect-src 'none'; frame-ancestors 'self';
+  base-uri 'none'; form-action 'none'` (`handlers::local_pages::CSP`);
 - `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
   `Referrer-Policy: no-referrer`;
 - `Access-Control-Allow-Origin: null`, because a module script or a font
   requested by an opaque-origin document is a CORS request. It allows no
   cookie and no other route; the grant is still required.
 
+A served file carries a second `Content-Security-Policy` header
+(`handlers::local_pages::scoped_csp`), with `S` =
+`<host>/local-pages/<slug>/<grant>/`: `default-src 'none'; img-src S data:;
+style-src S 'unsafe-inline'; script-src S; font-src S`. A browser enforces
+every policy it receives, so a resource must pass both: the first limits it
+to the dashboard's origin, the second to the page's own grant path. A CSP
+source with a path must name a host; `<host>` is the request's `Host`
+header (`name` or `name:port`, letters, digits, `.` and `-` only), written
+without a scheme so that it matches the page's own scheme. Chromium did not
+match a page's own files with `*` as the host, which is why the header is
+used. Without a usable `Host` (none, a bracketed IPv6 address, any other
+character) the second policy is `default-src 'none'`: the page shows
+without any resource. A page therefore cannot load a stylesheet, script,
+image or font of another page or of the dashboard, even one it knows the
+URL of.
+
+The `sandbox allow-scripts` directive applies the frame's sandbox to the
+response itself. A document of the route has an opaque origin wherever it
+is shown: in the dashboard's frame, and also when its grant URL is opened
+directly in a tab. Its scripts never run with the dashboard's origin, so
+they cannot read the dashboard's `localStorage`, `sessionStorage`,
+IndexedDB or cookies (`document.cookie` is empty in an opaque origin), and
+cannot reach the DOM of a dashboard window. The browser still sends the
+dashboard's cookies with the first request of a directly opened grant URL
+(a top-level navigation); the file route ignores them.
+
 A page must therefore keep its scripts in files (inline scripts are refused
-by `script-src 'self'`), may use inline styles, and cannot load anything from
-the network or call any API.
+by `script-src`), may use inline styles, and cannot call any API
+(`connect-src 'none'`) or load a resource from another site or another
+path.
+
+What remains possible, because neither CSP nor the sandbox can stop it:
+
+- A page can navigate its own frame to any URL, by a link or by script
+  (`location.href = …`), and a directly opened page can navigate its own
+  tab. The URL can carry data the page's scripts can read, which is the
+  page's own files and its own URL (with the grant). CSP had a directive
+  for this (`navigate-to`); it was removed from CSP Level 3 and no browser
+  implements it. The sandbox stops the frame from navigating the
+  dashboard's page (no `allow-top-navigation`), opening a window (no
+  `allow-popups`) and posting a form (no `allow-forms`, and
+  `form-action 'none'`).
+- Inside the dashboard, the frame's navigation to another site replaces
+  the page in the frame only; the dashboard's top bar and sidebar stay.
 
 ### Web
 
@@ -198,10 +239,11 @@ empty state with the reason.
 - Serve a file to a browser that the dashboard's read policy refuses: the
   grant comes only from a read route. (A grant already issued works until
   it expires; see above.)
-- Give the frame access to the dashboard: no `allow-same-origin` (and no
-  other sandbox flag), no cookie, no credentials, and `connect-src 'none'`,
-  so the page cannot call the dashboard's API or read its page, cookies or
-  storage.
+- Give a page access to the dashboard, in the frame or opened directly: no
+  `allow-same-origin` (and no other sandbox flag) in the frame and in the
+  response's own `sandbox` directive, no cookie, no credentials, and
+  `connect-src 'none'`, so the page cannot call the dashboard's API or read
+  its page, cookies or storage.
 - Hold the operator's page content, page names or folder paths in this
   repository. Examples in tracked files are made up.
 
@@ -216,8 +258,12 @@ empty state with the reason.
 - `cargo test -p nucleus-core dashboard_config_tests`: a wrong entry loads.
 - `npm test` in `nucleus-dashboard/web`: the sidebar entry, the frame's
   attributes, the empty states, the reserved slugs.
-- A live run on a scratch workspace with a made-up page in Chromium: the page's
-  stylesheet, script file, module script and image load; the inline script and
-  a `fetch` to the dashboard's API are blocked by the policy; `document.cookie`,
-  `localStorage` and the parent page are not readable; the frame's origin is
-  `null`.
+- A live run on a scratch workspace with a made-up page in Chromium, in the
+  dashboard's frame and with its grant URL opened directly in the tab: the
+  page's stylesheet, script file, module script and image load; the inline
+  script, an image of the dashboard's own `/assets/` and a `fetch` to the
+  dashboard's API are blocked by the policies; `document.cookie`,
+  `localStorage`, `sessionStorage` and the parent page throw
+  `SecurityError` while the dashboard's own cookie and storage hold values;
+  the document's origin is `null` in both cases. The request log shows the
+  file path with `<grant>`, and `/local-pages/` answers 404.
