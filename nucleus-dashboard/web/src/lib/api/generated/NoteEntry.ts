@@ -13,6 +13,7 @@ file: string, title: string,
  */
 modified: string,
 /**
- * Set for a note that the filing job does not file (a conflict copy).
+ * Set for a note that the filing job does not file (a conflict copy, a
+ * note that is too large or has too long a name).
  */
 note?: string, };

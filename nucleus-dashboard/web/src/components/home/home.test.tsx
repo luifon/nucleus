@@ -2,7 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
 import type { AttentionHome } from "@/lib/api/generated/AttentionHome";
-import { historyDetails, keepEditedRow, OfflineNote, OfflineNotes, shownList } from "./AttentionWidget";
+import { historyDetails, keepEditedRow, OfflineNote, OfflineNotes, OfflineNoteWritten, shownList } from "./AttentionWidget";
+import { isOfflineNote } from "@/lib/api/home";
 import { dateInput, displayDate, SettingWarning } from "./shared";
 
 test("history shows who changed each field and both values", () => {
@@ -55,6 +56,18 @@ test("offline notes and conflict copies are listed apart from the list", () => {
   expect(html).toContain("Water the plants");
   expect(html).toContain("Book hotel");
   expect(html).toContain("conflict copy");
+});
+
+test("a task written as an offline note shows the note's path and that it is waiting", () => {
+  const html = renderToStaticMarkup(<OfflineNoteWritten onClose={() => {}} reply={{
+    offline_note: { label: "offline notes, not yet on the list", file: "2026-12-07 101500 Buy oat milk.md",
+      path: "/vault/0-Inbox/Needs-me/2026-12-07 101500 Buy oat milk.md", state: "waiting" },
+    note: "The homelab is not reachable (test). The task was written as the note 2026-12-07 101500 Buy oat milk.md.",
+  }} />);
+  expect(html).toContain("/vault/0-Inbox/Needs-me/2026-12-07 101500 Buy oat milk.md");
+  expect(html).toContain("waiting in the notes folder; the homelab adds the task when the note reaches it");
+  expect(html).toContain("The homelab is not reachable (test).");
+  expect(isOfflineNote({ offline_note: { label: "", file: "", path: "", state: "waiting" }, note: "" })).toBe(true);
 });
 
 test("with no answer and no copy there is no list, so no counts and no empty view", () => {

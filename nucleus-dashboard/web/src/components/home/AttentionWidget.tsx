@@ -1,6 +1,7 @@
 import { Fragment, useState, type FormEvent } from "react";
 import { ApiError } from "@/lib/api/client";
-import { editAttention, fileAttention, getAttention, getAttentionHistory } from "@/lib/api/home";
+import { editAttention, fileAttention, getAttention, getAttentionHistory, isOfflineNote } from "@/lib/api/home";
+import type { OfflineNoteReply } from "@/lib/api/generated/OfflineNoteReply";
 import type { AttentionEdit } from "@/lib/api/generated/AttentionEdit";
 import type { AttentionHistory } from "@/lib/api/generated/AttentionHistory";
 import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
@@ -169,9 +170,24 @@ function TaskDate({ value, label, timezone }: { value: string | null; label: str
   return value ? <time dateTime={value}><span className="home-date-label">{label} </span>{displayDate(value, timezone)}</time> : <span className="home-task-no-date" aria-label={`No ${label.toLowerCase()}`}>—</span>;
 }
 
+/// What the form shows after the dashboard answered 202: the task was
+/// written as an offline note. The form stays open with the note's path and
+/// state until the operator closes it, also when the list's refresh fails.
+export function OfflineNoteWritten({ reply, onClose }: { reply: OfflineNoteReply; onClose: () => void }) {
+  return <section className="home-form" aria-label="Written as an offline note" role="status">
+    <p>{reply.note}</p>
+    <p className="home-muted">Note: <code>{reply.offline_note.path}</code></p>
+    <p className="home-muted">State: {reply.offline_note.state === "waiting"
+      ? "waiting in the notes folder; the homelab adds the task when the note reaches it"
+      : reply.offline_note.state}</p>
+    <div className="home-controls"><button type="button" autoFocus onClick={onClose}>Close</button></div>
+  </section>;
+}
+
 function FileTask({ categories, onClose, onSave }: { categories: string[]; onClose: () => void; onSave: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [noted, setNoted] = useState<OfflineNoteReply | null>(null);
   const [requestId] = useState(() => crypto.randomUUID());
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -179,19 +195,21 @@ function FileTask({ categories, onClose, onSave }: { categories: string[]; onClo
     setBusy(true);
     setError(null);
     try {
-      await fileAttention({
+      const reply = await fileAttention({
         request_id: requestId, title: String(fields.get("title")), category: String(fields.get("category")),
         description: String(fields.get("description") ?? "").trim() || null,
         planned_at: String(fields.get("planned_at") ?? "") || null,
         due_at: String(fields.get("due_at") ?? "") || null, urgent: fields.has("urgent"),
       });
       onSave();
-      onClose();
+      if (isOfflineNote(reply)) setNoted(reply);
+      else onClose();
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error));
       setBusy(false);
     }
   }
+  if (noted) return <OfflineNoteWritten reply={noted} onClose={onClose} />;
   return <form className="home-form" aria-label="File task" onSubmit={submit}>
     <fieldset disabled={busy}>
       <div className="home-form-fields">

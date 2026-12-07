@@ -6,6 +6,7 @@ import type { AttentionItem } from "./generated/AttentionItem";
 import type { Calendar } from "./generated/Calendar";
 import type { FileAttention } from "./generated/FileAttention";
 import type { HomeLayout } from "./generated/HomeLayout";
+import type { OfflineNoteReply } from "./generated/OfflineNoteReply";
 import type { StudyProgress } from "./generated/StudyProgress";
 import type { VaultHome } from "./generated/VaultHome";
 
@@ -13,7 +14,12 @@ const base = "/api/home";
 
 export const getHomeLayout = (signal?: AbortSignal) => jsonGet<HomeLayout>(`${base}/layout`, signal);
 export const getAttention = (signal?: AbortSignal) => jsonGet<AttentionHome>(`${base}/attention`, signal);
-export const fileAttention = (body: FileAttention) => jsonPost<AttentionItem, FileAttention>(`${base}/attention`, body);
+/// 200 with the task, or 202 with the offline note the task was written as
+/// while the homelab was not reachable (ADR-051).
+export const fileAttention = (body: FileAttention) =>
+  jsonPost<AttentionItem | OfflineNoteReply, FileAttention>(`${base}/attention`, body);
+export const isOfflineNote = (reply: AttentionItem | OfflineNoteReply): reply is OfflineNoteReply =>
+  "offline_note" in reply;
 export const editAttention = (id: string, body: AttentionEdit) =>
   jsonPost<AttentionItem, AttentionEdit>(`${base}/attention/${encodeURIComponent(id)}`, body);
 export const getAttentionHistory = (id: string, signal?: AbortSignal) =>

@@ -1382,6 +1382,20 @@ async fn a_slow_homelab_costs_one_deadline_and_the_read_comes_from_the_snapshot(
     assert!(error.to_string().starts_with("The homelab did not answer (no answer within 2 s). It is not confirmed whether the change was made"));
     assert!(error.to_string().contains("Read the list"));
     assert!(!error.to_string().contains("The change was not made"));
+    // Review 5, finding 7: the copy on the Mac is older than the change, so
+    // the message says that it cannot show the change, with both times.
+    let text = error.to_string();
+    assert!(
+        text.contains(&format!("The copy of the list on this machine is from {}, before the change was sent", published.taken_at)),
+        "{text}"
+    );
+    assert!(text.contains("only if it is not there") && !text.contains("it shows whether the change is there"), "{text}");
+    let unconfirmed = error.downcast_ref::<NotConfirmed>().unwrap();
+    assert!(unconfirmed.sent_at.as_str() > published.taken_at.as_str());
+    // Without a copy the message says so.
+    let no_copy = remote_with(fake_ssh(dir.path(), "sleep 30"), &dir.path().join("no-sync"), 2);
+    let error = no_copy.write(&["edit".into(), "t1".into()], "{}").await.unwrap_err();
+    assert!(error.to_string().contains("There is no copy of the list on this machine"), "{error}");
     // An add without an answer is not written as a note either: it may be
     // on the list.
     assert!(slow.add(new_item("Unanswered", "Home")).await.unwrap_err().is::<NotConfirmed>());

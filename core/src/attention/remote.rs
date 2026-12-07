@@ -19,8 +19,10 @@
 //!   the id (`op status`, which writes nothing) and, when the homelab has
 //!   no record of it, sends the change once more with the same id (a repeat
 //!   is harmless: the homelab applies an id once). When that gets no answer
-//!   either, the command says the change is not confirmed and that the list
-//!   shows whether it was made. The Mac keeps no record of it.
+//!   either, the command says the change is not confirmed, when it was
+//!   sent, and the time of the copy of the list on this machine: only a
+//!   read answered by the homelab shows whether it was made. The Mac keeps
+//!   no record of it.
 //!
 //! When SSH cannot reach the homelab, an add is written as one markdown
 //! note into the vault's notes folder
@@ -169,10 +171,46 @@ pub struct NotMade(pub String);
 pub struct RefusedThere(pub String);
 
 /// The change was sent and no answer came, also to the question about it
-/// and to its repeat. Nothing is recorded on the Mac.
-#[derive(Debug, thiserror::Error)]
-#[error("The homelab did not answer ({0}). It is not confirmed whether the change was made. Read the list: it shows whether the change is there. Do it again only if it is not.")]
-pub struct NotConfirmed(pub String);
+/// and to its repeat. Nothing is recorded on the Mac. The message names the
+/// time the change was sent and the time of the copy of the list on this
+/// machine: a copy made before the change cannot show whether it was made,
+/// only a read answered by the homelab can.
+#[derive(Debug)]
+pub struct NotConfirmed {
+    pub why: String,
+    /// When the change was sent (RFC 3339).
+    pub sent_at: String,
+    /// When the homelab made the copy of the list on this machine, if
+    /// there is a usable copy.
+    pub copy_taken_at: Option<String>,
+}
+
+impl std::fmt::Display for NotConfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The homelab did not answer ({}). It is not confirmed whether the change was made; it was sent at {}. ",
+            self.why, self.sent_at
+        )?;
+        match &self.copy_taken_at {
+            Some(taken_at) if taken_at.as_str() < self.sent_at.as_str() => write!(
+                f,
+                "The copy of the list on this machine is from {taken_at}, before the change was sent, so it cannot show whether the change was made. "
+            )?,
+            Some(taken_at) => write!(
+                f,
+                "The copy of the list on this machine is from {taken_at}; a change the homelab made after that time is not in it. "
+            )?,
+            None => write!(f, "There is no copy of the list on this machine. ")?,
+        }
+        write!(
+            f,
+            "Read the list again when the homelab answers (its origin is then the homelab), and do the change again only if it is not there."
+        )
+    }
+}
+
+impl std::error::Error for NotConfirmed {}
 
 /// Where a read came from.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ts_rs::TS)]
@@ -372,17 +410,41 @@ pub enum Added {
     Noted { path: PathBuf, message: String },
 }
 
+/// An add written as an offline note: what the CLI prints and what the
+/// dashboard answers with 202.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ts_rs::TS)]
+#[ts(export)]
+pub struct OfflineNoteReply {
+    pub offline_note: OfflineNote,
+    /// One sentence for the operator.
+    pub note: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ts_rs::TS)]
+#[ts(export)]
+pub struct OfflineNote {
+    pub label: String,
+    /// The note's file name in the notes folder.
+    pub file: String,
+    /// The note's path on this machine.
+    pub path: String,
+    /// Always `waiting`: the note waits in the notes folder until the
+    /// homelab's filing job adds its task to the list.
+    pub state: String,
+}
+
 impl Added {
     pub fn into_output(self) -> Value {
         match self {
             Added::Filed(item) => json!(item),
-            Added::Noted { path, message } => json!({
-                "offline_note": {
-                    "label": notes::NOTES_LABEL,
-                    "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    "path": path.display().to_string(),
+            Added::Noted { path, message } => json!(OfflineNoteReply {
+                offline_note: OfflineNote {
+                    label: notes::NOTES_LABEL.into(),
+                    file: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    path: path.display().to_string(),
+                    state: "waiting".into(),
                 },
-                "note": message,
+                note: message,
             }),
         }
     }
@@ -691,10 +753,11 @@ impl Remote {
         let input = check_new(input)?.input().clone();
         let (op_id, args) =
             Self::with_op_id(super::ops::add_op_id(&input.source, input.source_key.as_deref()), &["add".to_owned()]);
+        let sent_at = now_text();
         let why = match self.send(&op_id, &args, &serde_json::to_string(&input)?).await {
             Call::Done(reply) => return Ok(Added::Filed(serde_json::from_value(reply.result)?)),
             Call::Refused { message, .. } => return Err(RefusedThere(message).into()),
-            Call::Unknown(why) => return Err(NotConfirmed(why).into()),
+            Call::Unknown(why) => return Err(self.not_confirmed(why, sent_at).await),
             Call::NotRun(why) => format!("The homelab is not reachable ({why})"),
             Call::Failed(why) => format!("The homelab could not add the task now ({why})"),
         };
@@ -711,12 +774,13 @@ impl Remote {
     /// A change that is repeat-safe by its own keys (the reminders tick):
     /// no operation id; an unanswered call is simply repeated later.
     pub async fn write_repeatable(&self, args: &[String], stdin: &str) -> Result<Value> {
+        let sent_at = now_text();
         match self.call(args, stdin, self.call_timeout).await {
             Call::Done(reply) => Ok(reply.result),
             Call::Refused { message, .. } => Err(RefusedThere(message).into()),
             Call::NotRun(why) => Err(Offline(why).into()),
             Call::Failed(why) => Err(NotMade(why).into()),
-            Call::Unknown(why) => Err(NotConfirmed(why).into()),
+            Call::Unknown(why) => Err(self.not_confirmed(why, sent_at).await),
         }
     }
 
@@ -724,14 +788,34 @@ impl Remote {
     /// text for its outcomes.
     pub async fn write(&self, args: &[String], stdin: &str) -> Result<Value> {
         let (op_id, full) = Self::with_op(args);
+        let sent_at = now_text();
         match self.send(&op_id, &full, stdin).await {
             Call::Done(reply) => Ok(reply.result),
             Call::Refused { message, .. } => Err(RefusedThere(message).into()),
             Call::NotRun(why) => Err(Offline(why).into()),
             Call::Failed(why) => Err(NotMade(why).into()),
-            Call::Unknown(why) => Err(NotConfirmed(why).into()),
+            Call::Unknown(why) => Err(self.not_confirmed(why, sent_at).await),
         }
     }
+
+    /// The error of an unanswered change, with the time of the copy of the
+    /// list on this machine (read within half a second; no copy when that
+    /// fails).
+    async fn not_confirmed(&self, why: String, sent_at: String) -> anyhow::Error {
+        let path = self.sync.snapshot();
+        let copy = tokio::time::timeout(Duration::from_millis(500), async {
+            let (db, info) = super::snapshot::open(&path).await?;
+            db.close().await;
+            Ok::<_, anyhow::Error>(info.taken_at)
+        })
+        .await;
+        NotConfirmed { why, sent_at, copy_taken_at: copy.ok().and_then(Result::ok) }.into()
+    }
+}
+
+/// Now as RFC 3339 with microseconds, the format of the snapshot's time.
+fn now_text() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
 #[cfg(test)]
