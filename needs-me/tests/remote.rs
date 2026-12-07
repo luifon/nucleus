@@ -526,4 +526,29 @@ fn a_restore_without_confirmation_leaves_the_live_rows_in_place() {
     assert_eq!(program(&config, &["list"], "")["items"][0]["title"], "Keep this task", "{}", String::from_utf8_lossy(&output.stdout));
 }
 
+#[tokio::test]
+async fn a_keyed_add_retried_online_after_its_offline_note_is_filed_keeps_one_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    let mac = dir.path().join("mac-vault");
+    std::fs::create_dir_all(mac.join("0-Inbox")).unwrap();
+    let sync = mac.join(".needs-me");
+    let offline = remote(ssh(dir.path(), &config, true), &sync);
+    let online = remote(ssh(dir.path(), &config, false), &sync);
+    let mut input = item("Buy batteries");
+    input.source = "dashboard".into();
+    input.source_key = Some("same-form".into());
+    let Added::Noted { path, .. } = offline.add(input.clone()).await.unwrap() else {
+        panic!("expected an offline note");
+    };
+    let name = path.file_name().unwrap().to_str().unwrap();
+    std::fs::copy(&path, dir.path().join("homelab-vault/0-Inbox/Needs-me").join(name)).unwrap();
+    program(&config, &["note", "file", name], r#"{"items":[{"category":"Home","title":"Buy batteries"}]}"#);
+    assert_eq!(titles(&config), ["Buy batteries"]);
+
+    let _ = online.add(input).await;
+
+    assert_eq!(titles(&config), ["Buy batteries"]);
+}
+
 

@@ -829,6 +829,77 @@ async fn a_note_changed_in_the_last_two_minutes_waits_for_a_later_run() {
     assert_eq!(notes::waiting(&db, &folder, later, notes::SETTLE).await.unwrap().notes.len(), 1);
 }
 
+#[tokio::test]
+async fn editing_a_note_after_its_tasks_commit_does_not_file_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let note = folder.join("Errands.md");
+    let filed_folder = folder.join("filed");
+    std::fs::write(&note, "Buy milk\n").unwrap();
+    std::fs::write(&filed_folder, "").unwrap();
+    let now = Utc::now();
+    assert!(notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk")], now, chrono_tz::UTC)
+        .await
+        .is_err());
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
+
+    std::fs::write(&note, "Buy milk\n\nCheck the price first.\n").unwrap();
+    std::fs::remove_file(&filed_folder).unwrap();
+    let _ = notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await;
+
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
+}
+
+#[tokio::test]
+async fn a_synced_replacement_is_not_filed_with_tasks_read_from_the_old_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let note = folder.join("Errands.md");
+    std::fs::write(&note, "Buy milk\n").unwrap();
+    let now = Utc::now();
+    let waiting = notes::waiting(&db, &folder, now.into(), std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(waiting.notes[0].file, "Errands.md");
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "Buy milk\n");
+
+    let incoming = folder.join(".syncthing.Errands.md.tmp");
+    std::fs::write(&incoming, "Buy batteries\n").unwrap();
+    std::fs::rename(incoming, &note).unwrap();
+    let _ = notes::file(&db, &folder, "Errands.md", vec![item("Home", "Buy milk")], now, chrono_tz::UTC).await;
+
+    assert!(listing(&db, true).await.unwrap().items.is_empty());
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "Buy batteries\n");
+}
+
+#[tokio::test]
+async fn note_waiting_skips_links_and_oversized_notes_without_blocking_small_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    let small = folder.join("Small.md");
+    std::fs::write(&small, "Buy milk\n").unwrap();
+    std::os::unix::fs::symlink(&small, folder.join("Link.md")).unwrap();
+    std::fs::File::create(folder.join("Large.md")).unwrap().set_len(32 * 1024 * 1024).unwrap();
+    let waiting = notes::waiting(&db, &folder, std::time::SystemTime::now(), std::time::Duration::ZERO).await.unwrap();
+    let files: Vec<_> = waiting.notes.iter().map(|note| note.file.as_str()).collect();
+    assert!(!files.contains(&"Link.md"));
+    assert_eq!(files, ["Small.md"]);
+}
+
+#[test]
+fn an_offline_note_name_fits_on_linux_with_sixty_multibyte_letters() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, folder) = vault(dir.path());
+    let title = "𐐀".repeat(60);
+    let input = new_item(&title, "Home");
+    assert!(super::check_new(input.clone()).is_ok());
+    let path = notes::write(&folder, &input, Utc::now(), chrono_tz::UTC).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains(&title));
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(name.len() <= 255, "{name} is {} bytes", name.len());
+}
+
 // ── the Mac: reads, offline notes, unanswered changes ─────────────────────
 
 /// A stand-in for `ssh` that runs `body` (shell text that prints the reply).
