@@ -1486,6 +1486,19 @@ mod tests {
         assert_eq!(o, ["https://dash.example.test", "http://127.0.0.1:8787", "http://localhost:8787"]);
     }
 
+    #[test]
+    fn equivalent_host_and_port_spellings_conflict() {
+        let origins = dashboard_origins(&["https://bücher.example.test/"], 8787);
+        for address in [
+            "https://XN--BCHER-KVA.example.test:443/",
+            "https://BÜCHER.example.test/",
+            "http://127.1:8787/",
+        ] {
+            let reason = check_url(address, &origins).unwrap_err();
+            assert!(reason.contains("the dashboard's own origin"), "{address}: {reason}");
+        }
+    }
+
     async fn get_host(app: &Router, path: &str, host: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
         let r = app
             .clone()
@@ -1542,6 +1555,27 @@ mod tests {
             assert_eq!(v[1]["available"], false, "{host}");
             assert!(v[1]["reason"].as_str().unwrap().contains("the dashboard's own"), "{host}: {}", v[1]["reason"]);
             assert!(v[1]["frame_url"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_refuses_requests_from_the_configured_sibling_app() {
+        let state = live_state(&[live("app", "https://app.example.test/")]);
+        let app = mounted(state, Arc::new(OperatorGate::open_for_tests()));
+        for (name, value) in [("sec-fetch-site", "same-site"), ("origin", "https://app.example.test")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(LIST_PATH)
+                        .header(header::HOST, "dash.example.test")
+                        .header(name, value)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}");
+            assert!(!response.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
         }
     }
 
