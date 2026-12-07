@@ -1,14 +1,11 @@
 # ADR-036 — Work items and the issue pipeline
 
+**Status as of 2026-12-06: withdrawn.** The external agent platform now handles this work. The Nucleus pipeline, dashboard Work page and WhatsApp work routing were removed. The old databases stay in `memory/` for backup. The WhatsApp bot still records operator DMs in `work_inbound`.
+
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard
 operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
-
-**2026-12-06 update.** The work pipeline is planned for removal in a later
-round, after the same capability works on the external agent platform. The
-plan is in ADR-052, Decision 3.
-
 
 Formerly called intake: the feature, its module, command, config section, database and dashboard page were renamed to work on 2026-09-26 (see "Amendment: work items after the draft PR").
 
