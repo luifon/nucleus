@@ -46,6 +46,17 @@ widgets = [
 # Recent Notes. Empty by default.
 # recent_exclude_folders = ["private-folder"]
 
+# Local pages (ADR-053): static pages whose content is yours and stays out of
+# this repository. Each entry adds a sidebar item that shows the folder's
+# index.html at /pages/<slug> in a sandboxed frame (scripts run, with no
+# access to the dashboard or the network). slug: 1-32 of a-z, 0-9 and -;
+# title: 1-40 characters; dir: an absolute path to a folder with index.html.
+# A wrong entry is skipped and shown as not available, with the reason.
+# [[dashboard.local_pages]]
+# slug = "example"
+# title = "Example"
+# dir = "/absolute/path/to/a/folder/with/index.html"
+
 [news]
 # Informational — the real schedule is the plist's StartCalendarInterval
 # (09:00 + 19:00 local, ADR-031).

@@ -13,6 +13,9 @@ mod handlers;
 /// ADR-049 S11: chat.db's write function for a returning node's records.
 pub mod route_policy;
 
+/// The Content-Security-Policy of every local page file (ADR-053).
+pub use handlers::local_pages::CSP as LOCAL_PAGE_CSP;
+
 /// chat.db and its migrations (ADR-043).
 pub use handlers::chat::SCHEMA as CHAT_SCHEMA;
 
@@ -296,6 +299,15 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         reminders: reminders_pool.clone(),
     });
     app = app.nest(handlers::needs_you::PREFIX, handlers::needs_you::router(needs_you_state, operator_gate.clone()));
+
+    // Local pages (ADR-053) — the operator's own static pages, named in
+    // `[[dashboard.local_pages]]`. A wrong entry is logged and listed as not
+    // available; it never stops the dashboard.
+    let local_pages = Arc::new(handlers::local_pages::LocalPagesState::load(
+        &settings.dashboard.local_pages,
+        Arc::new(route_policy::Grants::new(handlers::local_pages::GRANT_LIFETIME)?),
+    ));
+    app = app.merge(handlers::local_pages::mounted(local_pages, operator_gate.clone()));
 
     // Diary router — per ADR-004, every bot writes to
     // memory/diaries/<agent>/<YYYY-MM-DD>.md.

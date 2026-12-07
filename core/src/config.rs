@@ -35,6 +35,8 @@ pub struct Settings {
     pub agents: AgentsConfig,
     pub needs_you: NeedsYouConfig,
     pub home: crate::home::HomeConfig,
+    /// `[dashboard]`: the operator's local pages (ADR-053).
+    pub dashboard: DashboardConfig,
     pub ports: PortsConfig,
     pub models: crate::models::ModelsConfig,
 }
@@ -1644,6 +1646,48 @@ pub(crate) fn ignore_legacy_services<'de, D: serde::Deserializer<'de>>(deseriali
     Ok(())
 }
 
+/// `[dashboard]` in nucleus.toml (ADR-053).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DashboardConfig {
+    /// `[[dashboard.local_pages]]`: folders of the operator's own static
+    /// pages that the dashboard shows in a sandboxed frame. The dashboard
+    /// checks each entry when it starts; a wrong entry is reported as not
+    /// available and never stops the settings from loading.
+    pub local_pages: Vec<LocalPageEntry>,
+}
+
+/// One `[[dashboard.local_pages]]` entry as written. A field that is
+/// missing or is not a string is `None`, so a wrong entry cannot make the
+/// settings fail to load; the dashboard reports it instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LocalPageEntry {
+    pub slug: Option<String>,
+    pub title: Option<String>,
+    pub dir: Option<String>,
+    /// What else the entry holds: keys other than `slug`, `title` and
+    /// `dir`, a field that is not a string, or an entry that is not a table.
+    pub unknown: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for LocalPageEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        let Some(table) = value.as_table() else {
+            return Ok(LocalPageEntry { unknown: vec!["the entry is not a table".into()], ..Default::default() });
+        };
+        let text = |k: &str| table.get(k).and_then(toml::Value::as_str).map(str::to_string);
+        let mut unknown: Vec<String> =
+            table.keys().filter(|k| !matches!(k.as_str(), "slug" | "title" | "dir")).map(|k| format!("unknown key {k}")).collect();
+        for k in ["slug", "title", "dir"] {
+            if table.get(k).is_some_and(|v| !v.is_str()) {
+                unknown.push(format!("{k} is not a string"));
+            }
+        }
+        Ok(LocalPageEntry { slug: text("slug"), title: text("title"), dir: text("dir"), unknown })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TomlConfig {
     #[serde(default, rename = "service", deserialize_with = "ignore_legacy_services")]
@@ -1682,6 +1726,8 @@ struct TomlConfig {
     needs_you: NeedsYouConfig,
     #[serde(default)]
     home: crate::home::HomeConfig,
+    #[serde(default)]
+    dashboard: DashboardConfig,
     ports: PortsConfig,
     #[serde(default)]
     models: crate::models::ModelsConfig,
@@ -1843,6 +1889,7 @@ impl Settings {
             agents: toml.agents,
             needs_you: toml.needs_you,
             home: toml.home,
+            dashboard: toml.dashboard,
             ports: toml.ports,
             models: toml.models,
         }, ignored))
@@ -2261,6 +2308,34 @@ mod distiller_config_tests {
     fn empty_distiller_table_uses_defaults() {
         let cfg: DistillerConfig = toml::from_str("").unwrap();
         assert_eq!(cfg.cron, "0 4 * * *");
+    }
+}
+
+#[cfg(test)]
+mod dashboard_config_tests {
+    use super::*;
+
+    /// A wrong `[[dashboard.local_pages]]` entry loads (the dashboard reports
+    /// it); through figment, as `Settings::load` reads the file.
+    #[test]
+    fn a_wrong_local_page_entry_still_loads() {
+        use figment::providers::Format;
+        let text = "[[dashboard.local_pages]]\nslug = \"a\"\ntitle = \"A\"\ndir = \"/x\"\n\
+                    [[dashboard.local_pages]]\nslug = 5\ncolor = \"red\"\n";
+        #[derive(Deserialize)]
+        struct T {
+            dashboard: DashboardConfig,
+        }
+        let t: T = figment::Figment::new().merge(figment::providers::Toml::string(text)).extract().unwrap();
+        let pages = t.dashboard.local_pages;
+        assert_eq!(
+            pages[0],
+            LocalPageEntry { slug: Some("a".into()), title: Some("A".into()), dir: Some("/x".into()), unknown: vec![] }
+        );
+        assert_eq!(pages[1].slug, None);
+        assert_eq!(pages[1].unknown, vec!["unknown key color".to_string(), "slug is not a string".to_string()]);
+        let empty: DashboardConfig = toml::from_str("").unwrap();
+        assert!(empty.local_pages.is_empty());
     }
 }
 

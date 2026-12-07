@@ -33,6 +33,7 @@ reqwest = { workspace = true }
 ts-rs = { workspace = true }
 async-trait = { workspace = true }
 zeroize = "1"
+ring = "0.17"
 libc = "0.2"
 
 [dev-dependencies]
