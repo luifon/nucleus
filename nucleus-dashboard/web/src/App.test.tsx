@@ -8,11 +8,10 @@ import App, { LocalPagesNav, ROUTES, SIDEBAR_GROUPS } from "./App";
 import type { LocalPageView } from "./lib/api";
 
 describe("sidebar", () => {
-  test("three groups in order: daily, manage, observability", () => {
-    expect(SIDEBAR_GROUPS).toEqual(["daily", "manage", "observability"]);
+  test("two groups in order: daily, observability", () => {
+    expect(SIDEBAR_GROUPS).toEqual(["daily", "observability"]);
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
     expect(labels("daily")).toEqual(["home", "Blocked", "chat", "operator access", "documents", "news"]);
-    expect(labels("manage")).toEqual(["logins"]);
     expect(labels("observability")).toEqual(["status", "diary", "usage"]);
   });
 

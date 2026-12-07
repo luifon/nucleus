@@ -1,9 +1,8 @@
 //! A secret value held in memory that is zeroed when it is dropped.
 //!
 //! `Debug` shows only the length; there is no `Display` and no `Serialize`,
-//! so a value cannot reach a log line or a response by accident. The one
-//! place a value is serialized is the `value` verb's response, which builds
-//! it from [`Secret::expose`] explicitly.
+//! so a value cannot reach a log line or a response by accident. Every use
+//! of the value goes through [`Secret::expose`].
 
 use zeroize::Zeroizing;
 
@@ -14,9 +13,7 @@ impl Secret {
         Self(Zeroizing::new(s))
     }
 
-    /// The value. Every caller is a place where the value is used: a fill
-    /// into the broker's own browser, the `value` verb's response, or the
-    /// store's unlock.
+    /// The value. Every caller is a place where the value is used.
     pub fn expose(&self) -> &str {
         &self.0
     }

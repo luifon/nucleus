@@ -89,7 +89,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 /// Replace the panic message with its location only. A panic message can
 /// quote the text being processed (a `str` slicing panic prints up to 256
 /// characters of it), and the commands that hold credentials in memory
-/// (`nucleus secrets`, `nucleus broker`) must not print one (review L6).
+/// (`nucleus secrets`) must not print one (review L6).
 pub fn quiet_panics() {
     std::panic::set_hook(Box::new(|info| {
         let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_else(|| "unknown".into());

@@ -1790,7 +1790,7 @@ mod tests {
         let app = crate::with_spa(Router::new(), &web, Some(state));
         let (_, h, _) = get_host(&app, "/", "a.example.test:9000").await;
         assert_eq!(h[header::CONTENT_SECURITY_POLICY], "frame-src a.example.test:9000/local-pages/; frame-ancestors 'none'");
-        // Without local pages (the logins dashboard), no frame at all.
+        // Without local pages, no frame at all.
         let app = crate::with_spa(Router::new(), &web, None);
         let (_, h, _) = get_host(&app, "/", "dash.example.test").await;
         assert_eq!(h[header::CONTENT_SECURITY_POLICY], "frame-src 'none'; frame-ancestors 'none'");

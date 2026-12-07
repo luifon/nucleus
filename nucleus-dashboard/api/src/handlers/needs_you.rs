@@ -42,24 +42,29 @@ mod tests {
     async fn the_list_reads_every_source_and_links_each_line() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().to_path_buf();
-        // A locked broker period with a waiting consumer.
-        let pool = nucleus_core::broker::alert::open(&ws).await.unwrap();
-        let state = nucleus_core::broker::protocol::BrokerState {
-            unlocked: false,
-            store_reachable: true,
-            refused_while_locked: 1,
-            locked_episode: Some("e1".into()),
-            waiting: 1,
-            ..Default::default()
+        // A failed off-site run.
+        use nucleus_core::backup_offsite::{self as offsite, Failure, KeyRefusal, Status, STATUS_VERSION};
+        let pool = offsite::open(&ws).await.unwrap();
+        let run = "2026-11-11T03:30:00+00:00";
+        let status = Status {
+            version: STATUS_VERSION,
+            run_id: run.into(),
+            finished_at: run.into(),
+            failures: vec![Failure::KeyUnavailable { reason: KeyRefusal::Missing }],
+            size: None,
+            repositories: 1,
+            copied: 0,
         };
-        let opened = nucleus_core::broker::alert::observe(&pool, None, &state, None).await.unwrap().opened.unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-11T04:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        offsite::observe(&pool, Some(&status), now, chrono::Duration::hours(30)).await.unwrap();
         pool.close().await;
+        let opened = offsite::open_items(&ws).await.unwrap()[0].id;
 
         let s = Arc::new(NeedsYouState { workspace_root: ws.clone() });
         let Json(l) = list(State(s)).await;
         assert!(l.unreadable.is_empty(), "missing stores are empty, not unreadable: {:?}", l.unreadable);
         assert_eq!(l.lines.len(), 1);
-        assert_eq!(l.lines[0].kind, Kind::LoginStep);
+        assert_eq!(l.lines[0].kind, Kind::Backup);
         assert_eq!(l.lines[0].number, opened);
 
         // Reading needs no store to exist, and creates none.

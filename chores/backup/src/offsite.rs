@@ -1,10 +1,9 @@
 //! `nucleus backup offsite` — the off-site copy of the homelab's restic
 //! repositories (ADR-039 amendment, 2026-11-11).
 //!
-//! `run` is the homelab job. A systemd timer starts it nightly as the
-//! broker's registered value consumer (ADR-045 §3): a root-owned copy of
-//! the binary, running as the reference's consumer OS user, never the
-//! workspace user. One run:
+//! `run` is the homelab job. A systemd timer starts it nightly: a
+//! root-owned copy of the binary, running as root or a dedicated OS user,
+//! never the workspace user. One run:
 //!
 //! 1. reads its configuration file, which must be owned by root or the
 //!    consumer user and not writable by anyone else, nor any directory
@@ -19,9 +18,11 @@
 //!    dated in the future, and it did not lose the newest recorded snapshot
 //!    or more than half of the recorded ones ([`verify_source`]). Any of
 //!    these stops the run before anything is uploaded or pruned;
-//! 3. asks the broker for the bucket's key id and application key through
-//!    the value verb ([`BrokerKeys`]). A locked broker, an unreachable store
-//!    or a missing reference stops the run: there is no other source;
+//! 3. reads the bucket's key id and application key from the key file
+//!    ([`KeyFile`]): by default the systemd credential
+//!    `backup-offsite-key` (`LoadCredential=`, so the source file stays
+//!    root-only and the job sees a copy only it can read). A missing file, a
+//!    file others can read or change, or an invalid one stops the run;
 //! 4. reads the bucket's real usage from the provider with that key
 //!    ([`s3::bucket_usage`]: every object version, unfinished uploads),
 //!    opens each off-site repository (`<destination>/<name>`) and estimates
@@ -55,7 +56,7 @@
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Utc};
 use nucleus_core::backup_offsite::{Failure, KeyRefusal, SizeCheck, SizeLevel, Status, STATUS_VERSION};
-use nucleus_core::broker::secret::Secret;
+use nucleus_core::secret::Secret;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -75,8 +76,9 @@ pub const RECORDS_DIR: &str = "repositories";
 /// 9 GB, below the provider's 10 GB free tier (decimal, as it bills).
 pub const DEFAULT_LIMIT_BYTES: u64 = 9_000_000_000;
 pub const DEFAULT_WARN_PERCENT: u8 = 80;
-pub const DEFAULT_KEY_ID_REFERENCE: &str = "backup-offsite-key-id";
-pub const DEFAULT_KEY_REFERENCE: &str = "backup-offsite-key";
+/// The systemd credential that holds the storage key
+/// (`LoadCredential=backup-offsite-key:<file>` in the unit).
+pub const KEY_CREDENTIAL: &str = "backup-offsite-key";
 pub const DEFAULT_RESTIC: &str = "/usr/bin/restic";
 /// Bytes kept free of repacking for the index and snapshot files a prune
 /// and a copy write.
@@ -94,14 +96,10 @@ pub struct OffsiteConfig {
     /// `us-east-1`).
     #[serde(default)]
     pub region: Option<String>,
-    #[serde(default = "default_socket")]
-    pub broker_socket: PathBuf,
-    /// The broker's `[[value]]` reference of the key id.
-    #[serde(default = "default_key_id_reference")]
-    pub key_id_reference: String,
-    /// The broker's `[[value]]` reference of the application key.
-    #[serde(default = "default_key_reference")]
-    pub key_reference: String,
+    /// The key file (absolute). Default: the systemd credential
+    /// [`KEY_CREDENTIAL`] under `$CREDENTIALS_DIRECTORY`.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
     /// The limit of the bucket's usage (all versions, unfinished uploads)
     /// plus one run's upload.
     #[serde(default = "default_limit")]
@@ -166,15 +164,6 @@ pub struct SourceRepo {
     pub password_file: PathBuf,
 }
 
-fn default_socket() -> PathBuf {
-    PathBuf::from(nucleus_core::broker::client::DEFAULT_SOCKET)
-}
-fn default_key_id_reference() -> String {
-    DEFAULT_KEY_ID_REFERENCE.into()
-}
-fn default_key_reference() -> String {
-    DEFAULT_KEY_REFERENCE.into()
-}
 fn default_limit() -> u64 {
     DEFAULT_LIMIT_BYTES
 }
@@ -236,8 +225,8 @@ impl OffsiteConfig {
                 bail!("repository {}: path and password_file must be absolute", r.name);
             }
         }
-        if !plain(&self.key_id_reference) || !plain(&self.key_reference) {
-            bail!("key references may hold only letters, digits, '-', '_' and '.'");
+        if self.key_file.as_ref().is_some_and(|p| !p.is_absolute()) {
+            bail!("key_file must be an absolute path");
         }
         if self.limit_bytes == 0 {
             bail!("limit_bytes must be above 0");
@@ -284,7 +273,7 @@ impl OffsiteConfig {
 pub fn load_config(path: &Path) -> Result<OffsiteConfig> {
     // SAFETY: getuid has no failure mode.
     let me = unsafe { libc::getuid() };
-    nucleus_core::broker::allowlist::check_protected_path(path, &[0, me])
+    nucleus_core::protected_path::check_protected_path(path, &[0, me])
         .with_context(|| format!("the off-site configuration {} is not protected", path.display()))?;
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     OffsiteConfig::parse(&text)
@@ -308,61 +297,99 @@ pub struct StorageKey {
     pub secret: Secret,
 }
 
-/// Where the key comes from. Production: [`BrokerKeys`]; tests: a fake.
+/// Where the key comes from. Production: [`KeyFile`]; tests: a fake.
 #[async_trait::async_trait]
 pub trait KeySource: Send + Sync {
     async fn key(&self) -> std::result::Result<StorageKey, KeyRefusal>;
 }
 
-/// The key through the broker's value verb, as a registered consumer.
-pub struct BrokerKeys {
-    pub socket: PathBuf,
-    pub id_reference: String,
-    pub key_reference: String,
+/// The key from a TOML file with two keys, `key_id` and `application_key`.
+/// The file and every directory above it must be owned by root or this
+/// process's user and not writable by others, and the file must not be
+/// readable by group or others. With systemd's `LoadCredential=` the copy
+/// under `$CREDENTIALS_DIRECTORY` meets this while the source file stays
+/// root-only.
+pub struct KeyFile {
+    /// `None`: no `key_file` and no `$CREDENTIALS_DIRECTORY`.
+    pub path: Option<PathBuf>,
+    /// Trusted owners of the file and its directories.
+    pub owners: Vec<u32>,
 }
 
-/// A broker `value` response as this job reads it: a non-empty value, or a
-/// fixed refusal from its code. Logs only the reference and the code.
-fn value_of(reference: &str, resp: nucleus_core::broker::protocol::Response) -> std::result::Result<Secret, KeyRefusal> {
-    match resp.value {
-        Some(v) if resp.ok && !v.is_empty() => Ok(Secret::new(v)),
-        _ if resp.ok => {
-            tracing::warn!(reference, "offsite: the broker answered without a value");
-            Err(KeyRefusal::Missing)
-        }
-        _ => {
-            let code = resp.error.unwrap_or_default();
-            tracing::warn!(reference, code = %code, "offsite: the broker refused the value request");
-            Err(KeyRefusal::from_code(&code))
-        }
-    }
+/// The key file's path: `key_file` from the configuration, else
+/// [`KEY_CREDENTIAL`] under `credentials_dir` (systemd's
+/// `$CREDENTIALS_DIRECTORY`).
+pub fn key_file_path(configured: Option<&Path>, credentials_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    configured
+        .map(Path::to_path_buf)
+        .or_else(|| credentials_dir.filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join(KEY_CREDENTIAL)))
 }
 
-impl BrokerKeys {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyFileContent {
+    key_id: Secret,
+    application_key: Secret,
+}
+
+impl KeyFile {
     pub fn from_config(cfg: &OffsiteConfig) -> Self {
-        Self { socket: cfg.broker_socket.clone(), id_reference: cfg.key_id_reference.clone(), key_reference: cfg.key_reference.clone() }
+        // SAFETY: getuid has no failure mode.
+        let me = unsafe { libc::getuid() };
+        let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
+        Self { path: key_file_path(cfg.key_file.as_deref(), credentials.as_deref()), owners: vec![0, me] }
     }
 
-    async fn one(&self, reference: &str) -> std::result::Result<Secret, KeyRefusal> {
-        use nucleus_core::broker::{client, protocol::OutRequest};
-        let uid = client::broker_uid(&self.socket).map_err(|e| {
-            tracing::warn!("offsite: broker socket: {e:#}");
-            KeyRefusal::BrokerUnreachable
+    /// Read and check the file. Logs only the path and the reason, never
+    /// the file's text (a TOML error message can quote it).
+    pub fn read(&self) -> std::result::Result<StorageKey, KeyRefusal> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(path) = &self.path else {
+            tracing::warn!("offsite: no key_file and no systemd credentials directory");
+            return Err(KeyRefusal::Missing);
+        };
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %path.display(), "offsite: the key file does not exist");
+                return Err(KeyRefusal::Missing);
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), "offsite: the key file cannot be read: {e}");
+                return Err(KeyRefusal::Other);
+            }
+        };
+        if let Err(e) = nucleus_core::protected_path::check_protected_path(path, &self.owners) {
+            tracing::warn!(path = %path.display(), "offsite: the key file is not protected: {e:#}");
+            return Err(KeyRefusal::Unprotected);
+        }
+        if meta.mode() & 0o077 != 0 {
+            tracing::warn!(path = %path.display(), "offsite: the key file is readable by group or others");
+            return Err(KeyRefusal::Unprotected);
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => Secret::new(t),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), "offsite: the key file cannot be read: {e}");
+                return Err(KeyRefusal::Other);
+            }
+        };
+        let content: KeyFileContent = toml::from_str(text.expose()).map_err(|_| {
+            tracing::warn!(path = %path.display(), "offsite: the key file is not TOML with exactly key_id and application_key");
+            KeyRefusal::Malformed
         })?;
-        let resp = client::request_to_broker(&self.socket, uid, &OutRequest::Value { reference }).await.map_err(|e| {
-            tracing::warn!("offsite: broker request: {e:#}");
-            KeyRefusal::BrokerUnreachable
-        })?;
-        value_of(reference, resp)
+        if content.key_id.is_empty() || content.application_key.is_empty() {
+            tracing::warn!(path = %path.display(), "offsite: the key file has an empty value");
+            return Err(KeyRefusal::Malformed);
+        }
+        Ok(StorageKey { id: content.key_id, secret: content.application_key })
     }
 }
 
 #[async_trait::async_trait]
-impl KeySource for BrokerKeys {
+impl KeySource for KeyFile {
     async fn key(&self) -> std::result::Result<StorageKey, KeyRefusal> {
-        let id = self.one(&self.id_reference).await?;
-        let secret = self.one(&self.key_reference).await?;
-        Ok(StorageKey { id, secret })
+        self.read()
     }
 }
 
@@ -814,7 +841,7 @@ async fn bucket_total(cfg: &OffsiteConfig, key: &StorageKey) -> Result<Option<u6
 
 async fn steps(cfg: &OffsiteConfig, keys: &dyn KeySource, state: &Path, st: &mut Status) -> Result<()> {
     // 0. restic receives the key: only root may be able to change it.
-    if let Err(e) = nucleus_core::broker::allowlist::check_protected_path(&cfg.restic_bin, &[0]) {
+    if let Err(e) = nucleus_core::protected_path::check_protected_path(&cfg.restic_bin, &[0]) {
         tracing::error!("offsite: restic_bin {} is not protected: {e:#}", cfg.restic_bin.display());
         st.failures.push(Failure::Config);
         return Ok(());
@@ -856,7 +883,7 @@ async fn steps(cfg: &OffsiteConfig, keys: &dyn KeySource, state: &Path, st: &mut
         write_record(&record_path(state, &r.name, "source"), &v.record)?;
     }
 
-    // 3. The key, only through the broker.
+    // 3. The key, only from the key file.
     let key = match keys.key().await {
         Ok(k) => k,
         Err(reason) => {
@@ -984,7 +1011,7 @@ fn lock(state: &Path) -> Result<Option<std::fs::File>> {
 /// `nucleus backup offsite run`: the homelab job. Exits non-zero when the
 /// run failed, so systemd shows it.
 pub async fn run_job(config: &Path) -> Result<()> {
-    run_job_with(config, None, &|cfg| Box::new(BrokerKeys::from_config(cfg))).await.map(|_| ())
+    run_job_with(config, None, &|cfg| Box::new(KeyFile::from_config(cfg))).await.map(|_| ())
 }
 
 /// [`run_job`] with the state directory (when the configuration gives

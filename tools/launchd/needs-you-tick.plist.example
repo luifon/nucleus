@@ -4,9 +4,8 @@
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
   Nucleus Blocked list tick (ADR-046)
 
-  Every minute: the locked-broker check and the login-step notices (ADR-045),
-  then the daily Blocked message when [needs_you] time is due. No claude
-  session. Replaced the reminders tick, which ran these steps (ADR-052).
+  Every minute: the daily Blocked message when [needs_you] time is due. No
+  claude session. Replaced the reminders tick, which ran this step (ADR-052).
 -->
 <plist version="1.0">
 <dict>

@@ -73,10 +73,6 @@ renders one more site file for that directory instead, `nucleus.caddy`:
 - the dashboard site, `reverse_proxy 127.0.0.1:8092` (the same upstream as
   `Caddyfile.example`; `NUCLEUS_DASHBOARD_PORT` overrides it);
 - the `NUCLEUS_EXTRA_TAILNET_SERVICES` sites;
-- the logins site (ADR-045) only when `NUCLEUS_LOGINS_PUBLIC_URL` **and**
-  `NUCLEUS_LOGINS_DASHBOARD_SOCKET` are set: the socket says the logins
-  dashboard runs on this machine. The system Caddy runs as the `caddy`
-  user, so deploy the logins dashboard with `--proxy-uids <caddy's uid>`.
 - no `http://` block: plain HTTP on the tailnet address belongs to the
   existing tailnet group's redirect, and a second one would collide.
 

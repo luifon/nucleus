@@ -40,8 +40,7 @@ export type WriteOptions = {
   signal?: AbortSignal;
   /** A refusal gives the error at once instead of the unlock step: the
    *  gate's own routes (a wrong code is shown and sent once, review DG-6),
-   *  the login broker's unlock (it carries the master password), and the
-   *  "page viewed" stamp and the news click record, which the page sends
+   *  and the "page viewed" stamp and the news click record, which the page sends
    *  without the operator asking for them. */
   quietWhenLocked?: boolean;
 };

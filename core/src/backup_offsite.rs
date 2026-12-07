@@ -3,9 +3,8 @@
 //! into "what needs you" items (ADR-046) and WhatsApp alerts.
 //!
 //! The copy itself (`nucleus backup offsite run`, the `backup` crate) runs on
-//! the homelab as the broker's registered consumer user (ADR-045 §3), not as
-//! the workspace user, so it cannot write the workspace's stores. Like the
-//! broker ([`crate::broker::alert`]), it reports through a fact the
+//! the homelab as root or a dedicated OS user, not as the workspace user, so
+//! it cannot write the workspace's stores. It reports through a fact the
 //! workspace side reads: a [`Status`] file holding only code-owned fields
 //! (failure kinds, counts, sizes, times; never a path, a repository name, a
 //! host or command output). The workspace side (`nucleus backup offsite
@@ -38,45 +37,34 @@ pub const DEFAULT_CONFIG: &str = "/etc/nucleus-backup/offsite.toml";
 /// The status file's format version.
 pub const STATUS_VERSION: u32 = 1;
 
-/// Why the broker did not give the key. Mapped from the broker's refusal
-/// codes, so only these fixed words reach a status file.
+/// Why the job has no storage key. Fixed words only reach a status file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyRefusal {
-    /// The broker is locked (after a restart, or locked by the operator).
-    Locked,
-    /// The secret store does not answer.
-    StoreUnreachable,
-    /// The reference or its item is not in the allowlist or the store.
+    /// No key file: the systemd credential is not loaded, or `key_file`
+    /// names a file that does not exist.
     Missing,
-    /// The broker refused this caller (user, executable or ancestry).
-    NotAllowed,
-    /// No broker answered on the socket.
-    BrokerUnreachable,
-    /// Any other refusal.
+    /// The key file, or a directory above it, can be changed by a user
+    /// other than root and the job's user, or the file can be read by
+    /// group or others.
+    Unprotected,
+    /// The key file is not TOML with exactly `key_id` and
+    /// `application_key`, or a value is empty.
+    Malformed,
+    /// Any other reason. A status file written while the key came from the
+    /// logins broker (removed in ADR-052's fifth round) names a broker
+    /// reason (`locked`, `not_allowed` …); it reads as this.
+    #[serde(other)]
     Other,
 }
 
 impl KeyRefusal {
-    /// From a broker refusal code ([`crate::broker::protocol::Response::error`]).
-    pub fn from_code(code: &str) -> Self {
-        match code {
-            "locked" => KeyRefusal::Locked,
-            "store_unreachable" => KeyRefusal::StoreUnreachable,
-            "unknown_reference" | "not_found" | "missing" => KeyRefusal::Missing,
-            "not_allowed" => KeyRefusal::NotAllowed,
-            _ => KeyRefusal::Other,
-        }
-    }
-
     fn text(self) -> &'static str {
         match self {
-            KeyRefusal::Locked => "the login broker is locked",
-            KeyRefusal::StoreUnreachable => "the secret store is unreachable",
-            KeyRefusal::Missing => "the storage key is missing from the broker's allowlist or the store",
-            KeyRefusal::NotAllowed => "the broker refused the backup job",
-            KeyRefusal::BrokerUnreachable => "the login broker did not answer",
-            KeyRefusal::Other => "the broker refused the key request",
+            KeyRefusal::Missing => "the storage key file is missing",
+            KeyRefusal::Unprotected => "the storage key file is not protected",
+            KeyRefusal::Malformed => "the storage key file is not valid",
+            KeyRefusal::Other => "the storage key could not be read",
         }
     }
 }
@@ -493,11 +481,11 @@ mod tests {
     async fn a_failed_run_opens_one_item_and_one_alert_per_run_then_recovers() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = open(tmp.path()).await.unwrap();
-        let locked = vec![Failure::KeyUnavailable { reason: KeyRefusal::Locked }];
+        let locked = vec![Failure::KeyUnavailable { reason: KeyRefusal::Missing }];
         let s1 = status("2026-11-11T03:30:00+00:00", locked.clone(), None);
         let a = observe(&pool, Some(&s1), t("2026-11-11T04:00:00Z"), day()).await.unwrap();
         assert_eq!(a.len(), 1);
-        assert!(a[0].text.contains("no storage key: the login broker is locked"), "{}", a[0].text);
+        assert!(a[0].text.contains("no storage key: the storage key file is missing"), "{}", a[0].text);
         assert!(a[0].text.contains("Nothing was uploaded."));
         // The same status read again: the same key, so the queue sends it once.
         let again = observe(&pool, Some(&s1), t("2026-11-11T04:15:00Z"), day()).await.unwrap();
@@ -593,5 +581,18 @@ mod tests {
         assert!(Status::parse(&text.replace("init", "something_else")).is_err());
         assert!(Status::parse(&text.replace("\"init\"", "\"busy\"")).is_err(), "the removed kind is refused");
         assert!(Status::parse(&text.replace("2026-11-11T03:30:00+00:00", "yesterday")).is_err());
+    }
+
+    /// A status file written while the key came from the logins broker
+    /// still reads; its broker reason becomes `other`.
+    #[test]
+    fn a_status_with_a_broker_reason_reads_as_other() {
+        let s = status("2026-11-11T03:30:00+00:00", vec![Failure::KeyUnavailable { reason: KeyRefusal::Missing }], None);
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains(r#""reason":"missing""#), "{text}");
+        for old in ["locked", "store_unreachable", "not_allowed", "broker_unreachable"] {
+            let parsed = Status::parse(&text.replace(r#""reason":"missing""#, &format!(r#""reason":"{old}""#))).unwrap();
+            assert_eq!(parsed.failures, vec![Failure::KeyUnavailable { reason: KeyRefusal::Other }], "{old}");
+        }
     }
 }

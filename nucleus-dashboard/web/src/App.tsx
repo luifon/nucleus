@@ -10,7 +10,6 @@ import {
   Gauge,
   ShieldCheck,
   BellDot,
-  KeyRound,
   AppWindow,
   Menu,
   X,
@@ -25,7 +24,6 @@ import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
 import OperatorPage from "./pages/OperatorPage";
 import NeedsYouPage from "./pages/NeedsYouPage";
-import LoginsPage from "./pages/LoginsPage";
 import LocalPage from "./pages/LocalPage";
 import { useFetch, usePolling } from "./lib/hooks";
 import { getLocalPages, getNeedsYou, localPagePath, type LocalPageView } from "./lib/api";
@@ -41,10 +39,10 @@ type RouteEntry = {
   impl: "scaffolded" | "pending";
 };
 
-/** The sidebar's groups, in order: what the operator uses every day, what
- *  he manages, and what he watches. */
-export type SidebarGroup = "daily" | "manage" | "observability";
-export const SIDEBAR_GROUPS: readonly SidebarGroup[] = ["daily", "manage", "observability"];
+/** The sidebar's groups, in order: what the operator uses every day, and
+ *  what he watches. */
+export type SidebarGroup = "daily" | "observability";
+export const SIDEBAR_GROUPS: readonly SidebarGroup[] = ["daily", "observability"];
 
 // ADR-015 — sidebar route inventory, in sidebar order within each group.
 // Icons mirror the Iconize convention from ADR-014.
@@ -58,7 +56,6 @@ export const ROUTES: RouteEntry[] = [
   { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: "/news",      label: "news",      icon: Newspaper,       group: "daily",         impl: "scaffolded" },
-  { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
   { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
@@ -120,7 +117,6 @@ export default function App() {
               <Route path="/diary" element={<DiaryPage />} />
               <Route path="/operator" element={<OperatorPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
-              <Route path="/logins" element={<LoginsPage />} />
               <Route path="/chat" element={<ChatPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
               <Route path="/usage" element={<UsagePage />} />

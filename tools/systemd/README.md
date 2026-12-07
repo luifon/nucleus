@@ -56,7 +56,7 @@ have a template here (`[generations] service_check = ["tools/systemd/check.sh",
 
 | Template | Purpose |
 |---|---|
-| `nucleus-backup-offsite.service.example`, `.timer.example` | *System* units on the homelab: `nucleus backup offsite run`, the nightly off-site copy (ADR-039 amendment), as the broker's registered value consumer. Uses `__CONSUMER_USER__`. |
+| `nucleus-backup-offsite.service.example`, `.timer.example` | *System* units on the homelab: `nucleus backup offsite run`, the nightly off-site copy (ADR-039 amendment), with the storage key as the systemd credential `backup-offsite-key`. Uses `__CONSUMER_USER__`. |
 | `backup-offsite.toml.example` | That job's configuration (`/etc/nucleus-backup/offsite.toml`, root-owned). |
 
 Other system units of the final layout live with their tools:

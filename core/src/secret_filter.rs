@@ -259,9 +259,26 @@ impl CredentialRules {
     }
 }
 
+/// Free text for a log line: credential shapes redacted and the query and
+/// fragment of every URL dropped (an OAuth `code=`, a magic link).
+pub fn redact_for_log(text: &str) -> String {
+    use std::sync::OnceLock;
+    static URL_TAIL: OnceLock<regex::Regex> = OnceLock::new();
+    let re = URL_TAIL.get_or_init(|| regex::Regex::new(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#\x22'<>]*)[?#][^\s\x22'<>]*").unwrap());
+    let shapes = CredentialRules::default().redact(text).text;
+    re.replace_all(&shapes, "$1?…").into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_for_log_drops_url_queries_and_credential_shapes() {
+        let logged = redact_for_log(&format!("at https://idp.test/cb?code=abc123 token {}", format!("ghp_{}", "A1b2C3d4E5".repeat(4))));
+        assert!(!logged.contains("abc123") && !logged.contains("A1b2C3d4E5"), "{logged}");
+        assert!(logged.contains("https://idp.test/cb?…"), "{logged}");
+    }
 
     /// Vector text is stored in pieces (`{"repeat": s, "times": n}` repeats
     /// `s`), so no committed file contains a contiguous credential-shaped

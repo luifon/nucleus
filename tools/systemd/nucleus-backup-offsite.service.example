@@ -1,16 +1,16 @@
 # ADR-039 amendment: the nightly off-site copy of the homelab's restic
 # repositories, as a systemd *system* service (the homelab).
 #
-# The job is the login broker's registered value consumer (ADR-045 §3): a
-# root-owned copy of the binary, run as the consumer OS user named in the
-# broker allowlist's [[value]] references (`consumer_uid`), never as the
-# workspace user. Install (as root, once):
+# A root-owned copy of the binary, run as root or a dedicated OS user,
+# never as the workspace user. Install (as root, once):
 #
 #   install -d -o root -g root -m 0755 /usr/local/libexec/nucleus
 #   install -o root -g root -m 0755 target/release/nucleus /usr/local/libexec/nucleus/nucleus
 #   install -d -o root -g root -m 0755 /etc/nucleus-backup
 #   install -o root -g root -m 0600 offsite.toml /etc/nucleus-backup/offsite.toml
 #       (from tools/systemd/backup-offsite.toml.example, filled in)
+#   install -o root -g root -m 0600 offsite-key.toml /etc/nucleus-backup/offsite-key.toml
+#       (key_id and application_key; see backup-offsite.toml.example)
 #   sed "s|__CONSUMER_USER__|root|g" tools/systemd/nucleus-backup-offsite.service.example \
 #     > /etc/systemd/system/nucleus-backup-offsite.service
 #   cp tools/systemd/nucleus-backup-offsite.timer.example /etc/systemd/system/nucleus-backup-offsite.timer
@@ -18,10 +18,12 @@
 #   systemctl enable --now nucleus-backup-offsite.timer
 #
 # __CONSUMER_USER__ is root (it reads the root-only restic password files)
-# or a dedicated user that can read them and is in the broker's client
-# group. The broker allowlist needs two [[value]] references (default names
-# backup-offsite-key-id and backup-offsite-key) with this user's uid as
-# consumer_uid and /usr/local/libexec/nucleus/nucleus as the consumer.
+# or a dedicated user that can read them.
+#
+# The storage key: LoadCredential= has systemd read the root-only key file
+# and give the job a copy under $CREDENTIALS_DIRECTORY that only the job's
+# user can read; the job reads it there (ADR-052, fifth round, replaced
+# the logins broker's value request).
 #
 # Every source repository is read with restic --no-lock: the job never
 # writes a lock file (or anything else) into a source, so a run as root
@@ -49,6 +51,7 @@ Type=oneshot
 TimeoutStartSec=4h
 User=__CONSUMER_USER__
 ExecStart=/usr/local/libexec/nucleus/nucleus backup offsite run --config /etc/nucleus-backup/offsite.toml
+LoadCredential=backup-offsite-key:/etc/nucleus-backup/offsite-key.toml
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 StateDirectory=nucleus-backup-offsite
 StateDirectoryMode=0755

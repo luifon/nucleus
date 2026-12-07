@@ -15,8 +15,7 @@ import * as passkey from "@/lib/passkey";
 
 // Dashboard operator authentication: one TOTP code or one passkey
 // (WebAuthn: Touch ID, Face ID, a security key) unlocks this browser for
-// [operator_auth] unlock_minutes, for every covered action
-// including the login broker and live login view. The unlock is an
+// [operator_auth] unlock_minutes, for every covered action. The unlock is an
 // HttpOnly cookie the page never sees. A passkey is registered here with a
 // one-time code from `nucleus operator-auth passkey-enroll` in a terminal.
 

@@ -216,11 +216,6 @@ pub fn command_root() -> Option<&'static Path> {
     ROOT.get().map(PathBuf::as_path)
 }
 
-pub fn broker_socket_of_this_process() -> PathBuf {
-    std::env::var_os("NUCLEUS_BROKER_SOCKET").filter(|v| !v.is_empty())
-        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from(crate::broker::client::DEFAULT_SOCKET))
-}
-
 pub fn claude_home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
 }

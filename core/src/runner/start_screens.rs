@@ -553,12 +553,12 @@ pub const SCREEN_CHARS: usize = 600;
 
 /// The screen of a failed start for the local log only: redacted with the
 /// repository's log redaction (credential shapes and URL queries,
-/// [`crate::broker::service::redact_for_log`]; identifiers and home folders,
+/// [`crate::secret_filter::redact_for_log`]; identifiers and home folders,
 /// [`crate::diary::redact`]) before it is cut to [`SCREEN_LINES`] lines and
 /// [`SCREEN_CHARS`] characters. Never put it in an error, a database row or
 /// a message.
 pub fn screen_for_log(screen: &str) -> String {
-    let redacted = crate::diary::redact(&crate::broker::service::redact_for_log(screen));
+    let redacted = crate::diary::redact(&crate::secret_filter::redact_for_log(screen));
     first_lines(&redacted, SCREEN_LINES, SCREEN_CHARS)
 }
 

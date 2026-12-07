@@ -454,7 +454,7 @@ export function firstLines(screen: string, lines = SCREEN_LINES, chars = SCREEN_
 
 /** The screen of a failed start for the local log only: credential shapes
  *  redacted (secret_filter), the query and fragment of every URL dropped
- *  (as core's broker::service::redact_for_log), identifiers and home folders
+ *  (as core's secret_filter::redact_for_log), identifiers and home folders
  *  redacted (diary.redact), then cut to SCREEN_LINES lines and SCREEN_CHARS
  *  characters. Never put it in an error, a database row or a message. */
 export function screenForLog(screen: string): string {

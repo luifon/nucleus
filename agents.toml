@@ -144,8 +144,8 @@ class         = "infra"
 launch        = "launchd-cron"
 runtime       = "rust"
 launchd_label = "dev.nucleus.needs-you-tick"
-# ADR-046: the Blocked list tick, every minute (StartInterval 60): the
-# locked-broker check, the login-step notices and the daily message.
+# ADR-046: the Blocked list tick, every minute (StartInterval 60): the daily
+# message when it is due.
 schedule      = "* * * * *"
 log_path      = "memory/needs-you.log"
 

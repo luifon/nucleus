@@ -7,10 +7,8 @@
 //! written here, per item kind ([`Pending::line`]); a source cannot add text
 //! to a line, so no model output or outside text reaches one.
 //!
-//! Sources read the off-site backup problems (ADR-039), the session start
-//! problems, and the ADR-045 login items from the locked-broker store
-//! (`broker::alert`) and the login client's record
-//! ([`sources::BrokerLogins`]). Job applications
+//! Sources read the off-site backup problems (ADR-039) and the session start
+//! problems. Job applications
 //! have their [`Pending`] variant and line here already; until their store
 //! exists they are [`NotBuilt`] and report nothing. A branch that builds one
 //! implements [`Source`] for its store and replaces the [`NotBuilt`] entry
@@ -27,8 +25,6 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename = "NeedsYouKind")]
 pub enum Kind {
-    /// ADR-045 login steps and a locked broker with a waiting consumer.
-    LoginStep,
     /// A session start that fails on a screen only the operator can clear
     /// (review of the first real run, M5; `runner::start_problems`).
     SessionStart,
@@ -43,7 +39,6 @@ impl Kind {
     /// The kind's short label, the first word of its line.
     pub fn label(self) -> &'static str {
         match self {
-            Kind::LoginStep => "login",
             Kind::SessionStart => "session start",
             Kind::Backup => "backup",
             Kind::JobApplication => "job application",
@@ -51,31 +46,10 @@ impl Kind {
     }
 }
 
-
-/// What an ADR-045 login needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginNeed {
-    /// The broker is locked and refused `waiting` secret requests in this
-    /// locked period: row `wait` of `memory/broker_waits.db`
-    /// (`broker::alert`), the line's number. One WhatsApp alert went out
-    /// for it.
-    /// `failed`: unlocks that failed in the period (a wrong master
-    /// password; review M3), alerted once on WhatsApp too.
-    BrokerLocked { wait: i64, waiting: u64, failed: u64 },
-    /// The last `nucleus broker login` stopped at a step only the operator
-    /// can do (a one-time code, a CAPTCHA, a phone approval), and no login
-    /// succeeded since. The broker holds the page for the dashboard's live
-    /// login view (ADR-045 §6). The step's id is not stored, so this line
-    /// carries no number.
-    OperatorStep,
-}
-
 /// One thing that waits, as code-owned facts. Numbers are the source's own
-/// ids (the work item number, the request number, the suggestion id …).
+/// ids (the off-site item number, the application number …).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
-    /// ADR-045: a login that needs the operator.
-    Login { need: LoginNeed },
     /// ADR-039 amendment: open row `id` of `backup_offsite.db`
     /// `offsite_items`.
     OffsiteBackup { id: i64, problem: crate::backup_offsite::Problem },
@@ -109,7 +83,6 @@ fn plural(n: impl Into<i64>, one: &str, many: &str) -> String {
 impl Pending {
     pub fn kind(&self) -> Kind {
         match self {
-            Pending::Login { .. } => Kind::LoginStep,
             Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::JobApplication { .. } => Kind::JobApplication,
             Pending::StartProblem { .. } => Kind::SessionStart,
@@ -128,40 +101,12 @@ impl Pending {
             route,
         };
         match *self {
-            Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed: 0 } } => w(
-                wait,
-                format!(
-                    "the login broker is locked and refused {} since it was locked",
-                    plural(waiting.min(i64::MAX as u64) as i64, "request", "requests")
-                ),
-                "unlock it with `nucleus broker unlock` in a terminal of your account on this machine".into(),
-                format!("/logins?wait={wait}"),
-            ),
-            Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed } } => w(
-                wait,
-                format!(
-                    "the login broker is locked; {} failed and it refused {} since it was locked",
-                    plural(failed.min(i64::MAX as u64) as i64, "unlock", "unlocks"),
-                    plural(waiting.min(i64::MAX as u64) as i64, "request", "requests")
-                ),
-                "if those unlocks were not yours, someone is trying the master password: check the broker log, then unlock it yourself".into(),
-                format!("/logins?wait={wait}"),
-            ),
-            Pending::Login { need: LoginNeed::OperatorStep } => Written {
-                numbered: false,
-                ..w(
-                    2,
-                    "a login stopped at a step only you can do".into(),
-                    "finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again".into(),
-                    "/logins".into(),
-                )
-            },
             Pending::OffsiteBackup { id, problem } => {
                 use crate::backup_offsite::Problem;
                 let (state, recommendation) = match problem {
                     Problem::Failed { runs } => (
                         format!("the off-site backup copy failed ({runs} in a row)"),
-                        "read the job's journal on the homelab (journalctl -u nucleus-backup-offsite); unlock the broker if it is locked".to_string(),
+                        "read the job's journal on the homelab (journalctl -u nucleus-backup-offsite)".to_string(),
                     ),
                     Problem::NearLimit { percent } => (
                         format!("the off-site copy is at {percent}% of its size limit"),
@@ -330,7 +275,6 @@ pub async fn collect(sources: &[Box<dyn Source>]) -> List {
 /// Every source of the list, the not-yet-built ones included.
 pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
-        Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::StartProblems { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
@@ -352,7 +296,6 @@ mod tests {
         assert_eq!(
             names,
             [
-                "login steps",
                 "off-site backup",
                 "session start problems",
                 "job applications"
@@ -371,20 +314,8 @@ mod tests {
     pub(crate) fn fixtures() -> Vec<(Pending, &'static str)> {
         vec![
             (
-                Pending::Login { need: LoginNeed::BrokerLocked { wait: 3, waiting: 2, failed: 0 } },
-                "login #3 · the login broker is locked and refused 2 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
-            ),
-            (
-                Pending::Login { need: LoginNeed::BrokerLocked { wait: 4, waiting: 0, failed: 1 } },
-                "login #4 · the login broker is locked; 1 unlock failed and it refused 0 requests since it was locked → if those unlocks were not yours, someone is trying the master password: check the broker log, then unlock it yourself",
-            ),
-            (
-                Pending::Login { need: LoginNeed::OperatorStep },
-                "login · a login stopped at a step only you can do → finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again",
-            ),
-            (
                 Pending::OffsiteBackup { id: 7, problem: crate::backup_offsite::Problem::Failed { runs: 2 } },
-                "backup #7 · the off-site backup copy failed (2 in a row) → read the job's journal on the homelab (journalctl -u nucleus-backup-offsite); unlock the broker if it is locked",
+                "backup #7 · the off-site backup copy failed (2 in a row) → read the job's journal on the homelab (journalctl -u nucleus-backup-offsite)",
             ),
             (
                 Pending::OffsiteBackup { id: 8, problem: crate::backup_offsite::Problem::NearLimit { percent: 84 } },

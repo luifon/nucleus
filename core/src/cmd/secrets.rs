@@ -169,8 +169,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::Show { group, scan: scan_id } => {
-            let execs = crate::broker::peer::SessionExecutables::default();
-            let chain = crate::broker::peer::read_chain(&crate::broker::peer::SystemProcessInfo, std::process::id() as i32);
+            let execs = crate::session_ancestry::SessionExecutables::default();
+            let chain = crate::session_ancestry::read_chain(&crate::session_ancestry::SystemProcessInfo, std::process::id() as i32);
             if let Some(why) = chain.session_ancestor(&execs) {
                 bail!("`secrets show` runs only from the operator's terminal, not from an agent session ({why})");
             }
@@ -183,8 +183,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::Cleanup { scan: scan_id, marks, apply, bots_stopped, vault_important } => {
             if apply {
-                let execs = crate::broker::peer::SessionExecutables::default();
-                let chain = crate::broker::peer::read_chain(&crate::broker::peer::SystemProcessInfo, std::process::id() as i32);
+                let execs = crate::session_ancestry::SessionExecutables::default();
+                let chain = crate::session_ancestry::read_chain(&crate::session_ancestry::SystemProcessInfo, std::process::id() as i32);
                 if let Some(why) = chain.session_ancestor(&execs) {
                     bail!("`secrets cleanup --apply` runs only from the operator's terminal, not from an agent session ({why})");
                 }

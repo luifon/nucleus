@@ -22,7 +22,7 @@ function line(kind: NeedsYouKind, number: number, route: string): NeedsYouLine {
 
 const FIXTURE: NeedsYouList = {
   lines: [
-    line("login_step", 31, "/logins?request=31"),
+    line("session_start", 31, "/needs-you?start=31"),
     line("job_application", 8, "/needs-you?application=8"),
     line("backup", 4, "/needs-you?backup=4"),
   ],
@@ -51,11 +51,11 @@ describe("NeedsYouView", () => {
       expect(html).toContain(l.recommendation);
     }
     expect(hrefs(html)).toEqual([
-      "/logins?request=31",
+      "/needs-you?start=31",
       "/needs-you?backup=4",
       "/needs-you?application=8",
     ]);
-    for (const h of ["login steps", "off-site backup"]) {
+    for (const h of ["sessions that do not start", "off-site backup"]) {
       expect(html).toContain(h);
     }
   });

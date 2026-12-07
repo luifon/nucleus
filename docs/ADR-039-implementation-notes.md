@@ -1,5 +1,13 @@
 # ADR-039 implementation notes — off-site copy (amendment of 2026-11-11)
 
+**2026-12-07 update.** ADR-052's fifth round removed the ADR-045 broker.
+The job reads the storage key from a key file (`KeyFile` in
+`chores/backup/src/offsite.rs`), by default the systemd credential
+`backup-offsite-key` under `$CREDENTIALS_DIRECTORY`; step 4 and setup
+steps 1 and 2 below describe that. Mentions of the broker elsewhere in
+these notes describe the earlier key source. The protected-file checks
+moved to `nucleus_core::protected_path`.
+
 The original ADR-039 job (`nucleus backup run`) is unchanged. These notes
 cover the off-site copy that the amendment adds: one private bucket at an
 S3-compatible object storage provider, no mirror disk.
@@ -84,16 +92,16 @@ queue. The split follows `broker::alert`:
    even if the run fails later (a week without a copy must not make the
    source's own retention look like a loss). Nothing in this step writes to
    a source.
-4. **Key.** Two value references (`key_id_reference`, default
-   `backup-offsite-key-id`; `key_reference`, default `backup-offsite-key`),
-   each requested with `broker::client::broker_uid` +
-   `request_to_broker` (the socket must belong to the broker's own user, and
-   the peer must run as it). `value_of` maps the answer: a non-empty value,
-   or a refusal code to a fixed `KeyRefusal` (`locked`, `store_unreachable`,
-   `missing` for `unknown_reference`/`not_found`/`missing` and for an `ok`
-   answer without a value, `not_allowed`, `broker_unreachable`, `other`);
-   the run stops and nothing is uploaded. There is no fallback source. The
-   broker counts the refused request as waiting, as for any consumer.
+4. **Key.** The key file: `key_file` from the configuration, else
+   `$CREDENTIALS_DIRECTORY/backup-offsite-key` (the unit's
+   `LoadCredential=backup-offsite-key:/etc/nucleus-backup/offsite-key.toml`).
+   It must pass `protected_path::check_protected_path` with root and the
+   job's uid as owners, and must not be readable by group or others. Its
+   text is TOML with exactly `key_id` and `application_key`, both
+   non-empty. A fixed `KeyRefusal` stops the run and nothing is uploaded:
+   `missing` (no path, no file), `unprotected`, `malformed`, `other` (also
+   what a status file of the broker period reads as). No log line carries
+   the file's text.
 5. **The bucket's usage** (`offsite/s3.rs`). With the key, the job signs
    (SigV4, path-style, `region` or `us-east-1`) `ListObjectVersions`,
    `ListMultipartUploads` and `ListParts` on the whole bucket of the
@@ -210,32 +218,20 @@ list (`web/src/lib/needsYou.ts`) has the new `backup` kind; the generated
    adds billed versions instead of freeing space (the job counts them, so
    the size warning would come early and keep coming). Create an
    application key limited to that bucket that can list object versions and
-   multipart uploads, read, write and delete. Store the key id and the
-   application key in one item of the homelab's operational account,
-   shared to the homelab's collection (ADR-045 §2).
-2. Add to the broker allowlist (`/etc/nucleus-broker/allowlist.toml`):
+   multipart uploads, read, write and delete.
+2. Write the key id and the application key into
+   `/etc/nucleus-backup/offsite-key.toml` (root, 0600):
 
    ```toml
-   [[value]]
-   reference = "backup-offsite-key-id"
-   item = "<item id>"
-   field = "username"
-   consumer_uid = 0                    # or the dedicated consumer user
-   consumers = ["/usr/local/libexec/nucleus/nucleus"]
-
-   [[value]]
-   reference = "backup-offsite-key"
-   item = "<item id>"
-   field = "password"
-   consumer_uid = 0
-   consumers = ["/usr/local/libexec/nucleus/nucleus"]
+   key_id = "<key id>"
+   application_key = "<application key>"
    ```
 
-   With `consumer_uid = 0` the job runs as root, which can read the
-   root-only password files. A dedicated user needs read access to the
-   password files and the repositories, membership of the broker's client
-   group, and `consumer_uid` set to its uid. Either way the consumer is
-   never the workspace user or the operator (the allowlist refuses both).
+   Type the values into an editor on the homelab; do not pass them on a
+   command line. The unit loads the file with `LoadCredential=`. As root
+   the job reads the root-only restic password files; a dedicated user
+   needs read access to them and to the repositories. The job's user is
+   never the workspace user.
 3. Fill `tools/systemd/backup-offsite.toml.example` and install it as
    `/etc/nucleus-backup/offsite.toml` (root, 0600); render and enable the
    service and timer (header of the service template).
@@ -259,8 +255,6 @@ export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…     # typed, not stored
 restic -r s3:https://<endpoint>/<bucket>/<name> --password-file <file> snapshots
 restic -r s3:https://<endpoint>/<bucket>/<name> --password-file <file> restore latest --target <empty dir>
 ```
-
-The broker is not needed.
 
 **Before touching the source repositories after a disk failure**, stop the
 off-site timer: `systemctl disable --now nucleus-backup-offsite.timer`. The
@@ -323,7 +317,7 @@ No test contacts a provider or reads a real repository or password.
     DELETE); with a versioned bucket the job's usage equals current objects
     plus every replaced or deleted version plus the parts; the warning level
     reports and continues.
-  - `a_locked_broker_or_a_missing_key_uploads_nothing`.
+  - `a_missing_or_unprotected_key_uploads_nothing`.
   - `a_wrong_key_an_unreachable_endpoint_or_a_refused_write_fails_the_run`:
     the right key id with a wrong application key (the fake rejects the
     signature) and a closed port are `unreachable`; a key that may not write
@@ -334,14 +328,14 @@ No test contacts a provider or reads a real repository or password.
   - `run_job_writes_a_config_failure_and_a_held_lock_writes_nothing`: the
     entry point writes a `config` status and fails; with the lock held it
     fails and writes no status.
-  - `broker_responses_map_to_a_value_or_a_fixed_refusal`: the broker's wire
-    answers (`{"ok":false,"error":"locked"}`, an `ok` answer without or with
-    an empty value, unknown codes, a refusal that carries a value) through
-    `value_of`, the mapping `BrokerKeys` applies after `request_to_broker`.
-  - Configuration validation, the protected-file check (skipped, with a
-    message, if the temp directory's ancestors fail the baseline), the broker
-    client failing closed without a broker and on a socket of the calling
-    user, the status locations, and the report.
+  - `the_key_file_is_read_only_when_protected`: a missing path or file, a
+    file readable or writable by others, a group-writable folder above it,
+    an untrusted owner, a symbolic link, and texts without exactly the two
+    non-empty keys each give their fixed refusal (skipped, with a message,
+    if the temp directory's ancestors fail the baseline).
+  - `the_key_file_path_is_the_configured_file_else_the_systemd_credential`.
+  - Configuration validation (the broker settings are refused), the
+    protected-file check, the status locations, and the report.
   - `offsite::s3` tests: the signature of AWS's published SigV4 example
     request, endpoint parsing and the canonical query.
 - `core/src/backup_offsite.rs` tests: one alert per failed run, recovery,
@@ -352,11 +346,9 @@ No test contacts a provider or reads a real repository or password.
 
 ## Residuals and limits
 
-- The real broker path (`BrokerKeys` against a broker running as its own
-  user, with the consumer user) needs the OS users of ADR-045 and is not
-  exercised by these tests: the socket checks refuse a socket of the test's
-  own user. The answer mapping is tested on the wire form; the client
-  functions are the ones the broker's own tests cover. A first manual run
+- The systemd credential path (`LoadCredential=` and
+  `$CREDENTIALS_DIRECTORY`) needs systemd and is not exercised by these
+  tests; they read a key file under a temp directory. A first manual run
   on the homelab is the check.
 - The key lives in the job's memory and in the environment of its restic
   processes that reach the bucket for the run; root and the consumer user can read

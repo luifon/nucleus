@@ -3,8 +3,7 @@
 //! handler:
 //!
 //! - [`Class::Act`]: the route changes state or returns secret material (the
-//!   documents' files, the approvals' full request, the login broker's steps
-//!   and frames, anything with a token, key or OTP secret). It needs this
+//!   documents' files, anything with a token, key or OTP secret). It needs this
 //!   browser's short unlock (ADR-040 §6: a one-time code or a passkey,
 //!   `[operator_auth] unlock_minutes`).
 //! - [`Class::Read`]: every other route that returns private or operational

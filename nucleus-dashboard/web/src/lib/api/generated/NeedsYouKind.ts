@@ -3,4 +3,4 @@
 /**
  * What kind of thing waits. The dashboard groups and labels lines by it.
  */
-export type NeedsYouKind = "login_step" | "session_start" | "backup" | "job_application";
+export type NeedsYouKind = "session_start" | "backup" | "job_application";

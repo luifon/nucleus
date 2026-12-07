@@ -5,7 +5,6 @@
 //! suggestions) rather than on a service's state.
 
 pub mod operator_auth;
-pub mod broker;
 pub mod attention;
 pub mod instance;
 pub mod models;

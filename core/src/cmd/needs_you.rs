@@ -2,18 +2,12 @@
 //! WhatsApp message, and run the minute tick that sends it.
 //!
 //! The tick (`nucleus needs-you tick`, the `needs-you-tick` job, every
-//! minute) does three things, each logged on failure and never stopping the
-//! next:
+//! minute) sends the daily message ([`crate::needs_you::daily::tick`]) at
+//! the configured time in `NUCLEUS_TZ`; a failure is logged.
 //!
-//! 1. the locked-broker check (ADR-045 §4, [`crate::broker::alert::check`]),
-//!    which keeps `memory/broker_waits.db` current and queues one WhatsApp
-//!    alert per locked period with a waiting consumer;
-//! 2. the login-step notices (ADR-045 §6, [`crate::broker::steps::tick`]);
-//! 3. the daily message ([`crate::needs_you::daily::tick`]) at the
-//!    configured time in `NUCLEUS_TZ`.
-//!
-//! Until ADR-052's fourth round the reminders tick ran these steps; the
-//! reminders were removed and the steps moved here unchanged.
+//! Until ADR-052's fourth round the reminders tick ran this step. The tick
+//! also ran the locked-broker check and the login-step notices until the
+//! logins broker was removed in the fifth round.
 
 use crate::config::Settings;
 use crate::needs_you::{self, daily, List, Source};
@@ -21,10 +15,6 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use std::path::Path;
-use std::time::Duration;
-
-/// Longest wait for the broker's answer in one tick.
-const BROKER_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(name = "nucleus needs-you", about = "What waits on the operator (ADR-046)")]
@@ -43,8 +33,7 @@ enum Cmd {
     },
     /// Print the daily message as it would be sent now, without queueing it.
     Preview,
-    /// The minute tick: the locked-broker check, the login-step notices and
-    /// the daily message when it is due.
+    /// The minute tick: the daily message when it is due.
     Tick,
 }
 
@@ -58,23 +47,8 @@ pub async fn list(workspace_root: &Path) -> List {
     needs_you::collect(&sources(workspace_root)).await
 }
 
-/// One minute tick. Each step's failure is logged; none stops the others.
+/// One minute tick. A failure is logged.
 pub async fn tick(settings: &Settings, workspace_root: &Path) {
-    let socket = crate::instance::broker_socket_of_this_process();
-    match tokio::time::timeout(BROKER_CHECK_TIMEOUT, crate::broker::alert::check(workspace_root, &socket)).await {
-        Ok(Err(e)) => tracing::warn!("locked-broker check: {e:#}"),
-        Err(_) => tracing::warn!("locked-broker check: no answer within {} s", BROKER_CHECK_TIMEOUT.as_secs()),
-        Ok(Ok(_)) => {}
-    }
-    if let Err(e) = crate::broker::steps::tick(
-        workspace_root,
-        crate::broker::steps::WHATSAPP_AFTER_MINUTES,
-        crate::config::logins_url_of(workspace_root).as_deref(),
-    )
-    .await
-    {
-        tracing::warn!("login-step notices: {e:#}");
-    }
     daily_tick_at(
         &settings.needs_you,
         settings.public_urls.nucleus.as_deref(),

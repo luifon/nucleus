@@ -1737,14 +1737,6 @@ pub fn public_url_of(workspace_root: &Path) -> Option<String> {
     env_file_value(&workspace_root.join(".env"), "NUCLEUS_PUBLIC_URL")
 }
 
-/// The URL of the dashboard that serves the live login view (ADR-045 §6):
-/// `NUCLEUS_LOGINS_PUBLIC_URL` when the logins dashboard runs as its own OS
-/// user, else `NUCLEUS_PUBLIC_URL`. Read from the workspace's `.env` for the
-/// same reason as [`public_url_of`].
-pub fn logins_url_of(workspace_root: &Path) -> Option<String> {
-    env_file_value(&workspace_root.join(".env"), "NUCLEUS_LOGINS_PUBLIC_URL").or_else(|| public_url_of(workspace_root))
-}
-
 /// The last value of `key` in the dotenv file at `path`; empty is none.
 pub(crate) fn env_file_value(path: &Path, key: &str) -> Option<String> {
     let iter = dotenvy::from_path_iter(path).ok()?;

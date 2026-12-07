@@ -1,30 +1,23 @@
-//! Who is calling the broker (ADR-045 §3, ADR-028 §2).
+//! Does the calling process run inside an agent session?
 //!
-//! The server reads the caller's uid and pid from the socket's peer
-//! credentials, which the kernel sets and the caller cannot choose. From the
-//! pid it reads the caller's process chain: the executable path of the
-//! caller and of every ancestor up to launchd/init, by facts readable for
-//! another user's processes (`proc_pidinfo` short info and `proc_pidpath` on
-//! macOS, `/proc` on Linux). The chain is read twice; a change between the
-//! reads (the caller exited and its pid was reused) refuses the call.
+//! `nucleus secrets show` and `nucleus secrets cleanup --apply` run only from
+//! the operator's own terminal (ADR-045 §5). [`read_chain`] reads the
+//! executable path of the caller and of every ancestor up to launchd/init
+//! (`proc_pidinfo` short info and `proc_pidpath` on macOS, `/proc` on
+//! Linux). The chain is read twice; a change between the reads (a pid was
+//! reused) marks it incomplete.
 //!
 //! [`Chain::session_ancestor`] decides "does the ancestry include an agent
 //! session": an ancestor (or the caller) whose executable is an agent
 //! executable ([`SessionExecutables`]: `claude`, a Claude Code install,
 //! `codex`, and `node`/`bun`/`deno`, which run Claude Code installed through
-//! npm and cannot be told apart from it without the script path, which
-//! another user's process does not show). A chain that cannot be read to the
-//! root, or with an ancestor whose executable cannot be read, counts as one
-//! (fail closed).
+//! npm and cannot be told apart from it without the script path). A chain
+//! that cannot be read to the root, or with an ancestor whose executable
+//! cannot be read, counts as one (fail closed).
 //!
-//! The ancestry check is a second layer. The first is the OS user: the
-//! `value` verb serves only a consumer that runs as its own OS user, and the
-//! unlock and lock come only from the operator's OS user; no process of the
-//! workspace user can do either, whatever its ancestry (a `tmux new-window`,
-//! a reminder condition and a double fork all leave the ancestry without a
-//! session but keep the uid). The broker cannot read the `NUCLEUS_SESSION`
-//! marker of another user's process (macOS hides the environment of other
-//! users' processes), so the marker is not used here.
+//! This check is wider than [`crate::proc_tree`], which recognizes only
+//! `claude` and the Nucleus session marker: here Codex and npm-installed
+//! agents count too.
 
 use std::path::PathBuf;
 
@@ -65,7 +58,7 @@ pub const DEFAULT_SESSION_DIRS: &[&str] =
     &["/claude/versions/", "/@anthropic-ai/claude-code/", "/@openai/codex/", "/.codex/", "/codex/bin/"];
 
 impl SessionExecutables {
-    /// From the allowlist's `session_executables`: a basename (`codex`) or
+    /// Extra entries: a basename (`codex`) or
     /// an absolute directory (`/opt/agents/`).
     pub fn new(entries: &[String]) -> anyhow::Result<Self> {
         let mut out = Self::default();
@@ -121,8 +114,6 @@ impl Chain {
 pub trait ProcessInfo: Send + Sync {
     fn parent(&self, pid: i32) -> Option<i32>;
     fn exe(&self, pid: i32) -> Option<PathBuf>;
-    /// The effective uid of `pid` (review L7).
-    fn uid(&self, pid: i32) -> Option<u32>;
 }
 
 const MAX_DEPTH: usize = 256;
@@ -165,22 +156,6 @@ pub fn read_chain(info: &dyn ProcessInfo, pid: i32) -> Chain {
     }
 }
 
-/// [`read_chain`] for a socket peer: the process table must also give
-/// `pid` the peer's uid (`getpeereid`) in both reads, so a pid that a
-/// process of another user took over between the connection and the reads
-/// is refused (review L7). A pid reused by a process of the same user is
-/// still detected only as a changed chain.
-pub fn read_chain_as(info: &dyn ProcessInfo, pid: i32, uid: u32) -> Chain {
-    let before = info.uid(pid);
-    let c = read_chain(info, pid);
-    let after = info.uid(pid);
-    if before == Some(uid) && after == Some(uid) {
-        c
-    } else {
-        Chain { complete: false, ..c }
-    }
-}
-
 /// The kernel.
 pub struct SystemProcessInfo;
 
@@ -220,10 +195,6 @@ impl ProcessInfo for SystemProcessInfo {
         short_info(pid).map(|s| s.ppid as i32)
     }
 
-    fn uid(&self, pid: i32) -> Option<u32> {
-        short_info(pid).map(|s| s.uid)
-    }
-
     fn exe(&self, pid: i32) -> Option<PathBuf> {
         let mut buf = vec![0u8; 4096];
         // SAFETY: the buffer holds 4096 bytes (PROC_PIDPATHINFO_MAXSIZE).
@@ -244,19 +215,10 @@ impl ProcessInfo for SystemProcessInfo {
         rest.split_whitespace().nth(1)?.parse().ok()
     }
 
-    /// Needs the broker to be allowed to read another user's
-    /// `/proc/<pid>/exe` (CAP_SYS_PTRACE); without it every chain is
-    /// incomplete and the value verb refuses.
     fn exe(&self, pid: i32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{pid}/exe")).ok()
     }
 
-    /// The effective uid: the second field of `Uid:` in
-    /// `/proc/<pid>/status`.
-    fn uid(&self, pid: i32) -> Option<u32> {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().nth(1)?.parse().ok()
-    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -267,15 +229,54 @@ impl ProcessInfo for SystemProcessInfo {
     fn exe(&self, _: i32) -> Option<PathBuf> {
         None
     }
-    fn uid(&self, _: i32) -> Option<u32> {
-        None
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broker::testing::FakeProcs;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A process table: `(pid, parent pid, executable)` rows.
+    struct FakeProcs {
+        procs: Mutex<HashMap<i32, (i32, Option<PathBuf>)>>,
+        reads: AtomicUsize,
+        change: Mutex<Option<(i32, usize, PathBuf)>>,
+    }
+
+    impl FakeProcs {
+        fn new(rows: &[(i32, i32, &str)]) -> Self {
+            Self {
+                procs: Mutex::new(rows.iter().map(|(p, pp, e)| (*p, (*pp, Some(PathBuf::from(e))))).collect()),
+                reads: AtomicUsize::new(0),
+                change: Mutex::new(None),
+            }
+        }
+
+        fn hide_exe(&self, pid: i32) {
+            self.procs.lock().unwrap().get_mut(&pid).unwrap().1 = None;
+        }
+
+        /// After `after` reads of `pid`'s executable, it reads as `exe`.
+        fn change_exe_after_reads(&self, pid: i32, after: usize, exe: &str) {
+            *self.change.lock().unwrap() = Some((pid, after, PathBuf::from(exe)));
+        }
+    }
+
+    impl ProcessInfo for FakeProcs {
+        fn parent(&self, pid: i32) -> Option<i32> {
+            self.procs.lock().unwrap().get(&pid).map(|r| r.0)
+        }
+        fn exe(&self, pid: i32) -> Option<PathBuf> {
+            if let Some((p, after, exe)) = self.change.lock().unwrap().clone() {
+                if p == pid && self.reads.fetch_add(1, Ordering::SeqCst) >= after {
+                    return Some(exe);
+                }
+            }
+            self.procs.lock().unwrap().get(&pid).and_then(|r| r.1.clone())
+        }
+    }
 
     #[test]
     fn claude_ancestor_is_found() {
@@ -287,8 +288,8 @@ mod tests {
         assert_eq!(read_chain(&procs, 10).session_ancestor(&ex), None);
     }
 
-    /// Review M1: Codex, Claude Code installed through npm (`node`), and
-    /// executables named in the allowlist count as sessions.
+    /// Codex, Claude Code installed through npm (`node`), and
+    /// extra listed executables count as sessions.
     #[test]
     fn codex_node_and_listed_executables_are_sessions() {
         let ex = SessionExecutables::new(&["agentx".into(), "/opt/agents".into()]).unwrap();
@@ -319,11 +320,6 @@ mod tests {
         let procs = FakeProcs::new(&[(10, 1, "/usr/sbin/cron"), (40, 10, "/x")]);
         procs.change_exe_after_reads(40, 1, "/y");
         assert!(!read_chain(&procs, 40).complete, "pid reused between reads");
-        // Review L7: the pid belongs to another uid than the socket's peer.
-        let procs = FakeProcs::new(&[(40, 30, "/usr/bin/x"), (30, 1, "/sbin/launchd")]);
-        assert!(read_chain_as(&procs, 40, crate::broker::testing::current_uid()).complete);
-        procs.set_uid(40, 4242);
-        assert!(!read_chain_as(&procs, 40, crate::broker::testing::current_uid()).complete);
     }
 
     #[test]
@@ -336,58 +332,5 @@ mod tests {
             std::env::current_exe().ok().and_then(|p| p.canonicalize().ok())
         );
         assert!(!c.ancestors.is_empty());
-    }
-
-    /// The macOS peer path against a scratch socket: another process (`nc`,
-    /// a child of this test) connects, and the server side reads its uid
-    /// (`getpeereid`), its pid (`LOCAL_PEERPID`) and its chain
-    /// (`proc_pidinfo`, `proc_pidpath`) as the broker does. A pid that has
-    /// exited reads as an incomplete chain (refused).
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn macos_peer_of_another_process_on_a_scratch_socket() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("peer.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let mut child = std::process::Command::new("/usr/bin/nc")
-            .arg("-U")
-            .arg(&sock)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
-        let cred = stream.peer_cred().unwrap();
-        // SAFETY: getuid has no preconditions.
-        assert_eq!(cred.uid(), unsafe { libc::getuid() });
-        let pid = cred.pid().expect("LOCAL_PEERPID gives the peer's pid");
-        assert_eq!(pid, child.id() as i32);
-        let chain = tokio::task::spawn_blocking(move || read_chain(&SystemProcessInfo, pid)).await.unwrap();
-        assert!(chain.complete, "{chain:?}");
-        assert_eq!(chain.caller.exe.as_deref(), Some(std::path::Path::new("/usr/bin/nc")));
-        let me = std::process::id() as i32;
-        assert_eq!(chain.ancestors.first().map(|p| p.pid), Some(me), "{chain:?}");
-        let test_exe = std::env::current_exe().unwrap().canonicalize().unwrap();
-        assert_eq!(chain.ancestors[0].exe.as_ref().and_then(|p| p.canonicalize().ok()).as_ref(), Some(&test_exe));
-        // Every ancestor's executable is readable up to launchd.
-        assert!(chain.ancestors.iter().all(|p| p.exe.is_some()), "{chain:?}");
-        // The test binary's directory as a session directory: the ancestry
-        // check names this test process.
-        let dirs = SessionExecutables::new(&[test_exe.parent().unwrap().to_string_lossy().into_owned()]).unwrap();
-        assert_eq!(chain.session_ancestor(&dirs), Some(format!("process {me} is an agent session")));
-        // Review L7: the process table gives the peer pid the socket's
-        // uid; another uid is refused.
-        let uid = cred.uid();
-        assert!(read_chain_as(&SystemProcessInfo, pid, uid).complete);
-        assert!(!read_chain_as(&SystemProcessInfo, pid, uid.wrapping_add(1)).complete);
-        drop(stream);
-        drop(child.stdin.take());
-        let _ = child.kill();
-        child.wait().unwrap();
-        let gone = read_chain(&SystemProcessInfo, pid);
-        assert!(!gone.complete && gone.caller.exe.is_none(), "{gone:?}");
-        assert!(!read_chain_as(&SystemProcessInfo, pid, uid).complete);
-        assert!(gone.session_ancestor(&SessionExecutables::default()).is_some(), "an exited peer fails closed");
     }
 }

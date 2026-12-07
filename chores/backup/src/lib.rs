@@ -123,7 +123,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum OffsiteCmd {
-    /// The homelab job (systemd timer, as the broker's registered consumer):
+    /// The homelab job (systemd timer, root or a dedicated user):
     /// copy each repository to the bucket and write the status file.
     Run {
         /// The job's configuration (owned by root or the consumer user).

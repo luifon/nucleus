@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Tests for tools/caddy/install.sh and per-node configured sites (ADR-045
-# notes, "Logins dashboard deployment"). The script and its templates are
-# copied into a scratch workspace, so it reads no real .env and writes only
+# Tests for tools/caddy/install.sh and per-node configured sites. The
+# script and its templates are copied into a scratch workspace, so it reads no real .env and writes only
 # there; `tailscale` is a stand-in that prints a test address. Nothing is
 # installed or loaded.
 #
@@ -37,23 +36,13 @@ run() {
   RC=$?
 }
 
-case_ "configured dashboard: the dashboard site and the logins site"
+case_ "configured dashboard: the dashboard site"
 rm -f "$CADDYFILE"
-run NUCLEUS_PUBLIC_URL=https://dash.example.test NUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test
-[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
-grep -q '^dash.example.test {' "$CADDYFILE" || fail "no dashboard site: $(cat "$CADDYFILE")"
-grep -q '^logins.example.test {' "$CADDYFILE" || fail "no logins site"
-grep -q 'reverse_proxy unix//var/db/nucleus-logins-dashboard/run/proxy.sock' "$CADDYFILE" || fail "logins socket"
-
-case_ "node configured with the logins URL: only the logins site, no dashboard URL needed"
-rm -f "$CADDYFILE"
-run NUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test
+run NUCLEUS_PUBLIC_URL=https://dash.example.test
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 head -1 "$CADDYFILE" | grep -q '^# ' || fail "the Caddyfile does not start with a comment line"
-grep -q '^logins.example.test {' "$CADDYFILE" || fail "no logins site: $(cat "$CADDYFILE")"
+grep -q '^dash.example.test {' "$CADDYFILE" || fail "no dashboard site: $(cat "$CADDYFILE")"
 grep -q 'bind 100.64.0.9' "$CADDYFILE" || fail "not bound to the tailnet address"
-if grep -q '__NUCLEUS_HOSTNAME__\|reverse_proxy localhost:' "$CADDYFILE"; then fail "a dashboard site on a node: $(cat "$CADDYFILE")"; fi
-[ "$(grep -c ' {$' "$CADDYFILE")" -ge 1 ] || fail "no site"
 [ -f "$WS/tools/caddy/dev.nucleus.caddy.plist" ] || fail "no plist"
 
 case_ "node configured with extra services only: those sites, no dashboard site"
@@ -61,7 +50,7 @@ rm -f "$CADDYFILE"
 run NUCLEUS_EXTRA_TAILNET_SERVICES=svc.example.test=8080
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 grep -q '^svc.example.test {' "$CADDYFILE" || fail "no extra site"
-if grep -q 'logins' "$CADDYFILE"; then fail "a logins site without the URL"; fi
+if grep -q 'reverse_proxy localhost:8092\|__NUCLEUS_HOSTNAME__' "$CADDYFILE"; then fail "a dashboard site without the URL: $(cat "$CADDYFILE")"; fi
 
 case_ "missing site settings keep the existing Caddyfile, exit 3 (F19)"
 echo "old.example.test { }" > "$CADDYFILE"
@@ -93,21 +82,21 @@ if echo "$OUT" | grep -q "test-token"; then fail "the dry run printed the token"
 ls "$WS/tools/caddy/" | grep -q '\.new$' && fail "a .new file was left"
 
 case_ "a failed run leaves the old Caddyfile"
-printf 'dash.example.test {\n}\nlogins.example.test {\n}\n' > "$CADDYFILE"
-run NUCLEUS_PUBLIC_URL=https://dash.example.test NUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test NUCLEUS_LOGINS_DASHBOARD_SOCKET=rel.sock
-[ "$RC" -ne 0 ] || fail "a relative socket was accepted: $OUT"
-grep -q '^logins.example.test {' "$CADDYFILE" || fail "the old Caddyfile lost the logins site: $(cat "$CADDYFILE")"
+printf 'dash.example.test {\n}\nsvc.example.test {\n}\n' > "$CADDYFILE"
+run NUCLEUS_PUBLIC_URL=https://dash.example.test NUCLEUS_EXTRA_TAILNET_SERVICES=dash.example.test=8080
+[ "$RC" -ne 0 ] || fail "an extra service on the dashboard host was accepted: $OUT"
+grep -q '^svc.example.test {' "$CADDYFILE" || fail "the old Caddyfile lost a site: $(cat "$CADDYFILE")"
 ls "$WS/tools/caddy/" | grep -q '\.new$' && fail "a .new file was left"
 
 case_ "a URL without a host is refused, not read as no site"
 echo "old.example.test { }" > "$CADDYFILE"
-run NUCLEUS_LOGINS_PUBLIC_URL=https://
+run NUCLEUS_PUBLIC_URL=https://
 [ "$RC" -eq 2 ] || fail "exit $RC: $OUT"
 [ -e "$CADDYFILE" ] || fail "the Caddyfile was deleted"
 
-case_ "the logins host equal to the dashboard host is refused"
+case_ "an extra service on the dashboard host is refused"
 echo "old.example.test { }" > "$CADDYFILE"
-run NUCLEUS_PUBLIC_URL=https://same.example.test NUCLEUS_LOGINS_PUBLIC_URL=https://same.example.test
+run NUCLEUS_PUBLIC_URL=https://same.example.test NUCLEUS_EXTRA_TAILNET_SERVICES=same.example.test=9000
 [ "$RC" -eq 2 ] || fail "exit $RC: $OUT"
 [ "$(cat "$CADDYFILE")" = "old.example.test { }" ] || fail "the Caddyfile changed"
 
@@ -172,16 +161,6 @@ grep -q 'test-token\|env-file-token' "$SITE_OUT" && fail "a token in the site fi
 [ -e "$WS/tools/caddy/dev.nucleus.caddy.plist" ] && fail "a plist on Linux"
 [ -z "$(logf caddy)$(logf systemctl)$(logf chown)" ] || fail "the render ran caddy, systemctl or chown"
 echo "$OUT" | grep -qF -- "--apply" || fail "the root step was not printed: $OUT"
-
-case_ "linux render: the logins site only when the socket says this machine runs it"
-run_linux "$DASH" NUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test
-[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
-grep -q 'logins.example.test' "$SITE_OUT" && fail "a logins site without the socket: $(cat "$SITE_OUT")"
-echo "$OUT" | grep -q "no logins site" || fail "the skip was not said: $OUT"
-run_linux "$DASH" NUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test NUCLEUS_LOGINS_DASHBOARD_SOCKET=/var/lib/nucleus-logins-dashboard/run/proxy.sock
-[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
-grep -q '^logins.example.test {' "$SITE_OUT" || fail "no logins site"
-grep -q $'^\treverse_proxy unix//var/lib/nucleus-logins-dashboard/run/proxy.sock$' "$SITE_OUT" || fail "logins socket: $(cat "$SITE_OUT")"
 
 case_ "linux --dry-run lists the workspace write, the replaced system file and the steps; changes nothing"
 printf '%s\n' "$OLD" > "$SITE"

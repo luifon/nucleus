@@ -66,14 +66,6 @@ ring = "0.17"
 base64 = "0.22"
 # Cron schedules of the backup and vault check settings (`cron`).
 croner = "3"
-# ADR-045 secret-store adapter: Bitwarden client cryptography (master key,
-# type 2 and type 4 cipher strings), memory only.
-aes = "0.8"
-cbc = { version = "0.1", features = ["std"] }
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-hkdf = "0.12"
-argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
-rsa = { version = "0.9", features = ["sha1"] }
 # (sha1 and base64 are listed above.)
 
 [features]
@@ -90,8 +82,3 @@ test-soft = ["dep:syn", "dep:proc-macro2"]
 syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut", "clone-impls"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
-# ADR-045: the real-browser login test serves HTTPS from a throwaway certificate.
-rcgen = "0.13"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-rsa = { version = "0.9", features = ["sha1", "getrandom"] }
-rustls-pki-types = "1"

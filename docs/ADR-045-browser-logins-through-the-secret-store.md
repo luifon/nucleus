@@ -1,5 +1,16 @@
 # ADR-045 — Browser logins through the self-hosted secret store
 
+**2026-12-07 update: withdrawn except §5.** ADR-052's fifth round removed
+the broker (`nucleus broker`, its socket, hardened runner, Vaultwarden
+adapter, own browser and live login view), the logins dashboard and its
+deployment, the dashboard logins page, the locked-broker check, the
+login-step notices and the login kind of the Blocked list. Nothing on the
+operator's Mac called the broker; the off-site backup job on the homelab,
+its only caller, reads its storage key from a systemd credential instead
+(ADR-039 amendment, decision 4). The credential cleanup scan of §5
+(`nucleus secrets`) stays. The rest of this ADR describes the removed
+implementation.
+
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard

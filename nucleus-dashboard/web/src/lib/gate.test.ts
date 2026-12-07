@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { unlockBrowser, passkeyUnlock } from "./api/operator";
-import { unlockBroker } from "./api/broker";
 import { deleteChat } from "./api/chat";
 import { ApiError, jsonGet, jsonPost, textGet } from "./api/client";
 import { finishUnlock, requestUnlock, subscribeUnlock } from "./gate";
@@ -88,11 +87,10 @@ describe("dashboard access (ruled 2026-11-20): every request through one functio
     }
   });
 
-  test("review DG-6: a refused code, passkey or broker unlock is shown at once and sent only once", async () => {
+  test("review DG-6: a refused code or passkey unlock is shown at once and sent only once", async () => {
     for (const [name, call] of [
       ["code", () => unlockBrowser("000000")],
       ["passkey", () => passkeyUnlock({} as never)],
-      ["broker", () => unlockBroker("wrong")],
     ] as const) {
       const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: "the code is not valid" }), { status: 401 }));
       vi.stubGlobal("fetch", fetchMock);

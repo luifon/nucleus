@@ -65,8 +65,7 @@ instance_names() {  # <root> [os] [--skip-user-launch-agents]
 # NUCLEUS_FAKE_SYSROOT; the printed steps always name the real path).
 sys_path() { printf '%s%s' "${NUCLEUS_FAKE_SYSROOT:-}" "$1"; }
 
-# GNU stat first: BSD stat refuses -c (the same helpers as
-# tools/broker/deploy-logins-dashboard.sh).
+# GNU stat first: BSD stat refuses -c.
 owner_of() { stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1"; }
 
 # A destination a root step writes to (P2-02): refused when it, or a folder

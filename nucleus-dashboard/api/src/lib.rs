@@ -59,13 +59,6 @@ async fn health() -> Json<HealthResponse> {
 /// under the right name.
 pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     nucleus_core::init_tracing();
-    // ADR-045 §6 (review H1, M1, M5): the proxy socket makes this the
-    // dashboard of its own OS user, the logins dashboard (Part 7, "Logins
-    // dashboard deployment"), which the broker may accept for the lock, the
-    // live view and (when enabled) the unlock. It reads only `[operator_auth]`.
-    if let Some(socket) = std::env::var_os("NUCLEUS_DASHBOARD_PROXY_SOCKET").map(PathBuf::from) {
-        return run_logins(socket).await;
-    }
     let settings = Settings::load().context("loading settings")?;
 
     // Vite build output. In dev, the Vite dev server runs separately and
@@ -140,20 +133,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     usage_state.gate = operator_gate.clone();
     let usage_state = Arc::new(usage_state);
     app = app.nest(handlers::usage::PREFIX, handlers::usage::router(usage_state));
-
-    // ADR-045 broker lock, unlock and live login view: served only on the
-    // proxy socket, to a client on another device (review M1), then behind
-    // the ADR-040 §6 operator gate. The broker's socket is owner-checked at
-    // every request.
-    // NUCLEUS_BROKER_SOCKET, else a test instance's own (ADR-049), else the default.
-    let broker_socket = nucleus_core::instance::broker_socket_of_this_process();
-    let broker_routes = Arc::new(handlers::broker::BrokerRoutes {
-        gate: operator_gate.clone(),
-        broker: Arc::new(handlers::broker::SocketBroker { socket: broker_socket.clone() }),
-        peer: Arc::new(handlers::broker::SystemProxyCheck { proxy_uids: proxy_uids()? }),
-        alert: Some((workspace_root.clone(), broker_socket)),
-    });
-    app = app.nest(handlers::broker::PREFIX, handlers::broker::router(broker_routes));
 
     // The Obsidian vault root, for Home and the chat. Tilde-expand the
     // configured vault_path since the config loader does not do it.
@@ -282,68 +261,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
 
     Ok(with_spa(app.nest(handlers::documents::FILES_PREFIX,
         handlers::documents::files_router(documents_state_for_files, operator_gate.clone())), web_dist, Some(local_pages)))
-}
-
-/// The logins dashboard: hardened (no core dump, no debugger), serving only
-/// a page the workspace user cannot rewrite, only on the proxy socket. Its
-/// workspace (`NUCLEUS_WORKSPACE_ROOT`, a root-owned folder) holds a
-/// nucleus.toml with `[operator_auth]` only, read strictly; the confirmation
-/// must be `totp`.
-async fn run_logins(socket: PathBuf) -> Result<()> {
-    nucleus_core::broker::harden::harden().context("hardening the dashboard process")?;
-    let web_dist = std::env::var_os("NUCLEUS_DASHBOARD_WEB_DIST")
-        .map(PathBuf::from)
-        .context("NUCLEUS_DASHBOARD_WEB_DIST must name the root-owned page copy of the logins dashboard")?;
-    protected_web_dist(&web_dist)?;
-    let ws = std::env::var_os("NUCLEUS_WORKSPACE_ROOT")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .context("NUCLEUS_WORKSPACE_ROOT must name the logins dashboard's configuration folder (absolute)")?;
-    let operator_auth = nucleus_core::config::load_operator_auth(&ws)?;
-    if operator_auth.confirmation != "totp" {
-        anyhow::bail!(
-            "the logins dashboard needs [operator_auth] confirmation = \"totp\" in {}",
-            ws.join("nucleus.toml").display()
-        );
-    }
-    // NUCLEUS_BROKER_SOCKET, else a test instance's own (ADR-049), else the default.
-    let broker_socket = nucleus_core::instance::broker_socket_of_this_process();
-    let app = logins_router(operator_auth, broker_socket, proxy_uids()?, &web_dist);
-    let unix = bind_proxy_socket(&socket)?;
-    tracing::info!(
-        "nucleus-dashboard: logins dashboard on the proxy socket {} only (serving the page from {})",
-        socket.display(),
-        web_dist.display()
-    );
-    axum::serve(unix, app.into_make_service_with_connect_info::<handlers::broker::ProxyPeer>()).await?;
-    Ok(())
-}
-
-/// The routes of the logins dashboard, the dashboard of its own OS user
-/// (ADR-045 Part 7): the health route, the broker routes behind the ADR-040
-/// §6 gate and its own TOTP secret, and the page. No other surface is
-/// mounted: no chat session or database of a
-/// workspace. A failed unlock gets no immediate alert here (this user
-/// cannot write the workspace's databases); the workspace's minute tick
-/// opens the item and sends the alert. A code lockout queues no notice for
-/// the same reason.
-fn logins_router(
-    gate: nucleus_core::config::OperatorAuthConfig,
-    broker_socket: PathBuf,
-    proxy_uids: Vec<u32>,
-    web_dist: &std::path::Path,
-) -> Router {
-    let broker_routes = Arc::new(handlers::broker::BrokerRoutes {
-        gate: Arc::new(handlers::operator_gate::OperatorGate::new(gate)),
-        broker: Arc::new(handlers::broker::SocketBroker { socket: broker_socket }),
-        peer: Arc::new(handlers::broker::SystemProxyCheck { proxy_uids }),
-        alert: None,
-    });
-    let gate = broker_routes.gate.clone();
-    let app = Router::new()
-        .nest("/api", infra_routes(gate))
-        .nest(handlers::broker::PREFIX, handlers::broker::router(broker_routes));
-    with_spa(app, web_dist, None)
 }
 
 /// `/api/health`: class open, no content. `/api/role` (ADR-049 S7): this
@@ -500,61 +417,6 @@ fn forbid_framing(h: &mut axum::http::HeaderMap) {
         h.append(header::CONTENT_SECURITY_POLICY, v);
     }
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-}
-
-/// The tailnet proxy's uids (`NUCLEUS_DASHBOARD_PROXY_UIDS`, comma-separated;
-/// default root, Caddy's LaunchDaemon or systemd unit).
-fn proxy_uids() -> Result<Vec<u32>> {
-    match std::env::var("NUCLEUS_DASHBOARD_PROXY_UIDS") {
-        Ok(v) if !v.trim().is_empty() => v
-            .split(',')
-            .map(|u| u.trim().parse::<u32>().with_context(|| format!("NUCLEUS_DASHBOARD_PROXY_UIDS: {u:?} is not a uid")))
-            .collect(),
-        _ => Ok(vec![0]),
-    }
-}
-
-/// The proxy socket: a fresh Unix socket (a stale one of this user is
-/// replaced) that only this user can connect to, besides root (the proxy).
-fn bind_proxy_socket(path: &std::path::Path) -> Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    // SAFETY: geteuid has no failure mode.
-    let me = unsafe { libc::geteuid() };
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.file_type().is_socket() || meta.uid() != me {
-            anyhow::bail!("{} exists and is not this user's socket", path.display());
-        }
-        std::fs::remove_file(path)?;
-    }
-    let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
-}
-
-/// Review H1: the page that takes the operator's input (and, with the
-/// dashboard unlock, the master password) must come from a directory the
-/// workspace user cannot write: `web_dist`, its files and every directory
-/// above it belong to root or to this dashboard's own user and are not
-/// writable by group or others.
-fn protected_web_dist(web_dist: &std::path::Path) -> Result<()> {
-    // SAFETY: geteuid has no failure mode.
-    let owners = [0, unsafe { libc::geteuid() }];
-    let dir = std::fs::canonicalize(web_dist).with_context(|| format!("reading {}", web_dist.display()))?;
-    nucleus_core::broker::allowlist::check_protected_dirs(&dir, &owners)
-        .with_context(|| format!("the dashboard's page directory {} is not protected", dir.display()))?;
-    let mut stack = vec![dir];
-    while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)? {
-            let p = e?.path();
-            let is_dir = std::fs::symlink_metadata(&p)?.is_dir();
-            nucleus_core::broker::allowlist::check_protected(&p, &owners, is_dir)
-                .with_context(|| format!("the dashboard's page file {} is not protected", p.display()))?;
-            if is_dir {
-                stack.push(p);
-            }
-        }
-    }
-    Ok(())
 }
 
 async fn init_chat(
@@ -792,56 +654,5 @@ mod frame_policy_tests {
             [&b"default-src 'self'; img-src data:; frame-ancestors 'none'"[..], &b"img-src \xe9"[..], &b"frame-ancestors 'none'"[..]]
         );
         assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
-    }
-}
-
-#[cfg(test)]
-mod logins_tests {
-    use super::*;
-    use tower::ServiceExt;
-
-    /// The logins dashboard mounts the health route, the broker routes and
-    /// the page, and no other surface.
-    #[tokio::test]
-    async fn the_logins_dashboard_serves_only_its_routes() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("index.html"), "<!doctype html>logins").unwrap();
-        let app = logins_router(Default::default(), dir.path().join("no-broker.sock"), vec![0], dir.path());
-        let get = |path: &str| {
-            let app = app.clone();
-            let path = path.to_string();
-            async move {
-                let r = app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
-                let status = r.status();
-                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
-                (status, String::from_utf8_lossy(&body).into_owned())
-            }
-        };
-        assert_eq!(get("/api/health").await.0, axum::http::StatusCode::OK);
-        let (status, body) = get("/logins?step=x").await;
-        assert_eq!((status, body.as_str()), (axum::http::StatusCode::OK, "<!doctype html>logins"));
-        for path in ["/chat/api/sessions", "/needs-you/api/list"] {
-            let (status, body) = get(path).await;
-            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{path}");
-            assert!(body.contains("no such API route"), "{path}: {body}");
-        }
-        let (status, body) = get("/broker/api/state").await;
-        assert!(!body.contains("no such API route"), "the broker routes are mounted: {status} {body}");
-        // A request that did not arrive through the proxy socket has no
-        // `ProxyPeer`: the lock is refused before anything else is checked.
-        let r = app
-            .clone()
-            .oneshot(
-                axum::http::Request::post("/broker/api/lock")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = r.status();
-        let body = String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).into_owned();
-        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
-        assert!(body.contains("not_through_proxy"), "{body}");
     }
 }

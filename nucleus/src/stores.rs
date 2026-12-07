@@ -67,7 +67,6 @@ async fn migrate(root: &Path) -> Result<()> {
         core::backup_offsite::SCHEMA,
         core::backup_offsite::open(root)
     );
-    store!(core::broker::alert::SCHEMA, core::broker::alert::open(root));
     store!(core::chore_state::SCHEMA, core::chore_state::open(root));
     store!(
         core::chore_state::MACHINE_SCHEMA,

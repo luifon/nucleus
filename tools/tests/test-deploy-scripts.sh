@@ -406,7 +406,7 @@ for template in "$R/tools/launchd/"*.plist.example; do
   fi
 done
 if [ "$(uname -s)" = Darwin ]; then
-  for template in "$REAL_REPO/tools/"{broker/logins-dashboard,caddy/caddy}.plist.example; do
+  for template in "$REAL_REPO/tools/caddy/caddy.plist.example"; do
     rendered="$BOX/$(basename "$template" .example)"
     sed -E 's/__[A-Z0-9_]+__/fixture/g' "$template" > "$rendered"
     /usr/bin/plutil -lint "$rendered" >/dev/null || fail_test "malformed rendered $template"

@@ -46,7 +46,6 @@ Operator tools:
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
   sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
-  broker <sub>          login broker (serve|status|unlock|lock|login)
 
 Updates (ADR-043):
   generations <sub>     kept builds and the check window (install|supervise|status|keep|rollback-now)
@@ -215,7 +214,6 @@ async fn run_main() -> Result<()> {
         }
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
         "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
-        "broker" => nucleus_core::cmd::broker::run(sub).await,
         "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,
         "deploy" => deploy::run(sub).await,
         "instance" => nucleus_core::cmd::instance::run(sub).await,

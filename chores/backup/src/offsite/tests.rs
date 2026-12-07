@@ -77,7 +77,7 @@ impl FakeS3 {
     }
 
     fn assert_signed(&self) {
-        assert_eq!(self.state.wrong_key.load(Ordering::SeqCst), 0, "every request carried the broker's key id");
+        assert_eq!(self.state.wrong_key.load(Ordering::SeqCst), 0, "every request carried the key file's key id");
         assert_eq!(self.state.bad_signature.load(Ordering::SeqCst), 0, "every signature verified");
     }
 }
@@ -953,13 +953,13 @@ async fn the_size_check_counts_stored_versions_and_unfinished_uploads_and_refuse
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_locked_broker_or_a_missing_key_uploads_nothing() {
+async fn a_missing_or_unprotected_key_uploads_nothing() {
     need_restic!();
     let s3 = FakeS3::start().await;
     let tmp = tempfile::tempdir().unwrap();
     let (a, pa) = make_repo(tmp.path(), "a");
     let cfg = config(&s3.url, tmp.path(), &[("mac", &a, &pa)]);
-    for refusal in [KeyRefusal::Locked, KeyRefusal::Missing, KeyRefusal::BrokerUnreachable] {
+    for refusal in [KeyRefusal::Missing, KeyRefusal::Unprotected, KeyRefusal::Malformed] {
         let keys = FakeKeys::refusing(refusal);
         let st = run_with(&cfg, &keys, &tmp.path().join("state"), Utc::now()).await;
         assert_eq!(st.failures, vec![Failure::KeyUnavailable { reason: refusal }]);
@@ -1086,7 +1086,7 @@ async fn run_job_writes_a_config_failure_and_a_held_lock_writes_nothing() {
 fn the_configuration_is_validated() {
     let ok = "destination = \"s3:https://s3.example.com/bucket\"\n[[repository]]\nname = \"a\"\npath = \"/srv/a\"\npassword_file = \"/root/a\"\n";
     let c = OffsiteConfig::parse(ok).unwrap();
-    assert_eq!((c.limit_bytes, c.warn_percent, c.key_reference.as_str()), (9_000_000_000, 80, DEFAULT_KEY_REFERENCE));
+    assert_eq!((c.limit_bytes, c.warn_percent, c.key_file.as_ref()), (9_000_000_000, 80, None));
     assert_eq!(c.restic_bin, PathBuf::from(DEFAULT_RESTIC));
     assert_eq!(c.retention, Retention { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 });
     assert_eq!(c.destination_of(&c.repositories[0]), "s3:https://s3.example.com/bucket/a");
@@ -1100,7 +1100,10 @@ fn the_configuration_is_validated() {
         format!("{ok}[[repository]]\nname = \"a\"\npath = \"/srv/b\"\npassword_file = \"/root/b\"\n"),
         format!("limit_bytes = 0\n{ok}"),
         format!("warn_percent = 0\n{ok}"),
-        format!("key_reference = \"a b\"\n{ok}"),
+        format!("key_file = \"key.toml\"\n{ok}"),
+        // The broker settings of the earlier key source are refused.
+        format!("key_reference = \"backup-offsite-key\"\n{ok}"),
+        format!("broker_socket = \"/var/run/nucleus-broker/broker.sock\"\n{ok}"),
         format!("restic_bin = \"restic\"\n{ok}"),
         format!("unknown = 1\n{ok}"),
         format!("prune_max_unused = \"\"\n{ok}"),
@@ -1135,38 +1138,74 @@ fn the_configuration_file_must_be_protected() {
     assert!(load_config(&path).is_ok());
 }
 
-#[tokio::test]
-async fn the_broker_client_fails_closed_without_a_broker() {
-    let tmp = tempfile::tempdir().unwrap();
-    let keys = BrokerKeys { socket: tmp.path().join("broker.sock"), id_reference: "a".into(), key_reference: "b".into() };
-    assert_eq!(keys.key().await.err(), Some(KeyRefusal::BrokerUnreachable));
-    // A socket of this user is not the broker's (it runs as its own user).
-    let path = tmp.path().join("mine.sock");
-    let _listener = tokio::net::UnixListener::bind(&path).unwrap();
-    let keys = BrokerKeys { socket: path, ..keys };
-    assert_eq!(keys.key().await.err(), Some(KeyRefusal::BrokerUnreachable));
+#[test]
+fn the_key_file_path_is_the_configured_file_else_the_systemd_credential() {
+    let creds = std::ffi::OsStr::new("/run/credentials/nucleus-backup-offsite.service");
+    assert_eq!(
+        key_file_path(None, Some(creds)),
+        Some(PathBuf::from("/run/credentials/nucleus-backup-offsite.service/backup-offsite-key"))
+    );
+    assert_eq!(key_file_path(Some(Path::new("/etc/k.toml")), Some(creds)), Some(PathBuf::from("/etc/k.toml")));
+    assert_eq!(key_file_path(None, Some(std::ffi::OsStr::new(""))), None);
+    assert_eq!(key_file_path(None, None), None);
 }
 
-#[test]
-fn broker_responses_map_to_a_value_or_a_fixed_refusal() {
-    // The broker's wire answers (one JSON line), as `BrokerKeys::one` reads
-    // them after `request_to_broker`.
-    let read = |line: &str| value_of("backup-offsite-key", serde_json::from_str(line).unwrap()).map(|s| s.expose().to_string());
-    assert_eq!(read(r#"{"ok":true,"value":"v-123"}"#), Ok("v-123".into()));
-    for (line, want) in [
-        (r#"{"ok":false,"error":"locked","message":"the broker is locked"}"#, KeyRefusal::Locked),
-        (r#"{"ok":false,"error":"store_unreachable"}"#, KeyRefusal::StoreUnreachable),
-        (r#"{"ok":false,"error":"not_allowed","message":"caller"}"#, KeyRefusal::NotAllowed),
-        (r#"{"ok":false,"error":"unknown_reference"}"#, KeyRefusal::Missing),
-        (r#"{"ok":false,"error":"store_error"}"#, KeyRefusal::Other),
-        (r#"{"ok":false}"#, KeyRefusal::Other),
-        // A refusal never yields a value, even if one came along.
-        (r#"{"ok":false,"error":"locked","value":"leak"}"#, KeyRefusal::Locked),
-        // `ok` without a value, or with an empty one: missing.
-        (r#"{"ok":true}"#, KeyRefusal::Missing),
-        (r#"{"ok":true,"value":""}"#, KeyRefusal::Missing),
+/// The key file: read when only its owner can read it and nobody else can
+/// change it or a folder above it; refused with a fixed reason otherwise,
+/// and no refusal or log carries the file's text.
+#[tokio::test]
+async fn the_key_file_is_read_only_when_protected() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("backup-offsite-key");
+    // SAFETY: getuid has no failure mode.
+    let me = unsafe { libc::getuid() };
+    let keys = |p: Option<PathBuf>| KeyFile { path: p, owners: vec![0, me] };
+
+    assert_eq!(keys(None).key().await.err(), Some(KeyRefusal::Missing), "no path");
+    assert_eq!(keys(Some(path.clone())).key().await.err(), Some(KeyRefusal::Missing), "no file");
+
+    std::fs::write(&path, "key_id = \"kid-1\"\napplication_key = \"app-secret-1\"\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    // The temp directory's ancestors must be protected for the baseline;
+    // on a machine where they are not, the test is skipped, not passed.
+    if let Err(e) = nucleus_core::protected_path::check_protected_path(&path, &[0, me]) {
+        eprintln!("SKIPPED: the temp directory's ancestors are not protected here: {e:#}");
+        return;
+    }
+    let k = keys(Some(path.clone())).key().await.unwrap();
+    assert_eq!((k.id.expose(), k.secret.expose()), ("kid-1", "app-secret-1"));
+
+    // Readable or writable by others: refused.
+    for mode in [0o440, 0o404, 0o620] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(keys(Some(path.clone())).key().await.err(), Some(KeyRefusal::Unprotected), "{mode:o}");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // A folder above it that the group can write: refused.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(keys(Some(path.clone())).key().await.err(), Some(KeyRefusal::Unprotected));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // An owner that is not trusted: refused.
+    if me != 0 {
+        assert_eq!(KeyFile { path: Some(path.clone()), owners: vec![0] }.key().await.err(), Some(KeyRefusal::Unprotected));
+    }
+    // A symbolic link to it: refused.
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert_eq!(keys(Some(link)).key().await.err(), Some(KeyRefusal::Unprotected));
+
+    // Not exactly the two keys, or an empty value: malformed.
+    for text in [
+        "key_id = \"kid-1\"\n",
+        "key_id = \"kid-1\"\napplication_key = \"\"\n",
+        "key_id = \"kid-1\"\napplication_key = \"s\"\nextra = 1\n",
+        "not toml at all: app-secret-2",
     ] {
-        assert_eq!(read(line), Err(want), "{line}");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(keys(Some(path.clone())).key().await.err(), Some(KeyRefusal::Malformed), "{text}");
     }
 }
 
@@ -1192,7 +1231,7 @@ async fn the_report_turns_a_failed_status_into_an_item_and_one_alert() {
         version: STATUS_VERSION,
         run_id: "2026-11-11T03:30:00+00:00".into(),
         finished_at: "2026-11-11T03:31:00+00:00".into(),
-        failures: vec![Failure::KeyUnavailable { reason: KeyRefusal::Locked }],
+        failures: vec![Failure::KeyUnavailable { reason: KeyRefusal::Missing }],
         size: None,
         repositories: 2,
         copied: 0,
@@ -1209,7 +1248,7 @@ async fn the_report_turns_a_failed_status_into_an_item_and_one_alert() {
     let pool = nucleus_core::whatsapp_queue::open(&ws).await.unwrap();
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT target, body FROM outbound_queue").fetch_all(&pool).await.unwrap();
     assert_eq!(rows.len(), 1);
-    assert!(rows[0].1.contains("the login broker is locked"), "{}", rows[0].1);
+    assert!(rows[0].1.contains("the storage key file is missing"), "{}", rows[0].1);
 
     // The ADR-046 view lists it.
     let src = nucleus_core::needs_you::sources::OffsiteBackup { workspace_root: ws.clone() };

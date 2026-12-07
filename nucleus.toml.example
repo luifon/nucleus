@@ -154,7 +154,7 @@ cron = "0 4 * * *"
 
 [needs_you]
 # ADR-046: one WhatsApp message to the operator's DM listing what waits on him
-# (logins, off-site backup problems, session start problems),
+# (off-site backup problems, session start problems),
 # sent only on a day whose list is not empty. Code-owned lines only; split at
 # 1 500 characters. The dashboard page /needs-you also shows source read
 # problems, which are logged as warnings.

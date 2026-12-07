@@ -234,8 +234,9 @@ notes.
 (the operator sets it up on the homelab). See
 [ADR-039-implementation-notes.md](ADR-039-implementation-notes.md).
 
-**Relates to:** [[ADR-045]] (the storage key is kept in the secret store
-and reaches the job only through the broker's value verb), [[ADR-046]] (a
+**Relates to:** [[ADR-045]] (the storage key was first kept in the secret
+store and read through the broker's value verb; since ADR-052's fifth
+round it is a systemd credential, decision 4), [[ADR-046]] (a
 failed or overdue off-site copy is listed in the "what needs you" view),
 [[ADR-047]] (the control plane moves to the homelab).
 
@@ -284,21 +285,27 @@ repositories.
 3. **Encrypted before upload.** restic encrypts the data before it leaves
    the homelab, so the provider stores only ciphertext. Each off-site
    repository uses the password of its source repository.
-4. **The provider's application key is kept in the secret store**, in the
-   homelab's operational account (ADR-045), not in `.env` or a file. The job
-   is a registered consumer of the broker's value verb (ADR-045 §3): a
-   root-owned executable running as the reference's consumer OS user, never
-   the workspace user. It fetches the key at the start of each run, passes
-   it only in the environment of the restic processes that reach the bucket
-   (and signs its own usage requests with it), and fails closed when
-   the broker is locked, the store is unreachable or the key is missing: no
-   upload happens without the key, and nothing falls back to another source.
+4. **The provider's application key is a root-only file on the homelab,
+   given to the job as a systemd credential** (revised 2026-12-07, ADR-052
+   fifth round; it was first kept in the secret store and read through the
+   ADR-045 broker, which was removed). The file
+   (`/etc/nucleus-backup/offsite-key.toml`, root, 0600) holds `key_id` and
+   `application_key`; the unit's `LoadCredential=backup-offsite-key:<file>`
+   gives the job a copy under `$CREDENTIALS_DIRECTORY` that only the job's
+   user can read. The job is a root-owned executable running as root or a
+   dedicated OS user, never the workspace user. It reads the key at the
+   start of each run, refuses a file that a user other than root and the
+   job's user could change or that group or others could read, passes the
+   key only in the environment of the restic processes that reach the
+   bucket (and signs its own usage requests with it), and fails closed when
+   the file is missing, unprotected or invalid: no upload happens without
+   the key. The key is not in `.env` or a tracked file.
 5. **The restic passwords do not move.** They stay where the Password
    section above keeps them (for this repository: the Mac's login Keychain,
    a root-only file on the homelab, the operator's copy outside both
    machines; the homelab's own repository keeps its root-only file). They
    are recovery material: a restore may be needed when the secret store is
-   unavailable, so they do not depend on the broker (ADR-045 §1). The job
+   unavailable, so they do not depend on it. The job
    names the password files in its configuration; restic reads them.
 6. **Size limit.** Before uploading, the job reads what the bucket holds
    from the provider's API with the same key (every version of every
@@ -322,7 +329,7 @@ repositories.
 8. **Configuration.** The job reads a configuration file owned by root (or
    by the consumer user) that no other user can write: the bucket's
    repository URL, the source repositories and their password files, the
-   broker socket and the key references, the size limit. The workspace's
+   key file when it is not the systemd credential, the size limit. The workspace's
    `nucleus.toml` and `.env` do not configure the upload, so the workspace
    user cannot redirect it.
 
@@ -335,12 +342,11 @@ repositories.
   The restore after such a failure downloads from the bucket.
 - The off-site copy must stay within the free tier's 10 GB; the job stops
   uploading at the configured limit rather than exceed it.
-- After a homelab restart the off-site upload fails until the operator
-  unlocks the broker; the locked broker is reported in the "what needs you"
-  view and by a WhatsApp alert (ADR-045 §4, ADR-046), and the failed run by
+- A homelab restart does not stop the off-site upload: the key file is
+  read at each run. A missing or unprotected key file fails the run with
   its own item and alert.
 - A restore from the bucket needs only the restic password and a key with
-  read access to the bucket; it does not need the broker.
+  read access to the bucket.
 
 ### Rejected alternatives
 
@@ -370,8 +376,8 @@ repositories.
 - A restore from the off-site copy to an empty directory on another machine
   succeeds with the restic password.
 - The application key is absent from `.env`, from tracked files and from
-  logs; a locked broker makes the upload fail with an item and an alert, and
-  nothing is uploaded.
+  logs; a missing or unprotected key file makes the upload fail with an
+  item and an alert, and nothing is uploaded.
 - A source repository that is re-initialised, emptied or damaged makes the
   run fail without a change to the bucket, and the off-site snapshots stay.
 - A bucket whose stored bytes plus the upload pass the limit makes the run fail

@@ -62,14 +62,6 @@ fn grant_refusal(status: StatusCode, body: &str) -> bool {
     status == StatusCode::UNAUTHORIZED && body.contains("\"needs_confirmation\":false")
 }
 
-/// The refusal of an act route: the class's, or for the login broker's act
-/// routes the proxy-peer check that runs before it (this test does not come
-/// through the proxy socket; `handlers::broker::tests` checks the class
-/// behind the proxy).
-fn act_refusal(e: &Entry, status: StatusCode, body: &str) -> bool {
-    class_refusal(status, body)
-        || (e.path.starts_with("/broker/api/") && status == StatusCode::FORBIDDEN && body.contains("not_through_proxy"))
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_route_answers_by_its_class() {
@@ -136,7 +128,7 @@ async fn every_route_answers_by_its_class() {
     let routes = table();
     // Every surface is mounted: each prefix appears.
     for prefix in [
-        "/api/health", "/news/api", "/usage/api", "/broker/api", "/api/dashboard", "/api/home",
+        "/api/health", "/news/api", "/usage/api", "/api/dashboard", "/api/home",
         "/chat/api", "/operator/api", "/needs-you/api", "/diary/api", "/documents/api",
         "/documents/files", "/api/local-pages", "/local-pages",
     ] {
@@ -194,7 +186,7 @@ async fn every_route_answers_by_its_class() {
         counts[e.class as usize] += 1;
         let (status, body) = request(&app, e, None).await;
         match e.class {
-            Class::Act => assert!(act_refusal(e, status, &body), "{} {} without a cookie: {status} {body}", e.method.as_str(), e.path),
+            Class::Act => assert!(class_refusal(status, &body), "{} {} without a cookie: {status} {body}", e.method.as_str(), e.path),
             Class::Read => assert!(class_refusal(status, &body), "{} {} without a cookie: {status} {body}", e.method.as_str(), e.path),
             Class::Open => assert!(!body.contains("no such API route"), "{}: {status} {body}", e.path),
             Class::Grant => assert!(grant_refusal(status, &body), "{} without a grant: {status} {body}", e.path),
@@ -206,7 +198,7 @@ async fn every_route_answers_by_its_class() {
         }
         let (status, body) = request(&app, e, Some(&device)).await;
         match e.class {
-            Class::Act => assert!(act_refusal(e, status, &body), "{} {} with only the device cookie: {status} {body}", e.method.as_str(), e.path),
+            Class::Act => assert!(class_refusal(status, &body), "{} {} with only the device cookie: {status} {body}", e.method.as_str(), e.path),
             Class::Read => {
                 assert!(!class_refusal(status, &body) && status != StatusCode::FORBIDDEN, "{} {} with the device cookie: {status} {body}", e.method.as_str(), e.path);
                 assert!(!body.contains("no such API route"), "{} is mounted at its prefix: {body}", e.path);

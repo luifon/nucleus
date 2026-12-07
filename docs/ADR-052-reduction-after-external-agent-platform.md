@@ -1,8 +1,8 @@
 # ADR-052 — Reduction of Nucleus after the move to an external agent platform
 
-Date: 2026-12-06 (third and fourth rounds added 2026-12-07)
-Status: accepted. Decision 1, round 2, the third round and the fourth
-round are done on the branch that contains this ADR. Decision 3 is a plan
+Date: 2026-12-06 (third, fourth and fifth rounds added 2026-12-07)
+Status: accepted. Decision 1, round 2, the third, fourth and fifth rounds
+are done on the branch that contains this ADR. Decision 3 is a plan
 for later rounds.
 
 ## Context
@@ -250,7 +250,7 @@ reads its storage key through the broker's value request as a registered
 consumer. Removing the broker would stop the off-site copy, and the backup
 stays. The broker, its socket, its hardened runner, the operational
 account unlock, the logins page and the minute checks stay until the
-off-site job gets its key another way.
+off-site job gets its key another way. The fifth round removed them.
 
 **The dashboard vault page (ADR-035).** Removed with its routes, DTOs,
 navigation entry, the status page's latest-note glance, the vault types'
@@ -264,11 +264,67 @@ now; it moves to an agent on the external platform later.
 the `nucleus tasks` CLI the bot uses, the documents page and library, Home
 with the operator's list, the Blocked list, news, operator access, status,
 diary, usage, local pages, vault search and the vault check, backup,
-generations, the logins broker and page (above).
+generations, the logins broker and page (above; removed in the fifth
+round).
 
 **What the operator loses until the platform's WhatsApp is switched on.**
 No reminder reaches him on WhatsApp from Nucleus or the platform. The
 monthly news review does not run until the news moves to the platform.
+
+## Fifth round (2026-12-07)
+
+The fourth round kept the logins broker because the off-site backup job
+reads its storage key through it. The install check of the fourth round
+then found that only the home server's off-site job uses a broker, and that
+nothing on the operator's Mac calls one. Checked on the Mac for this
+round: no broker runs (no `/var/run/nucleus-broker` socket, no launchd job
+or daemon for a broker or the logins dashboard), the live `nucleus.toml`
+has no broker or logins setting and no `[backup] offsite_status`, and the
+Mac's own `backup` job reads its restic password from the login Keychain
+(`[backup] keychain_service`, `keychain_account`), not through the broker.
+The `needs-you-tick` job called the broker's socket every minute for the
+locked-broker check; with no broker that check found nothing. The
+playwright-auth tool, the WhatsApp bot, the sessions and the skills did not
+call the broker.
+
+**The logins broker and page (ADR-045).** Removed: `nucleus broker`
+(serve, status, unlock, lock, login), `core::broker` (the socket server
+and client, the allowlist, the hardened runner, the Vaultwarden adapter
+and its cryptography, the broker's own browser and live login view, the
+login steps, the locked-broker store `memory/broker_waits.db`), the
+dashboard's broker routes and its logins dashboard mode (the proxy socket,
+the hardened page check), the logins page with its navigation entry and
+the live view helpers, the generated wire types only they used, the login
+kind of the Blocked list, the locked-broker check and the login-step
+notices of `nucleus needs-you tick`, `core::local_peer`,
+`tools/broker/` (the logins dashboard deployment) and its test, the logins
+site of `tools/caddy/install.sh`, `NUCLEUS_LOGINS_PUBLIC_URL` and
+`NUCLEUS_LOGINS_DASHBOARD_SOCKET`, and the crates only the broker used.
+
+**Kept, moved out of the broker.** The agent-session ancestry check that
+`nucleus secrets show` and `secrets cleanup --apply` use
+(`core::session_ancestry`), the protected-file checks
+(`core::protected_path`), the zeroed secret value (`core::secret`) and the
+log redaction of URL queries (`secret_filter::redact_for_log`). The
+credential cleanup scan (`nucleus secrets`, ADR-045 §5) stays.
+
+**The off-site job's key.** The home server's off-site job (`nucleus
+backup offsite run`, ADR-039 amendment) now reads the bucket's key id and
+application key from a key file: by default the systemd credential
+`backup-offsite-key`, which the unit loads from a root-only file with
+`LoadCredential=` (ADR-039 amendment, decision 4). The job refuses a key
+file that others can read or change. The configuration keys
+`broker_socket`, `key_id_reference` and `key_reference` are refused; the
+optional `key_file` replaces them. A status file written while the key
+came from the broker still reads; its broker reason shows as `other`.
+The home server keeps running its installed binary, which still asks the
+broker, until it is updated; the update needs the key file and the new unit
+line at the same time (README, "Remove round 5 settings").
+
+**What the operator loses.** The live login view and the broker's logins
+in its own browser. Browser logins for sessions stay with
+`tools/playwright-auth` (ADR-022). A home server restart no longer stops
+the off-site copy until an unlock.
 
 ## Consequences
 
@@ -279,6 +335,10 @@ delete and how to handle a stored `discord-home` reminder.
 **At install after round 4.** The README section "Remove round 4 jobs and
 settings" lists the jobs to unload, the new `needs-you-tick` job, the
 `.env` and `nucleus.toml` keys to delete and the files that stay on disk.
+
+**At install after round 5.** The README section "Remove round 5
+settings" lists the `.env` keys to delete, the file that stays on disk and
+the home server's off-site key change.
 
 **At install on an existing clone.** A `nucleus.toml` that still has
 `[approvals]`, `[sandbox]`, `[checked_output]`, `[[service]]`, `[instance]`,
@@ -325,13 +385,15 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
 | ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
+| ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. |
 | ADR-038 | Withdrawn 2026-12-07. Skill suggestions and the transcript sweep were removed in the fourth round. |
 | ADR-040 | Withdrawn 2026-12-05. |
 | ADR-041 | Delete guard active. Write sandbox and reminder command authorization removed 2026-12-05. |
 | ADR-042 | Withdrawn 2026-12-06. |
 | ADR-043 | Revised 2026-12-05: no automatic rollback; manual rollback from the operator's terminal only. |
 | ADR-044 | Withdrawn 2026-12-05. |
-| ADR-046 | Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. Revised 2026-12-07: the skill suggestion, learned change and failed reminder kinds were removed; `nucleus needs-you tick` sends the digest. |
+| ADR-045 | Withdrawn 2026-12-07 except §5 (`nucleus secrets`). The broker, the logins dashboard and page were removed in the fifth round. |
+| ADR-046 | Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. Revised 2026-12-07: the skill suggestion, learned change and failed reminder kinds were removed; `nucleus needs-you tick` sends the digest. Revised 2026-12-07 (fifth round): the login kind was removed. |
 | ADR-047 | Replaced 2026-12-06. Node placement and the vault sync service were removed in round 2. |
 | ADR-048 | Withdrawn 2026-12-06. The earlier majority-election prototype had already been rolled back. |
 | ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. |

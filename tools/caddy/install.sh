@@ -40,7 +40,6 @@
 #   CF_API_TOKEN         — macOS only: Cloudflare token with Zone:DNS:Edit
 # Optional:
 #   Each configured site is served on this node, including a worker.
-#   NUCLEUS_LOGINS_PUBLIC_URL, NUCLEUS_LOGINS_DASHBOARD_SOCKET — logins site
 #   NUCLEUS_EXTRA_TAILNET_SERVICES — additional host=port sites
 #   NUCLEUS_TAILNET_IP — this machine's address (else tailscale ip -4)
 #   NUCLEUS_CADDY_CONF_D / _CONFIG / _BIN / _ENV_FILE — Linux system paths
@@ -90,15 +89,7 @@ url_host() {
 SERVE_DASHBOARD=0
 [ -z "${NUCLEUS_PUBLIC_URL:-}" ] || SERVE_DASHBOARD=1
 
-# The logins dashboard (ADR-045) is a site of its own: browser logins are a
-# Mac capability, so a node that is the Mac keeps it. On Linux the site
-# needs the socket named explicitly (see the header).
-LOGINS_HOSTNAME="$(url_host NUCLEUS_LOGINS_PUBLIC_URL "${NUCLEUS_LOGINS_PUBLIC_URL:-}")" || exit 2
 NUCLEUS_HOSTNAME="$(url_host NUCLEUS_PUBLIC_URL "${NUCLEUS_PUBLIC_URL:-}")" || exit 2
-if [ "$OS" = Linux ] && [ -n "$LOGINS_HOSTNAME" ] && [ -z "${NUCLEUS_LOGINS_DASHBOARD_SOCKET:-}" ]; then
-  echo "note: NUCLEUS_LOGINS_PUBLIC_URL is set but NUCLEUS_LOGINS_DASHBOARD_SOCKET is not: the logins dashboard does not run here, so no logins site"
-  LOGINS_HOSTNAME=""
-fi
 
 if [ "$OS" = Linux ]; then
   OUT_FILE="$SCRIPT_DIR/nucleus.caddy"
@@ -110,7 +101,7 @@ SITE_FILE="$CONF_D/nucleus.caddy"
 
 # Missing settings are not authorization to delete a working perimeter.
 # An explicit uninstall remains the operator's way to remove it.
-if [ "$SERVE_DASHBOARD" -eq 0 ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ] && [ -z "$LOGINS_HOSTNAME" ]; then
+if [ "$SERVE_DASHBOARD" -eq 0 ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
   echo "no configured site: existing Caddy configuration and service kept (exit 3)"
   exit 3
 fi
@@ -129,22 +120,11 @@ if [ "$OS" != Linux ]; then
 fi
 
 # Every check before any file is built: a failed run changes nothing.
-LOGINS_SOCKET="${NUCLEUS_LOGINS_DASHBOARD_SOCKET:-/var/db/nucleus-logins-dashboard/run/proxy.sock}"
-if [ -n "$LOGINS_HOSTNAME" ]; then
-  case "$LOGINS_SOCKET" in
-    /*) ;;
-    *) echo "NUCLEUS_LOGINS_DASHBOARD_SOCKET must be an absolute path" >&2; exit 1 ;;
-  esac
-  if [ "$SERVE_DASHBOARD" -eq 1 ] && [ "$LOGINS_HOSTNAME" = "$NUCLEUS_HOSTNAME" ]; then
-    echo "NUCLEUS_LOGINS_PUBLIC_URL and NUCLEUS_PUBLIC_URL name the same host ($LOGINS_HOSTNAME); Caddy refuses two sites for one host" >&2
-    exit 2
-  fi
-fi
 extra="${NUCLEUS_EXTRA_TAILNET_SERVICES:-}"
 for entry in ${extra//,/ }; do
   host="${entry%%=*}"
   [ -n "$host" ] || continue
-  if [ "$host" = "$LOGINS_HOSTNAME" ] || { [ "$SERVE_DASHBOARD" -eq 1 ] && [ "$host" = "$NUCLEUS_HOSTNAME" ]; }; then
+  if [ "$SERVE_DASHBOARD" -eq 1 ] && [ "$host" = "$NUCLEUS_HOSTNAME" ]; then
     echo "NUCLEUS_EXTRA_TAILNET_SERVICES names $host, which another site already uses" >&2
     exit 2
   fi
@@ -215,13 +195,6 @@ HEAD
       site "$host" "127.0.0.1:$port"
       echo "  + extra tailnet service $host -> 127.0.0.1:$port" >&2
     done
-    # The ADR-045 logins dashboard: no trusted_proxies, so Caddy writes
-    # X-Forwarded-For itself. The caddy user must be allowed on the socket
-    # (deploy-logins-dashboard.sh --proxy-uids).
-    if [ -n "$LOGINS_HOSTNAME" ]; then
-      site "$LOGINS_HOSTNAME" "unix/$LOGINS_SOCKET"
-      echo "  + logins dashboard $LOGINS_HOSTNAME -> unix/$LOGINS_SOCKET" >&2
-    fi
   } > "$NEW"
 
   reload_cmd="$CADDY_BIN reload --config $CADDY_CONFIG --adapter caddyfile"
@@ -337,9 +310,8 @@ HEAD
     restore
     exit 1
   fi
-  site="${NUCLEUS_HOSTNAME:-${LOGINS_HOSTNAME:-}}"
-  if [ "$SERVE_DASHBOARD" -eq 1 ] || [ -n "$site" ]; then
-    echo "reloaded the system Caddy; check: curl -sI --resolve $site:443:$TAILNET_IP https://$site/"
+  if [ "$SERVE_DASHBOARD" -eq 1 ]; then
+    echo "reloaded the system Caddy; check: curl -sI --resolve $NUCLEUS_HOSTNAME:443:$TAILNET_IP https://$NUCLEUS_HOSTNAME/"
   else
     echo "reloaded the system Caddy"
   fi
@@ -389,25 +361,6 @@ $host {
 BLOCK
   echo "  + extra tailnet service $host -> localhost:$port"
 done
-
-# Optional ADR-045 logins dashboard (the dashboard of its own OS user,
-# tools/broker/deploy-logins-dashboard.sh): its own hostname, proxied to its
-# Unix socket. No trusted_proxies, so Caddy writes X-Forwarded-For itself;
-# the dashboard reads the client from it and accepts only another device.
-if [ -n "$LOGINS_HOSTNAME" ]; then
-  cat >> "$NEW_CADDYFILE" <<BLOCK
-
-$LOGINS_HOSTNAME {
-	bind $TAILNET_IP
-	tls {
-		dns cloudflare {env.CF_API_TOKEN}
-		resolvers 1.1.1.1
-	}
-	reverse_proxy unix/$LOGINS_SOCKET
-}
-BLOCK
-  echo "  + logins dashboard $LOGINS_HOSTNAME -> unix/$LOGINS_SOCKET"
-fi
 
 # The LaunchDaemon plist (carries the token in its EnvironmentVariables;
 # lands in a gitignored file + /Library/LaunchDaemons, never the repo).

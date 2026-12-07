@@ -5,17 +5,21 @@
 # .env do not configure the upload.
 #
 # No key goes here: the bucket's key id and application key come from the
-# login broker's value verb (ADR-045), from the homelab's operational
-# account.
+# key file, by default the systemd credential `backup-offsite-key` that the
+# unit loads with LoadCredential= (see
+# nucleus-backup-offsite.service.example). The key file is TOML:
+#
+#   key_id = "<the bucket's key id>"
+#   application_key = "<the bucket's application key>"
 
 # The private bucket as a restic S3 repository prefix. Each repository below
 # goes to <destination>/<name>.
 destination = "s3:https://s3.<region>.example.com/<bucket>"
 # region = "<region>"
 
-# broker_socket = "/var/run/nucleus-broker/broker.sock"
-# key_id_reference = "backup-offsite-key-id"
-# key_reference = "backup-offsite-key"
+# An absolute path instead of the systemd credential (owned by root or the
+# job's user, mode 0600 or 0400, in folders only they can change):
+# key_file = "/etc/nucleus-backup/offsite-key.toml"
 
 # The limit applies to what the bucket holds, read from the provider with the
 # key (every version of every object, unused restic data, unfinished

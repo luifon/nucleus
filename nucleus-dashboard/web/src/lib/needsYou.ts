@@ -6,7 +6,6 @@ import type { NeedsYouKind, NeedsYouLine, NeedsYouList } from "./api/needsYou";
 
 /** Kind order and labels, as the Rust builder sorts and labels lines. */
 export const KINDS: readonly { kind: NeedsYouKind; label: string }[] = [
-  { kind: "login_step", label: "login steps" },
   { kind: "session_start", label: "sessions that do not start" },
   { kind: "backup", label: "off-site backup" },
   { kind: "job_application", label: "job applications" },

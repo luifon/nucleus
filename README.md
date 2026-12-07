@@ -16,7 +16,7 @@ brain is your existing Claude subscription — no separate API billing.
 | **News pipeline** | 09:00 + 19:00 feed pull (HN, lobste.rs, Simon Willison, Pragmatic Engineer, Latent Space, Julia Evans) → freshness and duplicate filtering → Claude ranks each item against a prose profile of the reader you keep in your vault → `news.json` for the macOS notch widget. Votes (with an optional reason) and click-throughs come back through the widget's outboxes; the fetcher keeps downvoted items out of the day's brief, and the votes feed a monthly profile review. See ADR-031. |
 | **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and the operator pages (Blocked, documents, news, diary, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
-| **Blocked list** | One code-built list of what waits on the operator (logins, off-site backup problems, session start problems; ADR-046), on the dashboard and as one daily WhatsApp message when it is not empty. Reminders were removed (ADR-052, fourth round). |
+| **Blocked list** | One code-built list of what waits on the operator (off-site backup problems, session start problems; ADR-046), on the dashboard and as one daily WhatsApp message when it is not empty. Reminders were removed (ADR-052, fourth round). |
 
 ## Architecture at a glance
 
@@ -498,7 +498,7 @@ nucleus/
 - `docs/ADR-042-agent-profiles-and-engineers.md` records the withdrawal of agent profiles.
 - `docs/ADR-043-update-generations-and-rollback.md` — build generations, database snapshots before schema changes, a 30-minute check window run by a supervisor from the previous build that reports failed checks, and manual rollback from the operator's terminal (`nucleus generations`, `nucleus rollback`)
 - `docs/ADR-044-checked-session-output.md` — withdrawn checked session output
-- `docs/ADR-045-browser-logins-through-the-secret-store.md` — browser logins done by a memory-only broker per machine in its own browser, which hands the session only the resulting session state; one operational account per machine; credential cleanup first (`nucleus secrets`); a live browser view for steps that need the operator (`nucleus broker`; amends ADR-028)
+- `docs/ADR-045-browser-logins-through-the-secret-store.md` — browser logins through a memory-only broker and its dashboard page (removed in ADR-052's fifth round); the credential cleanup scan (`nucleus secrets`) stays
 - `docs/ADR-046-what-needs-you.md` — one code-built list of everything waiting on the operator, on the dashboard (`/needs-you`) and in a daily WhatsApp message sent only when the list has items (`nucleus needs-you`)
 - `docs/ADR-047-multi-machine-nodes.md` records the replaced node and placement design.
 - `docs/ADR-052-reduction-after-external-agent-platform.md` — what was removed on 2026-12-05 and 2026-12-06 and why, what stays in Nucleus, and the plan for moving agent functions to a self-hosted multi-agent platform
@@ -664,9 +664,8 @@ Unload and remove the `reminders-tick` and `skill-gap-learner` jobs
 `--dry-run --remove-job skill-gap-learner`; a full `install.sh` run also
 lists them, because their templates are gone), and install the new
 `needs-you-tick` job (`./tools/launchd/install.sh --jobs needs-you-tick`
-on the Mac, the systemd installer on Linux). The new job runs the
-locked-broker check, the login-step notices and the daily Blocked message
-that the reminders tick ran before.
+on the Mac, the systemd installer on Linux). The new job sends the daily
+Blocked message that the reminders tick sent before.
 
 In `nucleus.toml`, delete `[reminders]`, `[skill_learner]`,
 `calendar_default_duration_min` under `[gmail]`,
@@ -684,6 +683,26 @@ usage accounting still reads it to name the sessions of past reminder
 fires. `memory/skill_learner.db`, the reminders and learner logs, lock
 files and diaries are no longer written; keep them with the backed-up
 state or move them to the Trash.
+
+### Remove round 5 settings (2026-12-07)
+
+The logins broker and page were removed (ADR-052, fifth round). In
+`.env`, delete `NUCLEUS_LOGINS_PUBLIC_URL` and
+`NUCLEUS_LOGINS_DASHBOARD_SOCKET` if they are set. `memory/broker_waits.db`
+is no longer opened; keep it with the backed-up state or move it to the
+Trash. A machine that ran a broker or a logins dashboard (`tools/broker/`
+at commit `da5a0668`) stops and removes those services by hand.
+
+The home server's off-site job (`nucleus backup offsite run`) reads its
+storage key from a key file. When its binary is updated to this version,
+in the same step: write `/etc/nucleus-backup/offsite-key.toml` (root,
+0600) with `key_id` and `application_key`, add
+`LoadCredential=backup-offsite-key:/etc/nucleus-backup/offsite-key.toml`
+to its unit (`tools/systemd/nucleus-backup-offsite.service.example`),
+delete `broker_socket`, `key_id_reference` and `key_reference` from
+`/etc/nucleus-backup/offsite.toml` (the job refuses them), run
+`systemctl daemon-reload`, then run the job once by hand
+(`systemctl start nucleus-backup-offsite.service`).
 
 ### Remove installed ADR-040 hooks
 
