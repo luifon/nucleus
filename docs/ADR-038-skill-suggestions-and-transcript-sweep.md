@@ -4,6 +4,8 @@
 requests 2026-11-04; completed-turn reading, candidate workflows, the
 backlog check, and suggestions from every pass 2026-11-07). Supersedes arm
 1 (the on-the-fly review) of ADR-017 and the direct writes of its arm 2.
+Amended 2026-12-06 (ADR-052): the nightly learner sends no WhatsApp message
+of its own; its suggestions appear on the dashboard's Blocked list.
 
 **Builds on:**
 - [[ADR-017]] — the skill-gap learner, its review prompt, the validation

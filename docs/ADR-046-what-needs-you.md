@@ -10,6 +10,8 @@ Date: 2026-11-11
 Status: accepted (2026-11-11); implemented 2026-11-12, not installed. Not
 built: the job-application source (it lists nothing until that store
 exists). See [ADR-046-implementation-notes.md](ADR-046-implementation-notes.md).
+Revised 2026-12-06 (ADR-052): the list is titled "Blocked" for the operator,
+and the daily digest is sent only when the list has at least one item.
 
 **Relates to:**
 - [ADR-015](ADR-015-nucleus-dashboard-unified-operator-app.md) — the

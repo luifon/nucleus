@@ -7,8 +7,11 @@ operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
 
 
 Date: 2026-11-11
-Status: accepted, revised 2026-12-05. The first install over an older
-supervisor protocol runs without a check window. See the implementation
+Status: accepted, revised 2026-12-05 (ADR-052). Nucleus never rolls back by
+itself: a failed check sends the operator a notice that recommends a rollback
+or a fix, and rollback runs only from the operator's terminal after a typed
+confirmation. The first install over an older supervisor protocol runs
+without a check window. See the implementation
 and upgrade requirements in [ADR-043-implementation-notes.md](ADR-043-implementation-notes.md).
 
 **Relates to:**

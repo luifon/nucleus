@@ -1,5 +1,10 @@
 # ADR-049 — The swarm: intake, runs, and takeover by a public decider
 
+**2026-12-06 status.** Paused. The design below is replaced by the plan in
+ADR-052, Decision 3: one always-on machine is the primary and runs a
+self-hosted multi-agent platform, and the laptop is a client that still works
+when the primary is offline.
+
 **2026-12-06 update.** The operator removed test copies, model levels, and the engineer and area profiles. Intake now starts runs for configured repositories, and new sessions use the configured default model. The service watch was also removed. References to those features below describe the earlier design.
 
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool

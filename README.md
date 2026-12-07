@@ -535,10 +535,12 @@ nucleus/
 - `docs/ADR-040-operator-approvals.md` — withdrawn operator approvals
 - `docs/ADR-041-delete-guard-and-write-sandbox.md` — the global delete guard lists targets and issues a single-use token
 - `docs/ADR-042-agent-profiles-and-engineers.md` records the withdrawal of agent profiles.
-- `docs/ADR-043-update-generations-and-rollback.md` — build generations, database snapshots before schema changes, a 30-minute check window run by a supervisor from the previous build, and rollback (`nucleus generations`, `nucleus rollback`)
+- `docs/ADR-043-update-generations-and-rollback.md` — build generations, database snapshots before schema changes, a 30-minute check window run by a supervisor from the previous build that reports failed checks, and manual rollback from the operator's terminal (`nucleus generations`, `nucleus rollback`)
+- `docs/ADR-044-checked-session-output.md` — withdrawn checked session output
 - `docs/ADR-045-browser-logins-through-the-secret-store.md` — browser logins done by a memory-only broker per machine in its own browser, which hands the session only the resulting session state; one operational account per machine; credential cleanup first (`nucleus secrets`); a live browser view for steps that need the operator (`nucleus broker`; amends ADR-028)
-- `docs/ADR-046-what-needs-you.md` — one code-built list of everything waiting on the operator, on the dashboard (`/needs-you`) and in a daily WhatsApp message (`nucleus needs-you`)
+- `docs/ADR-046-what-needs-you.md` — one code-built list of everything waiting on the operator, on the dashboard (`/needs-you`) and in a daily WhatsApp message sent only when the list has items (`nucleus needs-you`)
 - `docs/ADR-047-multi-machine-nodes.md` — the control plane on the homelab and the Mac as a node: a node daemon over the tailnet with declared capabilities, placement, vault sync with a sync gate, one jobs manifest for launchd and systemd, and the control-plane move (`nucleus node`, `nucleus vault-sync`, `nucleus deploy`; runbook `tools/deploy/README.md`)
+- `docs/ADR-052-reduction-after-external-agent-platform.md` — what was removed on 2026-12-05 and 2026-12-06 and why, what stays in Nucleus, and the plan for moving agent functions to a self-hosted multi-agent platform
 - `agents.toml` — the agent registry (single source of truth); add/remove an agent by editing it
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit
 - `CLAUDE.md` — workspace-level rules auto-loaded into every claude session
@@ -688,10 +690,29 @@ cd messaging/whatsapp && npm run discover
 # scan QR, update .env if the group changed, then re-install via install.sh
 ```
 
-## Remove installed ADR-040 hooks
+## Remove features retired by ADR-052
 
-On each machine where the approvals hook was installed, run these commands
-from the checkout that contains this update.
+ADR-052 lists the features removed on 2026-12-05 and 2026-12-06. On each
+machine that ran the earlier build, do the following from the checkout that
+contains this update.
+
+Unload the scheduled service watch and remove its unit. On macOS:
+
+```sh
+launchctl bootout gui/$(id -u)/"${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}".services-check
+```
+
+Then move `~/Library/LaunchAgents/<prefix>.services-check.plist` to the
+Trash. On Linux, disable and remove the `nucleus-services-check` timer and
+service units.
+
+Remove the profile session-start hook: in the Claude Code settings file,
+delete only the `hooks.SessionStart` entries that run
+`nucleus-engineer-session-start.sh`.
+
+### Remove installed ADR-040 hooks
+
+Run these commands to remove the approvals hooks.
 
 ```sh
 tools/hooks/uninstall-approvals.sh --dry-run
@@ -705,7 +726,10 @@ sessions to load the updated hooks. If the script reports a custom pre-push
 invocation, remove that invocation from the indicated file while preserving
 the surrounding commands.
 
-Remove the legacy `[approvals]` and `[sandbox]` sections from `nucleus.toml`.
+Remove the legacy `[approvals]`, `[sandbox]`, `[checked_output]`,
+`[[service]]`, `[instance]` and `[[models.level]]` sections from
+`nucleus.toml`, the skill learner's notice keys and the profile-only `[agents]`
+keys. Nucleus ignores each of them with one warning line until they are removed.
 If you use dashboard confirmation, move the authenticator settings from
 `[approvals.dashboard]` to `[operator_auth]` before deploying the new
 binary. The standalone login dashboard also uses `[operator_auth]` in its

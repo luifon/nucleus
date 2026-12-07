@@ -5,6 +5,10 @@ approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard
 operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
 
+**2026-12-06 update.** The work pipeline is planned for removal in a later
+round, after the same capability works on the external agent platform. The
+plan is in ADR-052, Decision 3.
+
 
 Formerly called intake: the feature, its module, command, config section, database and dashboard page were renamed to work on 2026-09-26 (see "Amendment: work items after the draft PR").
 
