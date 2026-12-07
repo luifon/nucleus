@@ -650,7 +650,7 @@ cd messaging/whatsapp && npm run discover
 
 ## Remove features retired by ADR-052
 
-ADR-052 lists the features removed on 2026-12-05 and 2026-12-06. On each
+ADR-052 lists the features removed on 2026-12-05, 2026-12-06 and 2026-12-07. On each
 machine that ran the earlier build, do the following from the checkout that
 contains this update.
 
@@ -682,6 +682,23 @@ The settings loader ignores legacy `[work]`, `[intake]`, `[swarm]`,
 `[nodes]` and `[vault_sync]` sections and warns once per section.
 Syncthing credential exclusions can still be updated with
 `nucleus vault-sync stignore`.
+
+### Remove round 3 jobs and settings (2026-12-07)
+
+Unload and remove the `discord` and `models-check` jobs (preview with
+`--dry-run --remove-job discord` and `--dry-run --remove-job models-check`;
+a full `install.sh` run also lists them for removal, because their
+templates are gone). In `.env`, delete `DISCORD_BOT_TOKEN`,
+`DISCORD_HOME_CHANNEL_ID`, `DISCORD_ALLOWED_USER_IDS` and
+`NUCLEUS_PERSONA_DISCORD`. In `nucleus.toml`, delete `[discord]` (it loads
+with one warning until then), any `model_list` key of a
+`[[models.provider]]`, and `{link}` in a customized
+`[tasks.texts] result_notice`. Make sure `[reminders] default_channels`
+names a channel that exists (for example `["whatsapp-dm"]`): it no longer
+has a built-in value. A stored reminder that still names `discord-home`
+fails on that channel when it is due; cancel it and add it again with
+another channel. `memory/discord.db` and `memory/models.db` are no longer
+opened; keep them with the backed-up state or move them to the Trash.
 
 ### Remove installed ADR-040 hooks
 
