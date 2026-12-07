@@ -5,7 +5,8 @@
  */
 export type LedgerOrigin = {
 /**
- * `homelab` or `snapshot`.
+ * `homelab`, `snapshot`, or `unavailable` (no answer and no usable
+ * copy: the list is empty because it cannot be shown).
  */
 source: string,
 /**
@@ -13,6 +14,6 @@ source: string,
  */
 taken_at?: string,
 /**
- * For `snapshot`: one sentence for the operator.
+ * For `snapshot` and `unavailable`: one sentence for the operator.
  */
 note?: string, };

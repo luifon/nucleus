@@ -129,6 +129,12 @@ const copyTime: Intl.DateTimeFormatOptions = { year: "numeric", month: "short", 
 
 /// Shown when the list was read from the homelab's copy.
 export function OfflineNote({ origin, timezone }: { origin: LedgerOrigin; timezone: string }) {
+  if (origin.source === "unavailable") {
+    return <p className="home-offline home-overdue" role="status" title={origin.note}>
+      Homelab offline and its copy cannot be read: the list cannot be shown.
+      {" "}Only new tasks can be filed until it is back.
+    </p>;
+  }
   if (origin.source !== "snapshot") return null;
   return <p className="home-offline" role="status" title={origin.note}>
     Homelab offline, copy of {origin.taken_at ? displayDate(origin.taken_at, timezone, copyTime) : "unknown time"}.
@@ -149,6 +155,11 @@ export function PendingAdds({ block, timezone }: { block: PendingBlock; timezone
       </li>)}
       {block.failed.map((entry) => <li key={entry.file} className="home-overdue">
         Not applied: {entry.title ?? entry.file}{entry.reason && <small> {entry.reason}</small>}
+      </li>)}
+      {block.changes.map((change) => <li key={change.op_id}
+        className={change.outcome === "applied" ? undefined : "home-overdue"}>
+        {change.outcome === "applied" ? "Made" : change.outcome === "not_applied" ? "Not made" : "Not confirmed"}:
+        {" "}<small>{change.note}</small>
       </li>)}
     </ul>
   </section>;

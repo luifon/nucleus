@@ -8,7 +8,7 @@ use chrono::{NaiveDate, Utc};
 use nucleus_core::{
     attention::{
         self,
-        remote::{Added, Offline, Remote},
+        remote::{Added, NotConfirmed, NotMade, Offline, Remote},
     },
     claude_session::nucleus_tz,
     home,
@@ -74,11 +74,17 @@ fn unavailable(error: anyhow::Error) -> HomeError {
     )
 }
 
-/// An error of the list on the homelab. The homelab's refusals arrive as
-/// text, so they are recognised by the texts of the local errors.
+/// An error of the list on the homelab, by its outcome: not made because
+/// the homelab was not reachable or failed (503), outcome not known yet
+/// (504, the next read shows it), or refused by the list's rules. The
+/// homelab's refusals arrive as text, so they are recognised by the texts
+/// of the local errors.
 fn remote_error(error: anyhow::Error) -> HomeError {
-    if error.is::<Offline>() {
+    if error.is::<Offline>() || error.is::<NotMade>() {
         return HomeError(StatusCode::SERVICE_UNAVAILABLE, error.to_string());
+    }
+    if error.is::<NotConfirmed>() {
+        return HomeError(StatusCode::GATEWAY_TIMEOUT, error.to_string());
     }
     let text = format!("{error:#}");
     let conflict = [attention::Conflict.to_string(), attention::FilingConflict.to_string()];
@@ -151,9 +157,15 @@ impl HomeState {
     }
 
     pub(crate) async fn prepare_ledger(&self) {
-        // In remote mode the local file is not opened at all.
-        if matches!(Remote::for_workspace(&self.workspace), Ok(Some(_))) {
-            return;
+        // In remote mode the local file is not opened at all; nor when the
+        // settings cannot be read, as the mode is then unknown.
+        match Remote::for_workspace(&self.workspace) {
+            Ok(None) => {}
+            Ok(Some(_)) => return,
+            Err(error) => {
+                tracing::warn!("nucleus-dashboard: the needs_me settings cannot be read; the list is not opened: {error:#}");
+                return;
+            }
         }
         if self.config.has(home::WidgetId::Attention) {
             match attention::open_existing(&self.workspace).await {
@@ -298,6 +310,7 @@ async fn history(
     confirmed: Option<Extension<ConfirmedRead>>,
 ) -> ApiResult<attention::AttentionHistory> {
     if let Some(remote) = state.remote()? {
+        // The history keeps its origin, so the page can say it is the copy.
         let (history, _) = remote.history(&id).await.map_err(remote_error)?;
         return Ok(Json(home::project_history(history, nucleus_tz())));
     }
@@ -666,6 +679,26 @@ mod tests {
         let (status, refused) = request(&app, &format!("/attention/{id}"), Some(edit)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(refused["error"].as_str().unwrap().contains("The change was not made. Do it again when the homelab is back."));
+        // The history read from the copy says so too.
+        let (status, history) = request(&app, &format!("/attention/{id}/history"), None).await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        assert_eq!(history["origin"]["source"], "snapshot");
+        assert!(!root.path().join("memory/attention.db").exists());
+    }
+
+    /// Settings that cannot be read leave the mode unknown: the dashboard
+    /// does not open (or create, or migrate) the local list at start.
+    #[tokio::test]
+    async fn unreadable_needs_me_settings_never_open_the_local_list() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("nucleus.toml"), "[\"needs\\u005fme\"]\nmode = \"remote\"\n[broken\n").unwrap();
+        let state = HomeState {
+            config: home::HomeConfig::default(),
+            sources: home::Sources::default(),
+            workspace: root.path().to_owned(),
+            vault: root.path().to_owned(),
+        };
+        state.prepare_ledger().await;
         assert!(!root.path().join("memory/attention.db").exists());
     }
 }
