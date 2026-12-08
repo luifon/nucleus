@@ -146,15 +146,3 @@ workspace_env = true
 calendar = [{ hour = 4, minute = 0 }]
 persistent = false
 log = "bot-restart.log"
-
-[[job]]
-name = "generations-supervisor"
-description = "Nucleus update window supervisor (ADR-043)"
-notes = """Runs the previous generation’s window supervisor and reports failed checks."""
-command = ["/bin/sh", "-c", 'root="$1"; dir=$(cat "$root/memory/generations-location" 2>/dev/null) || exit 0; [ -n "$dir" ] || exit 0; sup="$dir/supervisor/nucleus"; "$sup" generations supervise --root "$root" --dir "$dir" & pid=$!; i=0; while [ "$i" -lt 5 ]; do sleep 1; kill -0 "$pid" 2>/dev/null || break; i=$((i+1)); done; kill -0 "$pid" 2>/dev/null && exit 0; wait "$pid"', "nucleus-generations-supervisor", "{root}"]
-interval = 60
-run_at_load = true
-claude = true
-systemd_service = ["KillMode=process"]
-launchd_abandon_process_group = true
-log = "generations-supervisor.log"

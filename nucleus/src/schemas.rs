@@ -1,8 +1,8 @@
-//! Every database the Rust services migrate, with its migration list
-//! (ADR-043). `nucleus schema-versions` prints it; an install compares it
-//! with each database's `schema_migrations` ledger to decide which
-//! databases to snapshot; `nucleus self-test` rehearses the pending
-//! migrations of each on a copy.
+//! Every database the Rust services migrate, with its migration list.
+//! `nucleus stores pending` compares it with each database's
+//! `schema_migrations` ledger to decide which databases this build's
+//! migrations change; `tools/build.sh` copies those before it installs the
+//! build (`nucleus stores copy`).
 //!
 //! A new database migrated by `nucleus_core::migrate` declares a `SCHEMA`
 //! constant next to its migrations, passes it to `migrate::migrate`, and is
@@ -11,7 +11,7 @@
 //! or differs from the entry here, fails at its first open (review r3 L1).
 //!
 //! `memory/whatsapp.db` is not here: the TypeScript WhatsApp bot owns its
-//! schema and is deployed outside the generations (ADR-043 §1, footnote 3).
+//! schema.
 
 use nucleus_core::migrate::Schema;
 

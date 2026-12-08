@@ -278,7 +278,7 @@ run tools/systemd/install.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "workspace: $R;"
 assert_contains "$(cat "$H/$UNITS/nucleus-needs-you-tick.service")" "WorkingDirectory=$R"
-assert_contains "$(cat "$H/$UNITS/nucleus-generations-supervisor.service")" "nucleus-generations-supervisor $R"
+assert_contains "$(cat "$H/$UNITS/nucleus-distiller.service")" "ExecStart=$R/target/release/nucleus distiller"
 assert_contains "$(cat "$H/$UNITS/nucleus-whatsapp.service")" "Environment=NUCLEUS_WORKSPACE_ROOT=$R"
 # Only PATH and the claude binary live under the home.
 assert_eq "$(grep -h "$H/" "$H/$UNITS"/* | grep -v -e '^Environment=PATH=' -e '^Environment=NUCLEUS_CLAUDE_BIN=')" ""

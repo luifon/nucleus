@@ -116,7 +116,7 @@ pub fn start_cwd(path: &Path) -> Option<String> {
     String::from_utf8_lossy(&buf).lines().find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?.get("cwd")?.as_str().map(String::from))
 }
 
-/// This database and its migrations (ADR-043).
+/// This database and its migrations (ADR-020).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {

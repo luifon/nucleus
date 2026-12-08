@@ -1,5 +1,12 @@
 # ADR-043 — Update generations, database snapshots and rollback
 
+**Withdrawn 2026-12-07 (ADR-052, sixth round).** The generations, the check
+window, the database snapshots, `nucleus generations`, `nucleus rollback`,
+the restore gate and the authorization epoch were removed. `tools/build.sh`
+now copies the databases a build changes into `memory/backups/` and prints
+the commands to go back when a check after the install fails; nothing rolls
+back automatically. The text below describes the removed design.
+
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard

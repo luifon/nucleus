@@ -2,7 +2,6 @@
 //!
 //! Modules:
 //! - [`agents`] — the agent registry loaded from `agents.toml` (see ADR-016).
-//! - [`authz_epoch`] — the authorization epoch a snapshot restore starts (ADR-043).
 //! - [`claude`] — shared `PermissionMode` enum.
 //! - [`claude_session`] — long-lived interactive `claude` sessions driven via
 //!   tmux.
@@ -21,9 +20,7 @@ pub mod operator_auth;
 pub mod attention;
 pub mod home;
 pub mod agents;
-pub mod authz_epoch;
 pub mod backup_offsite;
-pub mod restore_gate;
 pub mod caller;
 pub mod chore_state;
 pub mod claude;
@@ -36,6 +33,7 @@ mod duration;
 pub mod diary;
 pub mod instance;
 pub mod instance_names;
+pub mod legacy_state;
 pub mod pinned_tool;
 pub mod command_output;
 pub mod memory;

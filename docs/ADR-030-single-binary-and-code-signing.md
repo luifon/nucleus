@@ -109,19 +109,19 @@ certificate and identifier stay the same when enabling hardened runtime.
   builds with the `install-build` Cargo profile (`inherits = "release"`,
   output in `target/install-build/`, which no job runs; cargo reserves the name
   `install`), copies the binary to a temporary file in `target/release/`, and
-  signs and verifies the copy. It then hands the copy to `<copy> generations
-  install` (ADR-043, `docs/ADR-043-implementation-notes.md`), which stores it
-  as a numbered generation, snapshots the databases whose schema the build
-  changes, moves a verified copy over `target/release/nucleus` with one
-  rename, restarts the jobs that keep a process of the binary, and keeps the
-  previous generations for `nucleus rollback`. A failed signature or a failed
-  install check leaves the installed binary unchanged. After each install the
-  script deletes every other entry in `target/release/`, so that directory
-  holds only the installed binary and no later `cargo build --release` output
-  shares a file with it. It then runs
+  signs and verifies the copy. It then copies the databases whose schema the
+  build changes (`nucleus stores pending|copy`, into
+  `memory/backups/pre-install-<date>/`), moves the verified copy over
+  `target/release/nucleus` with one rename, migrates the databases and
+  restarts the resident jobs of the binary. (Until 2026-12-07 the install went
+  through the update generations of ADR-043, removed in ADR-052s sixth
+  round.) A failed signature or a failed database check leaves the installed
+  binary unchanged. After each install the script deletes every other entry in
+  `target/release/`, so that directory holds only the installed binary and no
+  later `cargo build --release` output shares a file with it. It then runs
   `tools/launchd/check.sh --since <build start> --repair --start`
-  (`tools/launchd/README.md`), which reports code-signature crash reports and
-  jobs that launchd no longer starts.
+  (`tools/launchd/README.md`) on the jobs installed from the checkout, which
+  reports code-signature crash reports and jobs that launchd no longer starts.
 - The certificate is machine-local. Another machine building Nucleus needs its
   own identity and its own grant.
 - Services still run as separate processes under separate launchd jobs. Only the

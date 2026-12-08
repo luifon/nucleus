@@ -268,5 +268,5 @@ Migration {
     step: crate::migrate::Step::Sql("ALTER TABLE limit_periods ADD COLUMN anchor INTEGER; UPDATE limit_periods SET anchor = resets_at"),
 }];
 
-/// This database and its migrations (ADR-043).
+/// This database and its migrations (ADR-020).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: super::DB_PATH, migrations: MIGRATIONS };

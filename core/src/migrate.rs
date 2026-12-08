@@ -66,10 +66,10 @@ pub struct Migration {
 
 /// One database and the migration list this build applies to it. Every
 /// database migrated by this runner declares one `SCHEMA` constant next to
-/// its migrations; the `nucleus` binary lists them all (`nucleus
-/// schema-versions`), and an install compares that list with each
-/// database's `schema_migrations` ledger to decide which databases to
-/// snapshot first (ADR-043).
+/// its migrations; the `nucleus` binary lists them all
+/// (`nucleus/src/schemas.rs`), and `nucleus stores pending` compares that
+/// list with each database's `schema_migrations` ledger to decide which
+/// databases `tools/build.sh` copies before an install.
 pub struct Schema {
     /// Path relative to the workspace root, e.g. `memory/tasks.db`.
     pub db: &'static str,
@@ -83,13 +83,13 @@ impl Schema {
 }
 
 /// The ledger of Rust steps that started and have not been recorded as
-/// applied (ADR-043, review r3 H3). A `Rust` step commits its own changes
+/// applied (review r3 H3). A `Rust` step commits its own changes
 /// before the runner records its version, so a crash or an error between
 /// the two leaves a changed database whose `schema_migrations` does not
 /// show it. The runner commits a row here before the step runs and removes
 /// it in the same transaction that records the version; a row left here is
-/// durable evidence that the step may have changed the database. A rollback
-/// never keeps such a database in place.
+/// durable evidence that the step may have changed the database; the
+/// schema fence counts its version as known to a newer build.
 pub const ATTEMPTS_TABLE: &str = "schema_migration_attempts";
 
 /// The registry of the running binary (`nucleus/src/schemas.rs`), when it
@@ -99,8 +99,8 @@ static REGISTRY: std::sync::OnceLock<&'static [&'static Schema]> = std::sync::On
 /// Make `all` the only schemas [`migrate`] applies in this process (review
 /// r3 L1). The `nucleus` binary installs its registry at start, so a store
 /// whose schema is missing from the registry, or differs from the
-/// registered one, fails at its first open instead of running unprotected
-/// by the generations' snapshots. A second call is ignored.
+/// registered one, fails at its first open instead of being left out of
+/// the install's copies. A second call is ignored.
 pub fn install_registry(all: &'static [&'static Schema]) {
     let _ = REGISTRY.set(all);
 }
@@ -124,14 +124,14 @@ pub fn check_registered(schema: &Schema) -> Result<()> {
 pub fn check_in(all: &[&Schema], schema: &Schema) -> Result<()> {
     let Some(r) = all.iter().find(|r| r.db == schema.db) else {
         return Err(anyhow!(
-            "{} is migrated but not registered in nucleus/src/schemas.rs, so no update snapshot would protect it (ADR-043)",
+            "{} is migrated but not registered in nucleus/src/schemas.rs, so no install copy would protect it",
             schema.db
         ));
     };
     let same = r.migrations.len() == schema.migrations.len()
         && r.migrations.iter().zip(schema.migrations).all(|(a, b)| a.version == b.version && a.name == b.name);
     if !same {
-        return Err(anyhow!("the migrations of {} differ from the ones registered in nucleus/src/schemas.rs (ADR-043)", schema.db));
+        return Err(anyhow!("the migrations of {} differ from the ones registered in nucleus/src/schemas.rs", schema.db));
     }
     Ok(())
 }
@@ -240,7 +240,7 @@ pub async fn fence_pool(pool: &SqlitePool, schema: &Schema) -> Result<()> {
 /// `<root>/memory/`), when this process installed a registry.
 fn registered_for(path: &Path) -> Option<&'static Schema> {
     let all = REGISTRY.get()?;
-    crate::restore_gate::root_of_db(path)?;
+    crate::legacy_state::root_of_db(path)?;
     let rel = Path::new("memory").join(path.file_name()?);
     all.iter().copied().find(|s| Path::new(s.db) == rel)
 }

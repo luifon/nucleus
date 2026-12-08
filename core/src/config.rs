@@ -25,8 +25,6 @@ pub struct Settings {
     pub vault_search: VaultSearchConfig,
     pub vault_check: VaultCheckConfig,
     pub backup: BackupConfig,
-    /// Update generations and the check window (ADR-043).
-    pub generations: GenerationsConfig,
     pub tasks: TasksConfig,
     pub operator_auth: OperatorAuthConfig,
     pub agents: AgentsConfig,
@@ -339,144 +337,6 @@ pub fn load_vault_search(workspace_root: &Path) -> Result<VaultSearchConfig> {
     Ok(partial.vault_search)
 }
 
-/// Update generations, snapshots and the check window (ADR-043). Every
-/// value is the same for every operator, so the table lives in
-/// `nucleus.toml`; all keys are optional.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct GenerationsConfig {
-    /// Where the generations and their database snapshots are kept: a path
-    /// relative to the workspace root, or absolute. It must be outside
-    /// `target/`, so neither the cleanup of `target/release/` by
-    /// `tools/build.sh` nor `cargo clean` removes it. Default `generations`.
-    #[serde(default = "default_generations_dir")]
-    pub dir: String,
-    /// Length of the check window that starts after every install, as
-    /// `<n>s`, `<n>m` or `<n>h`. Default `30m`.
-    #[serde(default = "default_check_window")]
-    pub check_window: String,
-    /// Time between two check rounds inside the window. Default `1m`.
-    #[serde(default = "default_check_interval")]
-    pub check_interval: String,
-    /// Longest time one check may run; a check that runs longer has
-    /// failed (a candidate that hangs). Default `2m`.
-    #[serde(default = "default_check_timeout")]
-    pub check_timeout: String,
-    /// The heartbeat's service checks (ADR-026) as a command run from the
-    /// workspace root; `{since}` is replaced by the window start in epoch
-    /// seconds. Empty: no service check. Default
-    /// `["tools/launchd/check.sh", "--since", "{since}"]`.
-    #[serde(default = "default_service_check")]
-    pub service_check: Vec<String>,
-    /// Where window alerts go: `whatsapp-dm` and/or `ntfy`. Every alert is
-    /// also appended to `<dir>/alerts.log`. Default `["whatsapp-dm"]`.
-    #[serde(default = "default_alert_channels")]
-    pub alert_channels: Vec<String>,
-    /// Check the code signature (`codesign --verify --strict` and the
-    /// signing authority of ADR-030) of a generation before it is moved
-    /// into `target/release/nucleus`. Default true.
-    #[serde(default = "default_true_generations")]
-    pub verify_signature: bool,
-    /// Restart the launchd jobs that keep a process of the binary running
-    /// after an install and after a rollback. Default true.
-    #[serde(default = "default_true_generations")]
-    pub restart_services: bool,
-    /// Largest database the self-test copies to rehearse the migrations a
-    /// build has not applied yet. A larger one is only read. Default 512 MiB.
-    #[serde(default = "default_rehearse_max_bytes")]
-    pub rehearse_max_bytes: u64,
-    /// Most installs one check window may chain (a failing build and the
-    /// fixes installed inside its window). Each keeps its binary and
-    /// snapshots until the window ends, so the chain is bounded; an install
-    /// beyond it is refused until the operator keeps the build or rolls it
-    /// back. Default 4.
-    #[serde(default = "default_chain_max_generations")]
-    pub chain_max_generations: usize,
-    /// Longest wait, at the start of a rollback that restores snapshots, for
-    /// the stopped launchd jobs to unload and for every other process that
-    /// has a database of the workspace open to exit (the writers lock,
-    /// `restore_gate`). A rollback that cannot get there changes nothing and
-    /// is tried again. Default `60s`.
-    #[serde(default = "default_writer_stop_timeout")]
-    pub writer_stop_timeout: String,
-}
-
-impl Default for GenerationsConfig {
-    fn default() -> Self {
-        Self {
-            dir: default_generations_dir(),
-            check_window: default_check_window(),
-            check_interval: default_check_interval(),
-            check_timeout: default_check_timeout(),
-            service_check: default_service_check(),
-            alert_channels: default_alert_channels(),
-            verify_signature: true,
-            restart_services: true,
-            rehearse_max_bytes: default_rehearse_max_bytes(),
-            chain_max_generations: default_chain_max_generations(),
-            writer_stop_timeout: default_writer_stop_timeout(),
-        }
-    }
-}
-
-/// The channels a window alert can use.
-pub const GENERATIONS_ALERT_CHANNELS: &[&str] = &["whatsapp-dm", "ntfy"];
-
-impl GenerationsConfig {
-    /// The generations directory as a physical path: `..` and `.` are
-    /// resolved, and every existing part has its symbolic links resolved
-    /// ([`physical_path`]), so two spellings of one directory compare equal.
-    pub fn dir_path(&self, workspace_root: &Path) -> PathBuf {
-        let p = expand_home(&self.dir);
-        physical_path(&if p.is_absolute() { p } else { workspace_root.join(p) })
-    }
-    pub fn window(&self) -> Result<std::time::Duration> {
-        parse_duration(&self.check_window).context("[generations] check_window")
-    }
-    pub fn interval(&self) -> Result<std::time::Duration> {
-        parse_duration(&self.check_interval).context("[generations] check_interval")
-    }
-    pub fn timeout(&self) -> Result<std::time::Duration> {
-        parse_duration(&self.check_timeout).context("[generations] check_timeout")
-    }
-    pub fn writer_stop(&self) -> Result<std::time::Duration> {
-        parse_duration(&self.writer_stop_timeout).context("[generations] writer_stop_timeout")
-    }
-    /// Every value parsed and checked, so a bad table fails at load.
-    pub fn validate(&self, workspace_root: &Path) -> Result<()> {
-        let window = self.window()?;
-        let interval = self.interval()?;
-        self.timeout()?;
-        self.writer_stop()?;
-        if interval > window {
-            bail!("[generations] check_interval ({}) is longer than check_window ({})", self.check_interval, self.check_window);
-        }
-        for c in &self.alert_channels {
-            if !GENERATIONS_ALERT_CHANNELS.contains(&c.as_str()) {
-                bail!("[generations] alert_channels: unknown channel {c:?} (known: {})", GENERATIONS_ALERT_CHANNELS.join(", "));
-            }
-        }
-        let dir = self.dir_path(workspace_root);
-        let target = physical_path(&workspace_root.join("target"));
-        if dir.starts_with(&target) {
-            bail!("[generations] dir {} is inside target/ ({}), which cargo and tools/build.sh clean", self.dir, dir.display());
-        }
-        if dir == physical_path(workspace_root) {
-            bail!("[generations] dir {} is the workspace root itself", self.dir);
-        }
-        if let Ok(n) = self.chain_max() {
-            if n < 2 {
-                bail!("[generations] chain_max_generations must be at least 2, got {n}");
-            }
-        }
-        Ok(())
-    }
-
-    pub fn chain_max(&self) -> Result<usize> {
-        Ok(self.chain_max_generations)
-    }
-}
-
 /// `path` with `.` and `..` resolved and every existing ancestor replaced by
 /// its canonical path (symbolic links resolved). Parts that do not exist yet
 /// are appended as written; a `..` after a missing part removes that part
@@ -520,38 +380,9 @@ pub fn parse_duration(text: &str) -> Result<std::time::Duration> {
     crate::duration::parse(text).map_err(anyhow::Error::msg)
 }
 
-fn default_generations_dir() -> String {
-    "generations".to_string()
-}
-fn default_writer_stop_timeout() -> String {
-    "60s".to_string()
-}
-
-fn default_check_window() -> String {
-    "30m".to_string()
-}
-fn default_check_interval() -> String {
-    "1m".to_string()
-}
-fn default_check_timeout() -> String {
-    "2m".to_string()
-}
-fn default_service_check() -> Vec<String> {
-    ["tools/launchd/check.sh", "--since", "{since}"].iter().map(|s| s.to_string()).collect()
-}
 fn default_alert_channels() -> Vec<String> {
     vec!["whatsapp-dm".to_string()]
 }
-fn default_true_generations() -> bool {
-    true
-}
-fn default_chain_max_generations() -> usize {
-    4
-}
-fn default_rehearse_max_bytes() -> u64 {
-    512 * 1024 * 1024
-}
-
 /// Read dashboard operator authentication without loading unrelated settings.
 pub fn load_operator_auth(workspace_root: &Path) -> Result<OperatorAuthConfig> {
     #[derive(Deserialize)]
@@ -587,111 +418,6 @@ fn warn_removed_dashboard_auth(approvals: Option<&toml::Value>) {
 fn configure_operator_auth(workspace_root: &Path, cfg: &mut OperatorAuthConfig) {
     crate::operator_auth::passkey::fill_from_public_url(cfg, public_url_of(workspace_root).as_deref());
 
-}
-
-/// F-S (after the third upgrade): `T` from the TOML `text` (or from its
-/// table `inner`), with every key `T` refuses as unknown removed first, so a
-/// file that a newer build wrote keys into still loads in an older one. The
-/// removed keys are returned as dotted paths. Any other error (a wrong type,
-/// a missing key, invalid TOML) is still an error.
-pub fn extract_ignoring_unknown<T: serde::de::DeserializeOwned>(text: &str, inner: Option<&str>) -> Result<(T, Vec<String>)> {
-    use figment::providers::Format;
-    let mut table: toml::Table = text.parse().context("parsing the TOML")?;
-    let mut ignored: Vec<String> = Vec::new();
-    loop {
-        let serialized = toml::to_string(&table).context("re-serializing the TOML")?;
-        let fig = figment::Figment::new().merge(figment::providers::Toml::string(&serialized));
-        let result = match inner {
-            Some(key) => fig.extract_inner::<T>(key),
-            None => fig.extract::<T>(),
-        };
-        let err = match result {
-            Ok(t) => return Ok((t, ignored)),
-            Err(e) => e,
-        };
-        let unknown = err.clone().into_iter().find_map(|e| match &e.kind {
-            figment::error::Kind::UnknownField(field, _) => Some((e.path.clone(), field.clone())),
-            _ => None,
-        });
-        let Some((path, field)) = unknown else { return Err(err.into()) };
-        // figment's path may carry the profile, the field itself and (for an
-        // inner table) the table's key in another place: keep the tables.
-        let mut full: Vec<String> = path.into_iter().filter(|c| c != "default" && *c != field && Some(c.as_str()) != inner).collect();
-        if let Some(key) = inner {
-            full.insert(0, key.to_string());
-        }
-        full.push(field);
-        if ignored.len() >= 256 || !remove_toml_key(&mut table, &full) {
-            return Err(err.into());
-        }
-        ignored.push(full.join("."));
-    }
-}
-
-/// Remove `path` from `table`; false when it is not there.
-fn remove_toml_key(table: &mut toml::Table, path: &[String]) -> bool {
-    match path {
-        [] => false,
-        [last] => table.remove(last).is_some(),
-        [first, rest @ ..] => match table.get_mut(first) {
-            Some(toml::Value::Table(t)) => remove_toml_key(t, rest),
-            Some(toml::Value::Array(items)) => {
-                // An array of tables (`[[x]]`): the key is removed from every
-                // element that has it.
-                let mut any = false;
-                for item in items.iter_mut() {
-                    if let toml::Value::Table(t) = item {
-                        any |= remove_toml_key(t, rest);
-                    }
-                }
-                any
-            }
-            _ => false,
-        },
-    }
-}
-
-/// [`load_generations`] for the window supervisor and the other recovery
-/// commands (F-S): keys of `[generations]` this build does not know are
-/// ignored, so a supervisor of an older build reads a newer file.
-pub fn load_generations_lenient(workspace_root: &Path) -> Result<GenerationsConfig> {
-    let path = workspace_root.join("nucleus.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let table: toml::Table = text.parse().with_context(|| format!("parsing {}", path.display()))?;
-    let cfg = if table.contains_key("generations") {
-        extract_ignoring_unknown::<GenerationsConfig>(&text, Some("generations")).with_context(|| format!("parsing {}", path.display()))?.0
-    } else {
-        GenerationsConfig::default()
-    };
-    cfg.validate(workspace_root)?;
-    Ok(cfg)
-}
-
-/// `[generations]` from `<workspace_root>/nucleus.toml`, read on its own:
-/// the install, the window supervisor and `nucleus rollback` need it
-/// without the rest of the settings (a window supervisor must work while
-/// the `.env` of a failed build is wrong). A missing file or table means
-/// the defaults; an invalid one is an error.
-pub fn load_generations(workspace_root: &Path) -> Result<GenerationsConfig> {
-    #[derive(Deserialize)]
-    struct Partial {
-        #[serde(default)]
-        generations: Option<GenerationsConfig>,
-    }
-    let path = workspace_root.join("nucleus.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    let cfg = partial.generations.unwrap_or_default();
-    cfg.validate(workspace_root)?;
-    Ok(cfg)
 }
 
 fn default_vault_exclude() -> Vec<String> {
@@ -1305,60 +1031,6 @@ pub struct PortsConfig {
     pub nucleus_dashboard: u16,
 }
 
-/// `[install]` (ADR-049 C1): the settings of `generations install` that
-/// the window supervisor and a rollback never read. They are a table of
-/// their own, outside `[generations]`, because a build of an older
-/// supervisor protocol refuses an unknown key in `[generations]` (and in
-/// the `settings.json` it reads), while every build ignores an unknown
-/// table. A rollback to such a build therefore leaves a `nucleus.toml` it
-/// accepts (fix round H4).
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct InstallConfig {
-    /// Longest wait, after the writer jobs are stopped, for every other
-    /// process of the installed binary to end (the recorded task workers
-    /// excepted). When it passes, the install starts the jobs again,
-    /// changes nothing and names the processes that were still running; it
-    /// never ends a process. Default `5m`.
-    #[serde(default = "default_install_wait_timeout")]
-    pub wait_timeout: String,
-}
-
-impl Default for InstallConfig {
-    fn default() -> Self {
-        Self { wait_timeout: default_install_wait_timeout() }
-    }
-}
-
-impl InstallConfig {
-    pub fn wait(&self) -> Result<std::time::Duration> {
-        parse_duration(&self.wait_timeout).context("[install] wait_timeout")
-    }
-}
-
-fn default_install_wait_timeout() -> String {
-    "5m".to_string()
-}
-
-/// `[install]` of `<workspace_root>/nucleus.toml`, checked; a missing file
-/// or table means the defaults.
-pub fn load_install(workspace_root: &Path) -> Result<InstallConfig> {
-    #[derive(Deserialize)]
-    struct Partial {
-        #[serde(default)]
-        install: InstallConfig,
-    }
-    let path = workspace_root.join("nucleus.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    partial.install.wait()?;
-    Ok(partial.install)
-}
-
 /// `[agents] windowless_runners_on_macos` as nucleus.toml states it now
 /// (review C3F-01); a missing or unreadable file means false.
 pub fn windowless_runners_on_macos(workspace_root: &Path) -> bool {
@@ -1486,8 +1158,6 @@ struct TomlConfig {
     #[serde(default)]
     backup: BackupConfig,
     #[serde(default)]
-    generations: GenerationsConfig,
-    #[serde(default)]
     tasks: TasksConfig,
     #[serde(default)]
     operator_auth: OperatorAuthConfig,
@@ -1511,7 +1181,7 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 12] = [
+    static REMOVED_SECTIONS: [(&str, Once); 14] = [
         ("discord", Once::new()),
         ("approvals", Once::new()),
         ("sandbox", Once::new()),
@@ -1524,6 +1194,9 @@ fn warn_retired_settings(text: &str) {
         ("vault_sync", Once::new()),
         ("skill_learner", Once::new()),
         ("reminders", Once::new()),
+        // ADR-052 sixth round: update generations and their install settings.
+        ("generations", Once::new()),
+        ("install", Once::new()),
     ];
     for (section, warn) in &REMOVED_SECTIONS {
         if value.get(*section).is_some() {
@@ -1575,38 +1248,17 @@ fn warn_retired_settings(text: &str) {
 
 impl Settings {
     pub fn load() -> Result<Self> {
-        Self::load_with(false).map(|(s, _)| s)
-    }
-
-    /// F-S (after the third upgrade): [`Settings::load`] for a process that
-    /// only supervises (the `generations` subcommands, which run from the
-    /// rollback target's binary while a newer build is installed). A key
-    /// this build does not know is dropped instead of refusing the whole
-    /// file; the dropped keys are returned (dotted). Every other check of
-    /// the strict load still applies.
-    pub fn load_lenient() -> Result<(Self, Vec<String>)> {
-        Self::load_with(true)
-    }
-
-    fn load_with(lenient: bool) -> Result<(Self, Vec<String>)> {
         use figment::providers::Format;
         let _ = dotenvy::dotenv();
-        crate::restore_gate::refuse_legacy_machine_role(None)?;
-        let text = std::fs::read_to_string("nucleus.toml").ok();
-        if let Some(text) = &text {
-            warn_retired_settings(text);
+        crate::legacy_state::refuse_legacy_machine_role(None)?;
+        if let Ok(text) = std::fs::read_to_string("nucleus.toml") {
+            warn_retired_settings(&text);
         }
 
-        let (mut toml, ignored): (TomlConfig, Vec<String>) = match (&text, lenient) {
-            (Some(text), true) => extract_ignoring_unknown(text, None).context("loading nucleus.toml")?,
-            _ => (
-                figment::Figment::new()
-                    .merge(figment::providers::Toml::file("nucleus.toml"))
-                    .extract()
-                    .context("loading nucleus.toml")?,
-                Vec::new(),
-            ),
-        };
+        let mut toml: TomlConfig = figment::Figment::new()
+            .merge(figment::providers::Toml::file("nucleus.toml"))
+            .extract()
+            .context("loading nucleus.toml")?;
         let texts = &mut toml.needs_you.texts;
         let default_texts = NeedsYouTexts::default();
         if texts.header == "📋 What needs you ({count}):" {
@@ -1645,9 +1297,7 @@ impl Settings {
 
         let mut operator_auth = toml.operator_auth;
         configure_operator_auth(&identity.workspace_root, &mut operator_auth);
-        let generations = toml.generations;
-        generations.validate(&identity.workspace_root)?;
-        Ok((Settings {
+        Ok(Settings {
             identity,
             public_urls,
             claude: toml.claude,
@@ -1663,7 +1313,6 @@ impl Settings {
             vault_search: toml.vault_search,
             vault_check: toml.vault_check,
             backup,
-            generations,
             tasks: toml.tasks,
             operator_auth,
             agents: toml.agents,
@@ -1672,7 +1321,7 @@ impl Settings {
             dashboard: toml.dashboard,
             ports: toml.ports,
             models: toml.models,
-        }, ignored))
+        })
     }
 
     /// The workspace root that every entry point resolves its paths against:
@@ -2137,7 +1786,7 @@ mod dashboard_config_tests {
     }
 
     /// `dashboard.local_pages` that is not an array loads as one entry that
-    /// names the problem, through figment and through the lenient load.
+    /// names the problem.
     #[test]
     fn a_local_pages_value_that_is_not_an_array_still_loads() {
         use figment::providers::Format;
@@ -2152,9 +1801,6 @@ mod dashboard_config_tests {
             assert_eq!(pages.len(), 1, "{value}");
             assert_eq!(pages[0].slug, None);
             assert!(pages[0].unknown[0].contains(&format!("is a {kind} and not a list of tables")), "{:?}", pages[0].unknown);
-            let (t, ignored): (T, Vec<String>) = extract_ignoring_unknown(&text, None).unwrap();
-            assert!(ignored.is_empty());
-            assert_eq!(t.dashboard.local_pages.len(), 1);
         }
         // An array of mixed members: each one loads.
         let text = "[dashboard]\nlocal_pages = [5, \"x\", { slug = \"a\", title = \"A\", dir = \"/x\" }]\n";
@@ -2282,61 +1928,7 @@ mod persona_tests {
 }
 
 #[cfg(test)]
-mod generations_config_tests {
-    use super::*;
-
-    fn root_with(toml: &str) -> tempfile::TempDir {
-        let t = tempfile::tempdir().unwrap();
-        std::fs::write(t.path().join("nucleus.toml"), toml).unwrap();
-        t
-    }
-
-    #[test]
-    fn defaults_without_a_table() {
-        let t = root_with("");
-        let c = load_generations(t.path()).unwrap();
-        assert_eq!(c, GenerationsConfig::default());
-        assert_eq!(c.window().unwrap().as_secs(), 30 * 60);
-        assert_eq!(c.dir_path(t.path()), physical_path(t.path()).join("generations"));
-    }
-
-    #[test]
-    fn a_dir_that_reaches_target_through_a_symbolic_link_is_refused() {
-        // Review M2: a symbolic link alias of target/ passes a lexical check.
-        let t = root_with("[generations]\ndir = \"alias/kept\"");
-        std::fs::create_dir_all(t.path().join("target/release")).unwrap();
-        std::os::unix::fs::symlink(t.path().join("target/release"), t.path().join("alias")).unwrap();
-        let e = load_generations(t.path()).unwrap_err();
-        assert!(format!("{e:#}").contains("inside target/"), "{e:#}");
-        // `..` back out of a missing directory is resolved.
-        let p = physical_path(&t.path().join("missing/../target/x"));
-        assert!(p.starts_with(physical_path(&t.path().join("target"))), "{}", p.display());
-    }
-
-    #[test]
-    fn invalid_values_fail_at_load() {
-        for bad in [
-            "[generations]\ncheck_window = \"30\"",
-            "[generations]\ncheck_window = \"0m\"",
-            "[generations]\ncheck_window = \"1m\"\ncheck_interval = \"2m\"",
-            "[generations]\nalert_channels = [\"discord-home\"]",
-            "[generations]\ndir = \"target/generations\"",
-            "[generations]\ndir = \"scratch/../target/release/kept\"",
-            "[generations]\ndir = \"./target/../target/x\"",
-            "[generations]\nchain_max_generations = 1",
-            "[generations]\nunknown_key = 1",
-        ] {
-            assert!(load_generations(root_with(bad).path()).is_err(), "{bad}");
-        }
-        let ok = load_generations(root_with("[generations]\ncheck_window = \"45s\"\ncheck_interval = \"5s\"").path()).unwrap();
-        assert_eq!(ok.window().unwrap().as_secs(), 45);
-    }
-}
-
-#[cfg(test)]
-mod lenient_tests {
-    //! F-S after the third upgrade: a process that only supervises reads a
-    //! newer build's settings file.
+mod legacy_settings_tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../nucleus.toml.example");
@@ -2345,44 +1937,17 @@ mod lenient_tests {
     fn legacy_services_are_ignored_when_loading_settings() {
         let text = format!("{EXAMPLE}\n[[service]]\nname = 'old-service'\n[[service]]\ncheck = 'obsolete'\n");
         let cfg: TomlConfig = toml::from_str(&text).unwrap();
-        assert!(cfg.generations.window().is_ok());
+        assert!(!cfg.claude.binary.is_empty());
     }
 
-    fn with_new_keys() -> String {
-        // Keys a newer build might add, in a nested table and at the top.
-        EXAMPLE.to_owned() + "\n[generations]\nnewer_window_key = 3\n[table_of_a_newer_build]\nx = 1\n"
-    }
-
+    /// ADR-052 sixth round: an existing file with the removed `[generations]`
+    /// and `[install]` tables still loads.
     #[test]
-    fn fs_the_full_settings_load_leniently_and_name_what_they_ignore() {
-        let text = with_new_keys();
-        // The strict reader refuses the file, as an older supervisor did.
-        let strict: Result<TomlConfig, _> = figment::Figment::new().merge(<figment::providers::Toml as figment::providers::Format>::string(&text)).extract();
-        assert!(format!("{}", strict.unwrap_err()).contains("unknown field"));
-        let (_, ignored) = extract_ignoring_unknown::<TomlConfig>(&text, None).unwrap();
-        assert!(ignored.contains(&"generations.newer_window_key".to_string()), "{ignored:?}");
-        // A new top-level table was always tolerated (TomlConfig keeps no
-        // list of its tables), so it is not among the dropped keys.
-        assert_eq!(ignored.len(), 1, "{ignored:?}");
-        let (_, none) = extract_ignoring_unknown::<TomlConfig>(EXAMPLE, None).unwrap();
-        assert!(none.is_empty(), "{none:?}");
-        // Another error is still an error.
-        let wrong = format!("{EXAMPLE}\n[generations]\ncheck_window = 5\n");
-        assert_ne!(wrong, EXAMPLE);
-        assert!(extract_ignoring_unknown::<TomlConfig>(&wrong, None).is_err());
-        assert!(extract_ignoring_unknown::<TomlConfig>("not = [toml", None).is_err());
+    fn removed_generations_and_install_tables_still_load() {
+        let text = format!("{EXAMPLE}\n[generations]\ncheck_window = \"30m\"\ndir = \"generations\"\n[install]\nwait_timeout = \"5m\"\n");
+        let cfg: TomlConfig = toml::from_str(&text).unwrap();
+        assert!(!cfg.claude.binary.is_empty());
+        warn_retired_settings(&text);
     }
 
-    #[test]
-    fn fs_the_supervisors_generations_table_ignores_keys_of_a_newer_build() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("nucleus.toml"), "[generations]\ncheck_window = \"20m\"\nnewer_window_key = 3\n[swarm]\nclone_failing_after = \"2m\"\n").unwrap();
-        assert!(load_generations(d.path()).is_err(), "the install's strict read still refuses a typo");
-        let g = load_generations_lenient(d.path()).unwrap();
-        assert_eq!(g.check_window, "20m");
-        std::fs::write(d.path().join("nucleus.toml"), "[swarm]\nx = 1\n").unwrap();
-        assert_eq!(load_generations_lenient(d.path()).unwrap(), GenerationsConfig::default());
-        std::fs::write(d.path().join("nucleus.toml"), "[generations]\ncheck_window = 5\n").unwrap();
-        assert!(load_generations_lenient(d.path()).is_err(), "a wrong type is still refused");
-    }
 }

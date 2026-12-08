@@ -31,7 +31,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 5, name: "sortable-vote-timestamps", step: Step::Rust(normalize_vote_timestamps) },
 ];
 
-/// This database and its migrations (ADR-043).
+/// This database and its migrations (ADR-020).
 pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: crate::DB_PATH, migrations: MIGRATIONS };
 
 fn baseline_v1(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {

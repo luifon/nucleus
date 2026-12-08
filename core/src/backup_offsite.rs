@@ -281,7 +281,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration
     ),
 }];
 
-/// This database and its migrations (ADR-043).
+/// This database and its migrations (ADR-020).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {

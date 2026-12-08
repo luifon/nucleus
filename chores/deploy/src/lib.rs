@@ -42,7 +42,7 @@ fn workspace_root(given: Option<PathBuf>) -> PathBuf {
             return PathBuf::from(r);
         }
     }
-    nucleus_core::restore_gate::roots_of_this_process()
+    nucleus_core::legacy_state::roots_of_this_process()
         .into_iter()
         .next()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
@@ -65,7 +65,7 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     authorize(&proc_tree::classify(&proc_tree::snapshot()), &cli.cmd)?;
     let root = workspace_root(cli.root);
-    nucleus_core::restore_gate::check("deploy", std::slice::from_ref(&root))?;
+    nucleus_core::legacy_state::check(std::slice::from_ref(&root))?;
     match cli.cmd {
         Cmd::Units { cmd } => run_units(&root, cmd),
     }

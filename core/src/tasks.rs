@@ -542,7 +542,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     },
 ];
 
-/// This database and its migrations (ADR-043).
+/// This database and its migrations (ADR-020).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: TASKS_DB_PATH, migrations: MIGRATIONS };
 
 /// Open (creating and migrating) tasks.db. Writers only.
@@ -1292,18 +1292,19 @@ pub async fn run_worker(
 // ── tasks stopped by an install (ADR-049 C1 fix round M2) ────────────────
 
 /// The `error` of a task whose worker an install stopped (the schema fence
-/// or the install gate refused it); the sweep sets it.
+/// refused it); the sweep sets it. Stored text: kept as written, rows
+/// compare it.
 pub const INTERRUPTED_BY_INSTALL: &str =
     "the worker stopped because an install of a new Nucleus build was in progress or migrated the task database; the step starts again";
 
 /// Where a worker records that an install stopped it: one empty file per
-/// task id. The worker cannot write tasks.db at that point (the fence or
-/// the gate refuses it); the sweep reads the file when it marks the task.
+/// task id. The worker cannot write tasks.db at that point (the schema
+/// fence refuses it); the sweep reads the file when it marks the task.
 pub const STOPPED_BY_INSTALL_DIR: &str = "memory/tasks-stopped-by-install";
 
-/// The error is the schema fence's or the install gate's.
+/// The error is the schema fence's: an install migrated the database.
 pub fn stopped_by_install(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<crate::migrate::SchemaAhead>() || c.is::<crate::restore_gate::InstallInProgress>())
+    e.chain().any(|c| c.is::<crate::migrate::SchemaAhead>())
 }
 
 fn plain_task_id(id: &str) -> bool {
@@ -2635,8 +2636,8 @@ mod tests {
         .expect("time limit");
     }
 
-    /// ADR-049 C1 fix round M2: a worker refused by the fence (or the
-    /// install gate) records it; the sweep then marks its task with
+    /// ADR-049 C1 fix round M2: a worker refused by the schema fence
+    /// records it; the sweep then marks its task with
     /// `INTERRUPTED_BY_INSTALL`, which the pipeline starts again, and
     /// removes the record. Another stale task keeps the usual reason.
     #[tokio::test]

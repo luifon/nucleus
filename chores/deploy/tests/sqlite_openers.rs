@@ -1,25 +1,22 @@
 use std::path::{Path, PathBuf};
 #[test]
-fn every_direct_sqlite_opener_has_a_gate_or_an_explicit_reason() {
+fn every_direct_sqlite_opener_has_the_checks_or_an_explicit_reason() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Every writer: a Rust file that opens SQLite itself either goes
-    // through the gate or is on this list with its reason.
+    // through db::admit (the old deployment state and the schema fence) or
+    // is on this list with its reason.
     let direct: &[(&str, &str)] = &[
-        ("core/src/db.rs", "admit_db"),                // the gated opener every store uses
-        ("core/src/credential_scan/redact.rs", "db::admit"), // redaction writes: the gates and the schema fence (ADR-049 C1 fix round M3)
+        ("core/src/db.rs", "refuse_for_db"),           // the checked opener every store uses
+        ("core/src/credential_scan/redact.rs", "db::admit"), // redaction writes: the checks and the schema fence (ADR-049 C1 fix round M3)
         ("core/src/migrate.rs", "immutable"), // the schema fence's own read of the ledger, without writing
-        ("chores/generations/src/install.rs", "SQLITE_OPEN_READ_ONLY"), // the installer reads tasks.db's workers
-        ("chores/generations/src/checkpoint.rs", "SQLITE_OPEN_READ_ONLY"), // verifies only the private, detached checkpoint copy
+        ("nucleus/src/stores.rs", "VACUUM INTO"), // `stores pending|copy`: reads ledgers, writes only the install copies
         (
             "tools/hooks/delete-guard/src/dryrun.rs",
             "SQLITE_OPEN_READ_ONLY",
         ), // lists what a delete would remove
-        ("core/src/attention/transfer.rs", "db::admit"), // the export's lock and copy, after the gates; it writes only the new copy
+        ("core/src/attention/transfer.rs", "db::admit"), // the export's lock and copy, after the checks; it writes only the new copy
         ("chores/backup/src/sqlite.rs", "backup"), // copies into a snapshot; writes only the copy
         ("core/src/attention/backup.rs", "SQLITE_OPEN_READ_ONLY"), // the integrity check of a backup copy reads only that copy (ADR-051)
-        ("chores/generations/src/schema.rs", "restore"), // ADR-043, under the gate it holds
-        ("chores/generations/src/snapshot.rs", "restore"),
-        ("chores/generations/src/reconcile.rs", "restore"),
     ];
     let pat = [
         "SqliteConnectOptions",
@@ -39,11 +36,11 @@ fn every_direct_sqlite_opener_has_a_gate_or_an_explicit_reason() {
             continue;
         }
         let entry = direct.iter().find(|(p, _)| *p == rel);
-        assert!(entry.is_some(), "{rel} opens SQLite without nucleus_core::db: route it through db::open (the gate) or decide it here");
+        assert!(entry.is_some(), "{rel} opens SQLite without nucleus_core::db: route it through db::open (the checks) or decide it here");
         let (_, must) = entry.unwrap();
         assert!(text.contains(must), "{rel} no longer contains `{must}`");
     }
-    // The WhatsApp package opens its databases only through openGatedDb
+    // The WhatsApp package opens its databases only through openCheckedDb
     // or read-only.
     for f in walk(&repo.join("messaging/whatsapp/src")) {
         let name = f.file_name().unwrap().to_string_lossy().to_string();
@@ -54,8 +51,8 @@ fn every_direct_sqlite_opener_has_a_gate_or_an_explicit_reason() {
         for (i, line) in text.lines().enumerate() {
             if line.contains("new DatabaseSync(") {
                 assert!(
-                    name == "restore_gate.ts" || line.contains("readOnly: true"),
-                    "{name}:{}: open it through openGatedDb",
+                    name == "legacy_state.ts" || line.contains("readOnly: true"),
+                    "{name}:{}: open it through openCheckedDb",
                     i + 1
                 );
             }

@@ -4,37 +4,20 @@ use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::path::Path;
 
-/// Check the restore gate and the schema fence before opening a workspace database.
+/// The checks before a workspace database is opened: the old deployment
+/// state ([`crate::legacy_state`]) and the schema fence
+/// (`crate::migrate::fence_file`).
 pub async fn admit(path: &Path) -> Result<()> {
-    crate::restore_gate::admit_db(path)?;
+    crate::legacy_state::refuse_for_db(path)?;
     crate::migrate::fence_file(path).await
-}
-
-/// Check the restore gate even when handing out a previously opened connection.
-fn gated(path: &Path) -> SqlitePoolOptions {
-    let Some(root) = crate::restore_gate::root_of_db(path) else {
-        return SqlitePoolOptions::new();
-    };
-    let check = |root: &Path| {
-        crate::restore_gate::admit(root).map_err(|err| sqlx::Error::Protocol(format!("{err:#}")))
-    };
-    let before_connect = root.clone();
-    SqlitePoolOptions::new()
-        .after_connect(move |_, _| {
-            let result = check(&before_connect);
-            Box::pin(async move { result })
-        })
-        .before_acquire(move |_, _| {
-            let result = check(&root);
-            Box::pin(async move { result.map(|()| true) })
-        })
 }
 
 /// Open (or create) a SQLite DB at `path`. Parent dirs are created if needed.
 /// WAL mode + foreign keys on by default. A database under `<root>/memory/`
-/// is opened only while no restore holds that root (ADR-043 §4), and a
-/// registered database that a newer build migrated is refused before
-/// anything is written (`crate::migrate::fence_file`).
+/// is refused while old deployment state is present
+/// ([`crate::legacy_state`]), and a registered database that a newer build
+/// migrated is refused before anything is written
+/// (`crate::migrate::fence_file`).
 ///
 /// `busy_timeout`: several independent processes share files under
 /// `memory/` (the needs-you tick writes into whatsapp.db's outbound_queue while
@@ -65,7 +48,7 @@ async fn open_with_permissions(path: &Path, private: bool, create: bool) -> Resu
     admit(path).await?;
     if private && !create {
         #[cfg(unix)]
-        if crate::restore_gate::root_of_db(path).is_none() {
+        if crate::legacy_state::root_of_db(path).is_none() {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let meta = std::fs::metadata(path).with_context(|| format!("opening {}", path.display()))?;
             // SAFETY: geteuid has no preconditions.
@@ -88,7 +71,7 @@ async fn open_with_permissions(path: &Path, private: bool, create: bool) -> Resu
                 // An existing private database outside memory/ gets the
                 // same mode as a new one, whatever created it.
                 #[cfg(unix)]
-                if crate::restore_gate::root_of_db(path).is_none() {
+                if crate::legacy_state::root_of_db(path).is_none() {
                     use std::os::unix::fs::{MetadataExt, PermissionsExt};
                     let meta = std::fs::metadata(path)?;
                     // SAFETY: geteuid has no preconditions.
@@ -108,7 +91,7 @@ async fn open_with_permissions(path: &Path, private: bool, create: bool) -> Resu
         .foreign_keys(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = gated(path).connect_with(opts).await?;
+    let pool = SqlitePoolOptions::new().connect_with(opts).await?;
     // Review H1/L5: a database in memory/ gets the policy's mode and group
     // (SQLite created it under the umask; its -wal/-shm follow its mode).
     if let Err(e) = crate::memory_files::apply_db(path) {
@@ -129,7 +112,7 @@ pub async fn open_read_only(path: &Path) -> Result<SqlitePool> {
         .create_if_missing(false)
         .read_only(true)
         .busy_timeout(std::time::Duration::from_secs(5));
-    Ok(gated(path).connect_with(opts).await?)
+    Ok(SqlitePoolOptions::new().connect_with(opts).await?)
 }
 
 /// A private in-memory database on one connection (a reference schema to
@@ -140,7 +123,7 @@ pub(crate) async fn open_memory() -> Result<SqlitePool> {
 }
 
 /// Open a copy of a database that this process made itself (a snapshot
-/// being prepared, a test fixture): outside the restore gate, with a
+/// being prepared, a test fixture): without the workspace checks, with a
 /// rollback journal, never created. Not for a store.
 pub async fn open_own_copy(path: &Path) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::new()

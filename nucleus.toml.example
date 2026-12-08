@@ -442,39 +442,3 @@ max_runtime_hours = 12
 # unlock above in either mode. `nucleus operator-auth lock-devices` revokes device cookies.
 # reads = "open"
 # device_days = 30
-
-# ADR-043 update generations and rollback. tools/build.sh keeps the last 3
-# signed builds in `dir` (outside target/), snapshots the databases whose
-# schema a new build changes, and starts a check window after every install.
-# A window supervisor started from the previous generation runs the checks;
-# one failure notice names the failing checks and gives the rollback command.
-# Rollback requires an operator command. Every key is optional. `dir` must resolve (after
-# symbolic links and `..`) outside target/. `chain_max_generations` bounds the
-# installs one window may chain (a failing build and its fixes). A rollback
-# that restores snapshots stops the Nucleus launchd jobs first (with
-# `restart_services`) and, in every case, waits up to `writer_stop_timeout`
-# until no process has a database of the workspace open; when that does not
-# happen it changes nothing and is tried again. The signature check
-# compares the designated requirement (identifier and leaf certificate hash)
-# with NUCLEUS_CODESIGN_REQUIREMENT, or with the one pinned at the first check.
-# [generations]
-# dir = "generations"
-# check_window = "30m"
-# check_interval = "1m"
-# check_timeout = "2m"
-# service_check = ["tools/launchd/check.sh", "--since", "{since}"]
-# alert_channels = ["whatsapp-dm"]
-# verify_signature = true
-# restart_services = true
-# rehearse_max_bytes = 536870912
-# chain_max_generations = 4
-# writer_stop_timeout = "60s"
-
-# ADR-049 C1: an install stops every Nucleus job (but the supervisor's)
-# before its snapshots and starts them after the binary moved; it waits up to
-# `wait_timeout` until no other process of target/release/nucleus runs except
-# the recorded task workers, and when that does not happen it starts the jobs
-# again and changes nothing. A table of its own: builds older than this
-# setting ignore it, so a rollback to one of them still starts.
-# [install]
-# wait_timeout = "5m"

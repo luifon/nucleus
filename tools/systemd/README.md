@@ -48,9 +48,8 @@ launchd).
 `homelab-services` watcher: silent and exit 1 when everything passes,
 `{"context":"…"}` and exit 0 when something fails.
 
-The ADR-043 update window manages the installed `nucleus-*` user units that
-have a template here (`[generations] service_check = ["tools/systemd/check.sh",
-"--since", "{since}"]` on Linux).
+`tools/build.sh` runs `check.sh` after an install on Linux and prints its
+PASS / FAIL lines.
 
 ## Hand-written system units
 

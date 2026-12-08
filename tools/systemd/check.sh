@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Check the Nucleus services on a Linux machine (ADR-047): the counterpart
-# of tools/launchd/check.sh, and the homelab's service check for the update
-# window ([generations] service_check) and the heartbeat (ADR-026).
+# of tools/launchd/check.sh. tools/build.sh runs it after an install, and the
+# heartbeat (ADR-026) uses it.
 #
 # Checked:
 #   - every installed Nucleus user unit generated from tools/jobs.toml: a
@@ -23,8 +23,8 @@
 # --alert: prints nothing and exits 1 when everything passes; when something
 # fails, prints {"context":"<the FAIL lines>"} and exits 0.
 #
-# --since EPOCH is accepted (and ignored) so the same argument list works as
-# the launchd check's in [generations] service_check.
+# --since EPOCH is accepted (and ignored) so tools/build.sh passes the same
+# argument as to the launchd check.
 #
 # Environment: SYSTEMCTL, LOGINCTL, XDG_CONFIG_HOME, NUCLEUS_USER_RUNTIME_BASE
 # (fakes in the tests).

@@ -448,7 +448,7 @@ pub const OVER_PROBE_INTERVAL_MINUTES: u64 = 60;
 pub async fn probe_if_due(root: &Path, cfg: &GuardConfig, interval_minutes: u64, probe: &dyn UsageProbe, now: DateTime<Utc>) -> anyhow::Result<ProbeRun> {
     // Serialize the first open/migration too: two cold probes must not
     // race SQLite's initial journal/schema setup before taking this lock.
-    crate::restore_gate::admit(root)?;
+    crate::legacy_state::refuse_legacy_move(root)?;
     std::fs::create_dir_all(root.join("memory"))?;
     let lock_path = root.join(PROBE_LOCK);
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;

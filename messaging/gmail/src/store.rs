@@ -52,7 +52,7 @@ pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migr
     ),
 }];
 
-/// This database and its migrations (ADR-043).
+/// This database and its migrations (ADR-020).
 pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: "memory/gmail.db", migrations: MIGRATIONS };
 
 pub async fn read_watermark(pool: &SqlitePool) -> Result<Option<DateTime<Utc>>> {

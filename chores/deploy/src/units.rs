@@ -70,11 +70,6 @@ pub struct Job {
     pub systemd: bool,
     #[serde(default)]
     pub systemd_service: Vec<String>,
-    /// launchd: a process the job leaves running is not killed when the
-    /// job ends (`AbandonProcessGroup`; F-L, the window supervisor the
-    /// generations-supervisor job starts in the background).
-    #[serde(default)]
-    pub launchd_abandon_process_group: bool,
     /// systemd calendar timers only: run a missed slot after boot
     /// (`Persistent=`). False for a job that must never run at start
     /// (review L11: the bots' daily recycle).
@@ -306,9 +301,6 @@ pub fn plist(j: &Job) -> Result<String> {
     }
     if let Some(t) = j.throttle {
         s.push_str(&format!("    <key>ThrottleInterval</key>\n    <integer>{t}</integer>\n"));
-    }
-    if j.launchd_abandon_process_group {
-        s.push_str("    <key>AbandonProcessGroup</key>\n    <true/>\n");
     }
     let log = xml(&j.log_path());
     s.push_str(&format!("    <key>StandardOutPath</key>\n    <string>{log}</string>\n"));

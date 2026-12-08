@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { openGatedDb } from "./restore_gate.js";
+import { openCheckedDb } from "./legacy_state.js";
 import { normalizeSenderId } from "./config.js";
 
 /** How an operator message was written. */
@@ -167,7 +167,7 @@ export class WorkStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = openGatedDb(dbPath);
+    this.db = openCheckedDb(dbPath);
     this.db.exec(`PRAGMA busy_timeout = 5000;`);
     // Preserve rows from databases created before the inbound table was renamed.
     const exists = (name: string) =>

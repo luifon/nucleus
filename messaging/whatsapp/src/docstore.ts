@@ -15,7 +15,7 @@
 // never hands file contents to a model. Sessions get metadata + paths.
 
 import { DatabaseSync } from "node:sqlite";
-import { openGatedDb } from "./restore_gate.js";
+import { openCheckedDb } from "./legacy_state.js";
 import { addColumnsIfMissing } from "./db.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -159,7 +159,7 @@ export class DocStore {
     fs.mkdirSync(opts.documentsDir, { recursive: true });
     this.documentsDir = opts.documentsDir;
     this.onManifestChange = opts.onManifestChange;
-    this.db = openGatedDb(opts.dbPath);
+    this.db = openCheckedDb(opts.dbPath);
     this.db.exec(`PRAGMA busy_timeout = 5000;`);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS documents (

@@ -93,11 +93,27 @@ EOF
 
   cat > "$b/plutil" <<'EOF'
 #!/usr/bin/env bash
-# The generated fixtures are XML plists with at most one StartInterval.
-[ "$#" -eq 6 ] && [ "$1 $2 $3 $4 $5" = "-extract StartInterval raw -o -" ] || exit 2
-interval="$(sed -n 's|.*<key>StartInterval</key><integer>\([0-9][0-9]*\)</integer>.*|\1|p' "$6")"
-[ -n "$interval" ] || exit 1
-printf '%s\n' "$interval"
+# The generated fixtures are XML plists with one key per line: StartInterval,
+# KeepAlive and ProgramArguments (first element) can be extracted.
+[ "$#" -eq 6 ] && [ "$1 $3 $4 $5" = "-extract raw -o -" ] || exit 2
+case "$2" in
+  StartInterval) value="$(sed -n 's|.*<key>StartInterval</key><integer>\([0-9][0-9]*\)</integer>.*|\1|p' "$6")" ;;
+  KeepAlive) grep -q '<key>KeepAlive</key><true/>' "$6" && value=true || value="" ;;
+  ProgramArguments.0) value="$(sed -n 's|.*<key>ProgramArguments</key><array><string>\([^<]*\)</string>.*|\1|p' "$6")" ;;
+  *) exit 2 ;;
+esac
+[ -n "$value" ] || exit 1
+printf '%s\n' "$value"
+EOF
+
+  cat > "$b/pgrep" <<'EOF'
+#!/usr/bin/env bash
+# Fake pgrep: FAKE_PGREP_<name> is the process list for `pgrep -lx <name>`.
+echo "pgrep $*" >> "$FAKE_LOG/pgrep.log"
+name=""; for a in "$@"; do name="$a"; done
+var="FAKE_PGREP_$name"
+[ -n "${!var:-}" ] || exit 1
+printf '%s\n' "${!var}"
 EOF
 
   cat > "$b/uname" <<'EOF'
@@ -150,27 +166,36 @@ for a in "$@"; do [ "$prev" = --target-dir ] && tdir="$a"; prev="$a"; done
 mkdir -p "$tdir/install-build/deps" "$tdir/release/deps" "$tdir/release/build" \
   "$tdir/release/.fingerprint" "$tdir/release/incremental"
 touch "$tdir/release/nucleus.d" "$tdir/release/.cargo-lock"
-# The fake build is a script that answers `generations install` the way the
-# real one moves the build into place (ADR-043): copy to a temporary file in
-# target/release/, rename over target/release/nucleus.
-#   FAKE_GEN_INSTALL_EXIT=1   the install refuses the build
-#   FAKE_GEN_INSTALL_NOOP=1   the install succeeds and leaves the old binary
+# The fake build is a script that answers the `stores` commands build.sh
+# runs (logged to nucleus.log with the path it ran from):
+#   FAKE_PENDING="memory/a.db 1 -> 2,memory/b.db 0 -> 3"  what `stores pending` prints
+#   FAKE_PENDING_EXIT=1   `stores pending` refuses a database
+#   FAKE_COPY_EXIT=1      `stores copy` fails
+#   FAKE_MIGRATE_EXIT=1   `stores migrate` fails
 cat > "$tdir/install-build/deps/nucleus-0123" <<SCRIPT
 #!/bin/sh
 # binary built at $$ $RANDOM
-if [ "\$1" = generations ] && [ "\$2" = install ]; then
-  echo "nucleus \$*" >> "\$FAKE_LOG/generations.log"
-  [ "\${FAKE_GEN_INSTALL_EXIT:-0}" = 0 ] || { echo "install refused" >&2; exit 1; }
-  [ "\${FAKE_GEN_INSTALL_NOOP:-0}" = 1 ] && exit 0
-  bin=""; root=""; prev=""
-  for a in "\$@"; do
-    [ "\$prev" = --binary ] && bin="\$a"
-    [ "\$prev" = --root ] && root="\$a"
-    prev="\$a"
-  done
-  cp "\$bin" "\$root/target/release/.nucleus.gen.\$\$" && mv -f "\$root/target/release/.nucleus.gen.\$\$" "\$root/target/release/nucleus"
-  exit \$?
-fi
+echo "\$0 \$*" >> "\$FAKE_LOG/nucleus.log"
+[ "\$1" = stores ] || exit 0
+case "\$2" in
+  pending)
+    [ "\${FAKE_PENDING_EXIT:-0}" = 0 ] || { echo "memory/a.db holds migration version(s) [9] that this build does not know" >&2; exit 1; }
+    [ -z "\${FAKE_PENDING:-}" ] || printf "%s\n" "\$FAKE_PENDING" | tr , "\n"
+    ;;
+  copy)
+    [ "\${FAKE_COPY_EXIT:-0}" = 0 ] || { echo "copy failed" >&2; exit 1; }
+    to=""; prev=""
+    for a in "\$@"; do [ "\$prev" = --to ] && to="\$a"; prev="\$a"; done
+    mkdir -p "\$to"
+    printf "%s\n" "\$FAKE_PENDING" | tr , "\n" | while read -r db rest; do
+      echo "copy of \$db" > "\$to/\$(basename "\$db")"
+      echo "copied \$db -> \$to/\$(basename "\$db")"
+    done
+    ;;
+  migrate)
+    [ "\${FAKE_MIGRATE_EXIT:-0}" = 0 ] || { echo "memory/a.db 1 -> ? error: failed" ; exit 1; }
+    ;;
+esac
 exit 0
 SCRIPT
 chmod 755 "$tdir/install-build/deps/nucleus-0123"
@@ -192,16 +217,20 @@ EOF
 
 # --- jobs --------------------------------------------------------------------
 
-# add_job <service> [start_interval]   installs a plist and marks the job loaded
+# add_job <service> [start_interval] [keep_alive] [checkout]
+#   installs a plist that runs <checkout>/target/release/nucleus (default: the
+#   sandbox repo) and marks the job loaded; keep_alive=1 adds KeepAlive.
 add_job() {
-  local service="$1" interval="${2:-}" label="$PREFIX.$1"
+  local service="$1" interval="${2:-}" keep="${3:-}" checkout="${4:-$REPO}" label="$PREFIX.$1"
   local plist="$FAKE_HOME/Library/LaunchAgents/$label.plist"
   {
     echo '<?xml version="1.0" encoding="UTF-8"?>'
     echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
     echo '<plist version="1.0"><dict>'
     echo "<key>Label</key><string>$label</string>"
+    echo "<key>ProgramArguments</key><array><string>$checkout/target/release/nucleus</string><string>$service</string></array>"
     [ -n "$interval" ] && echo "<key>StartInterval</key><integer>$interval</integer>"
+    [ -n "$keep" ] && echo "<key>KeepAlive</key><true/>"
     echo '</dict></plist>'
   } > "$plist"
   touch "$REPO/tools/launchd/$service.plist.example"
@@ -220,7 +249,7 @@ job_set() {
 
 assert_sandboxed() {
   local script="$1" tool path
-  for tool in launchctl codesign security cargo uname plutil; do
+  for tool in launchctl codesign security cargo uname plutil pgrep; do
     path="$(PATH="$SANDBOX/bin:/usr/bin:/bin:/usr/sbin:/sbin" command -v "$tool")"
     case "$path" in
       "$SANDBOX"/*) ;;
@@ -251,9 +280,13 @@ run_script() {
     FAKE_CODESIGN_VERIFY_FAIL="${FAKE_CODESIGN_VERIFY_FAIL:-0}" \
     FAKE_SECURITY_NO_IDENTITY="${FAKE_SECURITY_NO_IDENTITY:-0}" \
     FAKE_CARGO_EXIT="${FAKE_CARGO_EXIT:-0}" \
-    FAKE_GEN_INSTALL_EXIT="${FAKE_GEN_INSTALL_EXIT:-0}" \
     FAKE_UNAME="${FAKE_UNAME:-Darwin}" \
-    FAKE_GEN_INSTALL_NOOP="${FAKE_GEN_INSTALL_NOOP:-0}" \
+    FAKE_PENDING="${FAKE_PENDING:-}" \
+    FAKE_PENDING_EXIT="${FAKE_PENDING_EXIT:-0}" \
+    FAKE_COPY_EXIT="${FAKE_COPY_EXIT:-0}" \
+    FAKE_MIGRATE_EXIT="${FAKE_MIGRATE_EXIT:-0}" \
+    FAKE_PGREP_cargo="${FAKE_PGREP_cargo:-}" \
+    FAKE_PGREP_rustc="${FAKE_PGREP_rustc:-}" \
     bash "$script" "$@" 2>&1)"
   RC=$?
 }

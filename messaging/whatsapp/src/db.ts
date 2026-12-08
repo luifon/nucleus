@@ -1,6 +1,6 @@
 // Uses node:sqlite (Node 22.5+, stable in Node 24). No native build needed.
 import { DatabaseSync } from "node:sqlite";
-import { openGatedDb } from "./restore_gate.js";
+import { openCheckedDb } from "./legacy_state.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -53,7 +53,7 @@ export class ChatSessionStore {
 
   constructor(dbPath: string) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    this.db = openGatedDb(dbPath);
+    this.db = openCheckedDb(dbPath);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS chat_sessions (
         chat_id TEXT PRIMARY KEY,
@@ -524,7 +524,7 @@ export class PendingStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = openGatedDb(dbPath);
+    this.db = openCheckedDb(dbPath);
   }
 
   insert(input: {
@@ -663,7 +663,7 @@ export class OutboundQueueStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = openGatedDb(dbPath);
+    this.db = openCheckedDb(dbPath);
   }
 
   /** End this owner connection when its runtime is stopped. */
@@ -1030,7 +1030,7 @@ export class PendingPlansStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = openGatedDb(dbPath);
+    this.db = openCheckedDb(dbPath);
   }
 
   insert(input: {

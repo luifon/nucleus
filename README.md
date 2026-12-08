@@ -153,10 +153,16 @@ identity — so build through `tools/build.sh`, never bare `cargo build
 ./tools/codesign/create-identity.sh   # once per machine: self-signed identity
 ./tools/build.sh                      # build + sign + verify + install + launchd job check
 ./tools/build.sh --no-job-check       # same, without the launchd job check
+./tools/build.sh --dry-run            # build, then print what an install would do
 # The first build shows a keychain dialog. Click "Always Allow", not "Allow".
-# build.sh builds into target/install-build/, signs a copy and moves it over
-# target/release/nucleus; target/release/ then holds only that binary. After
-# the install it runs tools/launchd/check.sh (see tools/launchd/README.md).
+# build.sh refuses while another cargo build runs, builds into
+# target/install-build/ and signs a copy. Before the install it copies every
+# database the new build migrates into memory/backups/pre-install-<date>/
+# (the last 5 sets are kept), then moves the copy over target/release/nucleus,
+# migrates, restarts the resident jobs of this checkout and runs
+# tools/launchd/check.sh (see tools/launchd/README.md). When a check fails it
+# prints the commands that go back to the previous commit with the copies;
+# it never goes back by itself.
 # Then grant Full Disk Access to target/release/nucleus in
 # System Settings → Privacy & Security → Full Disk Access.
 (cd messaging/whatsapp && npm install)
@@ -495,7 +501,7 @@ nucleus/
 - `docs/ADR-040-operator-approvals.md` — withdrawn operator approvals
 - `docs/ADR-041-delete-guard-and-write-sandbox.md` — the global delete guard lists targets and issues a single-use token
 - `docs/ADR-042-agent-profiles-and-engineers.md` records the withdrawal of agent profiles.
-- `docs/ADR-043-update-generations-and-rollback.md` — build generations, database snapshots before schema changes, a 30-minute check window run by a supervisor from the previous build that reports failed checks, and manual rollback from the operator's terminal (`nucleus generations`, `nucleus rollback`)
+- `docs/ADR-043-update-generations-and-rollback.md` — update generations, snapshots, check window and rollback (removed, ADR-052 sixth round; `tools/build.sh` copies the databases a build changes instead)
 - `docs/ADR-044-checked-session-output.md` — withdrawn checked session output
 - `docs/ADR-045-browser-logins-through-the-secret-store.md` — browser logins through a memory-only broker and its dashboard page (removed in ADR-052's fifth round); the credential cleanup scan (`nucleus secrets`) stays
 - `docs/ADR-046-what-needs-you.md` — one code-built list of everything waiting on the operator, on the dashboard (`/needs-you`) and in a daily WhatsApp message sent only when the list has items (`nucleus needs-you`)
@@ -589,9 +595,9 @@ tail -f memory/backup.log
 ./target/release/nucleus needs-you list
 ./target/release/nucleus delete-guard check --cwd . --session test -- rm -r build
 
-# Update generations and check scheduled job templates
-./target/release/nucleus generations status             # keep / rollback-now during a check window
+# Check scheduled job templates and the databases a build changes
 ./target/release/nucleus deploy units check             # templates equal tools/jobs.toml
+./target/install-build/nucleus stores pending           # databases this build would migrate
 ./target/release/nucleus vault-sync stignore --print     # inspect Syncthing credential exclusions
 
 # One-shot WhatsApp send (uses the paired session)

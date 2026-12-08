@@ -3,10 +3,6 @@
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-/// The generations folder below the root (ADR-043's default `[generations]
-/// dir`).
-pub const GENERATIONS_DIR: &str = "generations";
-
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -33,14 +29,13 @@ pub fn status_line_command(program: &Path, root: &Path) -> String {
     )
 }
 
-/// The file-tool deny rules for the program's folder and the generations
-/// folder (`//` = an absolute path in Claude Code's permission rules).
-pub fn deny_rules(program: &Path, root: &Path) -> Vec<String> {
+/// The file-tool deny rules for the program's folder (`//` = an absolute
+/// path in Claude Code's permission rules).
+pub fn deny_rules(program: &Path, _root: &Path) -> Vec<String> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = program.parent() {
         dirs.push(d.to_path_buf());
     }
-    dirs.push(root.join(GENERATIONS_DIR));
     let mut out = Vec::new();
     for d in dirs {
         let d = d.to_string_lossy().trim_start_matches('/').to_string();

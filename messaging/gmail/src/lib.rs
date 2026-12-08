@@ -19,7 +19,7 @@ mod store;
 mod metabolize;
 mod cli;
 
-/// gmail.db and its migrations (ADR-043).
+/// gmail.db and its migrations (ADR-020).
 pub use store::{SCHEMA, open as open_store};
 
 /// Entry point for the `nucleus gmail-metabolism` subcommand. `args` is the

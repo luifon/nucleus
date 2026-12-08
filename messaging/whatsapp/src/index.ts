@@ -23,7 +23,7 @@ import fs from "node:fs";
 import { loadConfig, normalizeSenderId, type Config } from "./config.js";
 import { DAILY_COMPACTION_BUDGET_MS, waitForDailyCompaction } from "./compaction_lock.js";
 import { ChatEngine } from "./chat_engine.js";
-import { exitWhileGateClosed } from "./restore_gate.js";
+import { exitOnLegacyState } from "./legacy_state.js";
 import { enterInstance } from "./instance.js";
 
 // ADR-049 S2: the self-check's evidence that the connection is up.
@@ -335,9 +335,9 @@ async function main() {
   // from the roots it was started in (instance.ts).
   const instance = enterInstance("bot", path.resolve(import.meta.dirname, "..", "..", ".."));
   const workspaceRoot = instance.root;
-  // ADR-043/047: no start while a restore holds the databases or after the
-  // control plane moved to another machine.
-  exitWhileGateClosed(workspaceRoot, "bot");
+  // ADR-047/049: no start while state of a removed deployment mode is
+  // present (legacy_state.ts).
+  exitOnLegacyState(workspaceRoot, "bot");
   const config = loadConfig(workspaceRoot, discover);
   const botOwner=tryDeviceGuard(workspaceRoot,"bot");
   if(!botOwner)throw Error("this node's WhatsApp bot is already running");

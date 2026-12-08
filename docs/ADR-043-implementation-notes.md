@@ -1,5 +1,9 @@
 # ADR-043 implementation notes — update generations, snapshots and rollback
 
+**Withdrawn 2026-12-07 (ADR-052, sixth round).** The code these notes
+describe was removed; see the status note in
+[ADR-043](ADR-043-update-generations-and-rollback.md).
+
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard

@@ -47,12 +47,8 @@ Operator tools:
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
   sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
 
-Updates (ADR-043):
-  generations <sub>     kept builds and the check window (install|supervise|status|keep|rollback-now)
-  rollback              install the previous generation again
-  self-test             check this build without writing to the databases
-  schema-versions       the migration versions of every database, as JSON
-  stores migrate        open and migrate the workspace databases
+Install (tools/build.sh):
+  stores <sub>          the workspace databases (migrate|pending|copy)
   --version             print the version
 
 Every command accepts --help.
@@ -77,9 +73,9 @@ fn main() -> Result<()> {
 }
 
 async fn run_main() -> Result<()> {
-    // ADR-043 (review r3 L1): every store migrates only its registered
-    // schema, so a database missing from the registry fails at its first
-    // open instead of running without update snapshots.
+    // Review r3 L1: every store migrates only its registered schema, so a
+    // database missing from the registry fails at its first open instead
+    // of being left out of the install's copies (`nucleus stores pending`).
     nucleus_core::migrate::install_registry(schemas::ALL);
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.len() < 2 {
@@ -92,14 +88,7 @@ async fn run_main() -> Result<()> {
     if name == "stores" {
         return stores::run(argv).await;
     }
-    // This recovery command verifies and uses the private checkpoint before
-    // consulting the installed tree, which may have an unreadable config.
-    if name == "generations" && argv.get(1).is_some_and(|arg| arg == "return-previous") {
-        return generations::run(argv).await;
-    }
-
-    // Read by the install and by every check round of the window (ADR-043):
-    // no tracing setup, no settings, no I/O.
+    // No tracing setup, no settings, no I/O.
     if matches!(name.as_str(), "--version" | "-V" | "version") {
         println!("nucleus {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -119,21 +108,10 @@ async fn run_main() -> Result<()> {
         });
     }
 
-    // ADR-043 §4: while a rollback restores database snapshots, no command
-    // that can write to them runs (the rollback and the checks still do).
-
-    let roots = nucleus_core::restore_gate::roots_of_this_process();
-    if let Err(e) = nucleus_core::restore_gate::check(&name, &roots) {
-        // ADR-049 C1 fix round M2: a task worker refused by the install
-        // gate records it, so the sweep marks its task as stopped by an
-        // install and the run starts its step again.
-        if name == "tasks" && argv.get(1).is_some_and(|a| a == "run") && nucleus_core::tasks::stopped_by_install(&e) {
-            if let Some(id) = argv.get(2).map(|a| a.to_string_lossy().into_owned()) {
-                for root in &roots {
-                    nucleus_core::tasks::note_stopped_by_install(root, &id);
-                }
-            }
-        }
+    // State left by a removed deployment mode refuses every command
+    // (`nucleus_core::legacy_state`).
+    let roots = nucleus_core::legacy_state::roots_of_this_process();
+    if let Err(e) = nucleus_core::legacy_state::check(&roots) {
         // ADR-049 C4: a refused status line command still prints a status
         // line.
         if status_line {
@@ -165,10 +143,6 @@ async fn run_main() -> Result<()> {
             | "session-send"
             | "session-search"
             | "operator-auth"
-            | "generations"
-            | "rollback"
-            | "self-test"
-            | "schema-versions"
             | "secrets"
             | "sandbox"
             | "deploy"
@@ -205,13 +179,6 @@ async fn run_main() -> Result<()> {
         "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "operator-auth" => nucleus_core::cmd::operator_auth::run(sub).await,
-        "generations" => generations::run(sub).await,
-        "rollback" => generations::run_rollback(sub).await,
-        "self-test" => generations::run_self_test(sub, schemas::ALL).await,
-        "schema-versions" => {
-            no_args(&name, &sub, "print the migration versions of every database as JSON")?;
-            generations::print_schema_versions(schemas::ALL)
-        }
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
         "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
         "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,

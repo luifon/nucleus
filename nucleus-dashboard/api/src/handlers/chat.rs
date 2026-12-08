@@ -248,7 +248,7 @@ pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
     },
 ];
 
-/// This database and its migrations (ADR-043).
+/// This database and its migrations (ADR-020).
 pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: "memory/chat.db", migrations: MIGRATIONS };
 
 pub async fn ensure_schema(pool: &SqlitePool) -> Result<()> {

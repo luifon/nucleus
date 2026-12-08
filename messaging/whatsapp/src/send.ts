@@ -19,7 +19,7 @@ import { reserveDevice } from "./device_guard.js";
 import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
-import { exitWhileGateClosed } from "./restore_gate.js";
+import { exitOnLegacyState } from "./legacy_state.js";
 import { enterInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import { ChatSessionStore } from "./db.js";
@@ -64,7 +64,7 @@ async function main() {
   // Direct sends are for the operator's own terminal only (ADR-033).
   refuseUnlessAllowed("send", "send", config.dbPath);
 
-  exitWhileGateClosed(workspaceRoot, "send");
+  exitOnLegacyState(workspaceRoot, "send");
   // ADR-049 §6 step 2: file is the default; S14 allows one confirmed group.
   // Package S3, decision D-S9.3: only on the primary, only with the bot
   // stopped, and within the send gate's permit.

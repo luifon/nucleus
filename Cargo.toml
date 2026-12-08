@@ -7,7 +7,6 @@ members = [
     "chores/distiller",
     "chores/vault-check",
     "chores/backup",
-    "chores/generations",
     "chores/deploy",
     "nucleus-dashboard/api",
     "nucleus",

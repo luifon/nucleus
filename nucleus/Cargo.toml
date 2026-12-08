@@ -16,7 +16,6 @@ distiller = { path = "../chores/distiller" }
 vault-check = { path = "../chores/vault-check" }
 backup = { path = "../chores/backup" }
 delete-guard = { path = "../tools/hooks/delete-guard" }
-generations = { path = "../chores/generations" }
 deploy = { path = "../chores/deploy" }
 gmail = { path = "../messaging/gmail" }
 news-fetcher = { path = "../news/fetcher" }
@@ -25,6 +24,9 @@ tokio = { workspace = true }
 anyhow = { workspace = true }
 dotenvy = { workspace = true }
 sqlx = { workspace = true }
+# `nucleus stores pending|copy`: the ledger read and the VACUUM INTO copies.
+# Same version as chores/backup: one libsqlite3-sys in the workspace.
+rusqlite = "0.32"
 
 [dev-dependencies]
 nucleus-core = { workspace = true, features = ["test-soft"] }

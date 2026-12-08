@@ -8,7 +8,7 @@ import { reserveDevice } from "./device_guard.js";
 import * as wa from "./wa_socket.js";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
-import { exitWhileGateClosed } from "./restore_gate.js";
+import { exitOnLegacyState } from "./legacy_state.js";
 import { enterInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import path from "node:path";
@@ -30,7 +30,7 @@ async function main() {
   const instance = enterInstance("check", path.resolve(import.meta.dirname, "..", "..", ".."));
   const workspaceRoot = instance.root;
   // The login state belongs to the live control plane (ADR-047 review M1).
-  exitWhileGateClosed(workspaceRoot, "check");
+  exitOnLegacyState(workspaceRoot, "check");
   // ADR-049 §6 step 2: a test instance opens no WhatsApp connection.
   // Package S3, decision D-S9.3: only on the primary, only with the bot
   // stopped, and within the send gate's permit.

@@ -59,7 +59,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     },
 ];
 
-/// This database and its migrations (ADR-043).
+/// This database and its migrations (ADR-020).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 /// This machine's own watermarks (review r4 L3): never moved.
@@ -80,7 +80,7 @@ pub const MACHINE_MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::M
     ),
 }];
 
-/// `machine_state.db` and its migrations (ADR-043).
+/// `machine_state.db` and its migrations (ADR-020).
 pub const MACHINE_SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: MACHINE_DB_PATH, migrations: MACHINE_MIGRATIONS };
 
 /// The database a watermark key lives in.

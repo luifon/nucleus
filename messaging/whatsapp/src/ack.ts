@@ -20,7 +20,7 @@ import { loadConfig } from "./config.js";
 import { refuseUnlessAllowed } from "./caller_guard.js";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
 import { formatReply } from "./format.js";
-import { exitWhileGateClosed } from "./restore_gate.js";
+import { exitOnLegacyState } from "./legacy_state.js";
 import { enqueueRefusal } from "./target_policy.js";
 
 
@@ -36,7 +36,7 @@ async function main(): Promise<void> {
   const instance = enterInstance("ack", path.resolve(import.meta.dirname, "..", "..", ".."));
   const workspaceRoot = instance.root;
   // A fenced or restoring workspace takes no row (ADR-047 review M1).
-  exitWhileGateClosed(workspaceRoot, "ack");
+  exitOnLegacyState(workspaceRoot, "ack");
   // loadConfig loads .env into process.env as a side effect AND resolves
   // the persona (ADR-009) — must happen before reading the display name,
   // otherwise the fallback fires whenever this script is invoked from a

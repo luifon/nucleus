@@ -46,7 +46,7 @@ fn the_old_manual_move_is_gone_from_the_code() {
         let text = nucleus_core::source_scan::production(&std::fs::read_to_string(&file).unwrap())
             .unwrap();
         for old in banned {
-            if old == "NUCLEUS_MACHINE_ROLE" && file.ends_with("core/src/restore_gate.rs") {
+            if old == "NUCLEUS_MACHINE_ROLE" && file.ends_with("core/src/legacy_state.rs") {
                 assert!(text.contains("LegacyMachineRole") && text.contains("no longer used"));
                 assert_eq!(
                     text.matches(old).count(),
@@ -64,7 +64,7 @@ fn the_old_manual_move_is_gone_from_the_code() {
         root.join("nucleus.toml.example"),
         root.join(".env.example"),
         root.join("README.md"),
-        root.join("messaging/whatsapp/src/restore_gate.ts"),
+        root.join("messaging/whatsapp/src/legacy_state.ts"),
     ];
     for dir in [
         "tools/deploy",
@@ -86,7 +86,7 @@ fn the_old_manual_move_is_gone_from_the_code() {
         scripts.extend(files(&root.join(dir)).into_iter().filter(|p| {
             let name = p.file_name().unwrap().to_string_lossy();
             !name.contains(".test.")
-                && !p.ends_with("restore_gate.ts")
+                && !p.ends_with("legacy_state.ts")
                 && p.extension()
                     .is_some_and(|x| x == "ts" || x == "tsx" || x == "js")
         }));
@@ -98,13 +98,13 @@ fn the_old_manual_move_is_gone_from_the_code() {
                 && [
                     "tools/launchd/install.sh",
                     "tools/systemd/install.sh",
-                    "messaging/whatsapp/src/restore_gate.ts",
+                    "messaging/whatsapp/src/legacy_state.ts",
                 ]
                 .iter()
                 .any(|p| file.ends_with(p))
             {
                 assert!(text.contains("LegacyMachineRole") && text.contains("no longer used"));
-                let allowed = if file.ends_with("restore_gate.ts") {
+                let allowed = if file.ends_with("legacy_state.ts") {
                     3
                 } else {
                     2
@@ -120,7 +120,7 @@ fn the_old_manual_move_is_gone_from_the_code() {
             assert!(!text.contains(old), "{} still names {old}", file.display());
         }
     }
-    let gate = std::fs::read_to_string(root.join("core/src/restore_gate.rs")).unwrap();
+    let gate = std::fs::read_to_string(root.join("core/src/legacy_state.rs")).unwrap();
     for old in [
         "pub const FENCE_PATH:",
         "pub const ELSEWHERE_PATH:",
@@ -139,7 +139,7 @@ fn the_old_manual_move_is_gone_from_the_code() {
     ] {
         assert!(
             !gate.contains(old),
-            "restore gate recovered removed API {old}"
+            "legacy state module recovered removed API {old}"
         );
     }
     let units = std::fs::read_to_string(root.join("chores/deploy/src/units.rs")).unwrap();

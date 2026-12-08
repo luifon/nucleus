@@ -21,7 +21,7 @@
 // forensics).
 
 import { DatabaseSync } from "node:sqlite";
-import { openGatedDb } from "./restore_gate.js";
+import { openCheckedDb } from "./legacy_state.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -98,7 +98,7 @@ export class JobStore {
 
   constructor(opts: { dbPath: string }) {
     fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true });
-    this.db = openGatedDb(opts.dbPath);
+    this.db = openCheckedDb(opts.dbPath);
     this.db.exec(`PRAGMA busy_timeout = 5000;`);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS jobs (

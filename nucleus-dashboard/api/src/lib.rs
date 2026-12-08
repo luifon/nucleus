@@ -16,7 +16,7 @@ pub mod route_policy;
 /// The Content-Security-Policy of every local page file (ADR-053).
 pub use handlers::local_pages::CSP as LOCAL_PAGE_CSP;
 
-/// chat.db and its migrations (ADR-043).
+/// chat.db and its migrations (ADR-020).
 pub use handlers::chat::SCHEMA as CHAT_SCHEMA;
 
 pub async fn open_chat_store(root: &std::path::Path) -> Result<sqlx::SqlitePool> {
