@@ -691,6 +691,36 @@ delete `broker_socket`, `key_id_reference` and `key_reference` from
 `systemctl daemon-reload`, then run the job once by hand
 (`systemctl start nucleus-backup-offsite.service`).
 
+### Remove round 6 jobs and settings (2026-12-07)
+
+The update generations, the news fetcher and page, and the session index
+were removed (ADR-052, sixth round).
+
+- Before the install, unload and remove the `generations-supervisor` job
+  (`./tools/launchd/install.sh --dry-run --remove-job generations-supervisor`
+  first; on Linux `systemctl --user disable --now
+  nucleus-generations-supervisor.timer nucleus-generations-supervisor.service`
+  and delete both unit files) and the `news-fetcher` job the same way.
+- Install with the new `./tools/build.sh` (`--dry-run` first shows the
+  databases it copies, the jobs it restarts and the generations files it
+  no longer uses). It refuses only while a generations restore or
+  transaction was left unfinished (`memory/restore-in-progress.json` or
+  `txn.json` in the generations folder).
+- In `nucleus.toml`, delete `[generations]`, `[install]`, `[news]` and
+  `[session_search]`; each loads with one warning until it is removed.
+- Files no longer used, which the install lists: the generations folder
+  (`generations/` or the one named in `memory/generations-location`),
+  `memory/generations-location`, `memory/generations.lock`,
+  `memory/generations-supervisor.{lock,log,progress}`,
+  `memory/writers.lock`, `memory/writers.d/`,
+  `memory/authorization-epoch.{json,lock}`. Remove them by hand after the
+  new build runs well. `memory/news.db`, `memory/news-fetcher.log` and
+  `memory/session_index.db` stay on disk; no code writes them
+  (`session_index.db` is still read for usage labels).
+- The notch widget's news feed folder is no longer written.
+  `tools/syncthing/setup.sh` (vault sync) still creates the news feed
+  folder.
+
 ### Remove installed ADR-040 hooks
 
 Run these commands to remove the approvals hooks.

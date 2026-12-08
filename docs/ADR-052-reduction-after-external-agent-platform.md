@@ -1,8 +1,8 @@
 # ADR-052 — Reduction of Nucleus after the move to an external agent platform
 
-Date: 2026-12-06 (third, fourth and fifth rounds added 2026-12-07)
-Status: accepted. Decision 1, round 2, the third, fourth and fifth rounds
-are done on the branch that contains this ADR. Decision 3 is a plan
+Date: 2026-12-06 (third to sixth rounds added 2026-12-07)
+Status: accepted. Decision 1, round 2 and the third to sixth rounds are
+done on the branch that contains this ADR. Decision 3 is a plan
 for later rounds.
 
 ## Context
@@ -102,9 +102,8 @@ when the list has at least one item. The list title shown to the operator is
 - **Credential scanner and commit guard (`tools/check-secrets.sh`,
   `docs/SECRETS.md`)** — the repository is public, and these checks keep
   identifiers and secrets out of commits.
-- **Generations with manual rollback (ADR-043)** — kept builds and database
-  snapshots, with rollback started only from the operator's terminal after a
-  typed confirmation. They allow a return to a working build.
+- **Generations with manual rollback (ADR-043)** — kept in the first round;
+  removed in the sixth round (below).
 - **Store migrations (ADR-020)** — the versioned migrations, so that old
   databases open after every change.
 - **The model check job (ADR-049 C6)** — kept in the first round; removed
@@ -116,8 +115,8 @@ when the list has at least one item. The list title shown to the operator is
 - **Backups (ADR-039)** — encrypted copies of his own data.
 - **Vault search (ADR-035)** — search over his own notes (the CLI; the
   dashboard vault page was removed in the fourth round).
-- **The dashboard and the home feeds (ADR-015, ADR-031)** — his own view of
-  his data, and the news ranking against his own profile note.
+- **The dashboard and the home feeds (ADR-015)** — his own view of his
+  data. The news ranking (ADR-031) was removed in the sixth round.
 
 ## Decision 3 — What moves to the platform in later rounds
 
@@ -333,7 +332,77 @@ in its own browser. Browser logins for sessions stay with
 `tools/playwright-auth` (ADR-022). A home server restart no longer stops
 the off-site copy until an unlock.
 
+## Sixth round (2026-12-07)
+
+On 2026-12-07 the operator decided that Nucleus, now much smaller, no
+longer needs update generations, that the news feature goes off until it is
+designed again on the external platform, and that the session index goes
+if nothing that stays needs it. Each removal is its own commit.
+
+**Update generations and rollback (ADR-043).** Removed: the generations
+crate (the install, the kept builds and their store, the check window and
+its supervisor job, the database snapshots, the self-test and
+`schema-versions`), `nucleus generations` and `nucleus rollback`, the
+restore gate and the writers lock in Rust and in the WhatsApp bot, the
+authorization epoch, `[generations]` and `[install]`, the deny rule for the
+generations folder in the settings Nucleus gives its sessions, and
+CLAUDE.md Rule 16 (now one line). The code signing in `tools/build.sh`
+stays: it exists for the Full Disk Access grant (ADR-030), not only for the
+generations. The refusals of state left by the removed machine roles and
+manual move moved out of the restore gate unchanged (`core::legacy_state`,
+`legacy_state.ts`), and the schema fence stays.
+
+`tools/build.sh` now refuses while another cargo or rustc process runs,
+builds and signs a copy, asks the new build which databases its migrations
+change (`nucleus stores pending`), and refuses when a database holds a
+version the build does not know. It copies the databases that change with
+`VACUUM INTO` (`nucleus stores copy`) into
+`memory/backups/pre-install-<date>/` with the commit of the previous build,
+keeps the last 5 sets, installs by a rename, migrates, restarts the
+resident jobs whose program is the checkout's binary, and runs the job check
+on the jobs installed from the checkout. When a step after the install
+fails, it prints the commands that stop the jobs, put the copies back, build
+the previous commit and start the jobs; nothing goes back by itself.
+`--dry-run` reports what an install would do. On a machine that still has
+the files of the generations, the script uses none of them and lists them
+for removal; it refuses only while a generations restore or transaction was
+left unfinished.
+
+**News (ADR-031).** Removed: the news fetcher crate, its job and settings,
+the dashboard news page with its API, the status glance and health check,
+and the vote and open code. The fetcher pulled a fixed list of feeds twice a
+day, ranked each item with Claude against a profile note in the vault, and
+wrote the result for the notch widget, which sent the operator's votes and
+opens back; its code last existed at commit `7743a035`. `memory/news.db`
+stays on disk; no code opens it.
+
+**Session index (ADR-023).** Removed: `core::session_index`, `nucleus
+session-search`, the distiller's index maintenance and junk-transcript
+prune, and `[session_search]`. Before the removal every caller was checked:
+the WhatsApp agent messages used only the transcript folder helper and
+usage accounting only the run-log reader, and both moved to `core::runlog`.
+Usage accounting labels sessions from its own tables and reads
+`memory/session_index.db` with its own read-only query as one label source;
+it keeps that query, so the rows of the frozen file still label older
+sessions when `usage.db` is built again. The credential scan keeps scanning
+the file. Nothing writes it.
+
+**What stays.** Vault sync (it keeps credential notes off the home server;
+removed later), the WhatsApp bot and its chat engine, the mail sweep, the
+distiller, the diary, the bot restart job, the operator's list, local
+pages, documents, usage, status, operator access, Blocked, vault search and
+the vault check, backup. `tools/syncthing/setup.sh` belongs to vault sync
+and still creates the news feed folder.
+
+**What the operator loses.** A failed install is no longer returned to the
+previous build automatically or by one command; he runs the printed
+commands. There is no news feed and no transcript search in Nucleus.
+
 ## Consequences
+
+**At install after round 6.** The README section "Remove round 6 jobs and
+settings" lists the jobs to unload, the settings to delete and the files
+that stay on disk.
 
 **At install after round 3.** The README section "Remove round 3 jobs and
 settings" lists the jobs to unload, the `.env` and `nucleus.toml` keys to
@@ -372,9 +441,10 @@ each and can be removed from the settings.
 - The commit guard still scans every commit.
 - A session can write anywhere its user account can write. The delete
   guard still lists and confirms every delete and overwrite.
-- A failed check after an install no longer rolls back by itself. The
-  operator gets a notice and decides. A rollback restores databases, so it
-  needs the operator's terminal and a typed confirmation (Rule 16).
+- A failed check after an install no longer rolls back by itself. Since the
+  sixth round there is no rollback command: `tools/build.sh` prints the
+  commands that go back to the previous commit with the database copies it
+  made before the install, and the operator runs them.
 - Service outages are reported by the external uptime monitor, not by
   Nucleus.
 
@@ -389,7 +459,9 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
+| ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. |
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
+| ADR-031 | Withdrawn 2026-12-07 (sixth round). The news fetcher and page were removed. |
 | ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
 | ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. |
@@ -397,7 +469,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-040 | Withdrawn 2026-12-05. |
 | ADR-041 | Delete guard active. Write sandbox and reminder command authorization removed 2026-12-05. |
 | ADR-042 | Withdrawn 2026-12-06. |
-| ADR-043 | Revised 2026-12-05: no automatic rollback; manual rollback from the operator's terminal only. |
+| ADR-043 | Withdrawn 2026-12-07 (sixth round). Revised 2026-12-05: no automatic rollback. |
 | ADR-044 | Withdrawn 2026-12-05. |
 | ADR-045 | Withdrawn 2026-12-07 except §5 (`nucleus secrets`). The broker, the logins dashboard and page were removed in the fifth round. |
 | ADR-046 | Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. Revised 2026-12-07: the skill suggestion, learned change and failed reminder kinds were removed; `nucleus needs-you tick` sends the digest. Revised 2026-12-07 (fifth round): the login kind was removed. |
