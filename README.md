@@ -13,8 +13,7 @@ brain is your existing Claude subscription — no separate API billing.
 | Surface | What you get |
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
-| **News pipeline** | 09:00 + 19:00 feed pull (HN, lobste.rs, Simon Willison, Pragmatic Engineer, Latent Space, Julia Evans) → freshness and duplicate filtering → Claude ranks each item against a prose profile of the reader you keep in your vault → `news.json` for the macOS notch widget. Votes (with an optional reason) and click-throughs come back through the widget's outboxes; the fetcher keeps downvoted items out of the day's brief, and the votes feed a monthly profile review. See ADR-031. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, the public news API, and the operator pages (Blocked, documents, news, diary, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, and the operator pages (Blocked, documents, diary, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 | **Blocked list** | One code-built list of what waits on the operator (off-site backup problems, session start problems; ADR-046), on the dashboard and as one daily WhatsApp message when it is not empty. Reminders were removed (ADR-052, fourth round). |
 
@@ -34,8 +33,7 @@ brain is your existing Claude subscription — no separate API billing.
                                      │ SQLite
    WhatsApp ←─┐                      │
               │  ┌───────────────────▼──────┐
-              │  │ news-fetcher (launchd 2x)│ ← claude session
-              │  │ distiller (daily)        │
+              │  │ distiller (daily)        │ ← claude session
               │  │ gmail-metabolism         │
               │  │ needs-you-tick (60s)     │
               │  └──────────────────────────┘
@@ -186,8 +184,7 @@ cloudflared service install
 ```
 
 > This exposes the whole dashboard publicly. Step 6 (Perimeter) locks the
-> operator paths down to Tailscale and keeps only the public news API on
-> the tunnel. See `tools/cloudflared/` for the path-scoped template.
+> operator paths down to Tailscale. See `tools/cloudflared/` for the path-scoped template.
 
 ### 4. Pair WhatsApp (one time)
 
@@ -246,8 +243,7 @@ tmux attach -t nucleus-whatsapp      # detach with Ctrl-b d
 
 ### 6. Perimeter — make the dashboard tailnet-private at its real hostname (ADR-011)
 
-The whole operator surface goes behind Tailscale (no public path, news
-included), while keeping `$NUCLEUS_PUBLIC_URL`'s real hostname and a valid
+The whole operator surface goes behind Tailscale (no public path), while keeping `$NUCLEUS_PUBLIC_URL`'s real hostname and a valid
 cert via Caddy. No login — tailnet membership is the access control.
 
 ```bash
@@ -322,11 +318,6 @@ disallowed_tools = ["Bash(rm *)", "Bash(sudo *)", ...]
 
 [obsidian]
 vault_path = "~/Documents/Obsidian"
-
-[news]
-profile_note = "4-Areas/Nucleus/news-profile.md"   # vault-relative; this note IS the rubric
-min_score = 0.35                     # relevance floor, not a count cap
-widget_feed_dir = "~/Library/Application Support/NotchWidget"
 
 [distiller]
 cron = "0 4 * * *"          # one consolidated daily pass (ADR-016)
@@ -447,10 +438,8 @@ nucleus/
 ├── messaging/
 │   ├── whatsapp/           WhatsApp bot (TS, Baileys, whisper.cpp)
 │   └── gmail/              gmail-metabolism — inbox triage via JARVIS persona (ADR-007)
-├── news/
-│   └── fetcher/            launchd-driven feed pull + profile ranker → widget feed (ADR-031)
 ├── nucleus-dashboard/      unified operator app (ADR-015) — axum API + React SPA;
-│                           subsumes the old dashboard/, chat/, news/api/ crates
+│                           subsumes the old dashboard/, chat/ and news/api/ crates
 ├── chores/
 │   ├── distiller/          one daily distillation pass (ADR-016; was hourly+weekly)
 ├── tools/
@@ -519,14 +508,12 @@ nucleus/
 
 # Tail any service's log
 tail -f memory/whatsapp.log
-tail -f memory/news-fetcher.log
 tail -f memory/nucleus-dashboard.log
 
 # Watch a bot think live (the tmux window claude is running in)
 tmux attach -t nucleus-whatsapp          # detach: Ctrl-b d
 tmux attach -t nucleus-chat               # Obsidian chat service
 # One-shot scheduled jobs only have a tmux session while they're running:
-tmux attach -t nucleus-news-fetcher       # if a run is in flight
 tmux attach -t nucleus-distiller          # daily distillation pass
 tmux attach -t nucleus-gmail              # gmail metabolism (was nucleus-jarvis)
 
@@ -537,12 +524,8 @@ tmux attach -t nucleus-gmail              # gmail metabolism (was nucleus-jarvis
 ./tools/launchd/install.sh --uninstall
 
 # Manually trigger a scheduled job (re-uses the launchd-configured environment)
-launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.news-fetcher
 launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.distiller       # daily pass (prunes diaries + writes memory/vault)
 launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.gmail-metabolism
-
-# Drain the notch widget's outboxes (votes + click-throughs) without a full run
-./target/release/nucleus news-fetcher --ingest
 
 # Force a stuck per-chat session to respawn fresh (next message cold-spawns,
 # but with --resume so prior turns are still there)

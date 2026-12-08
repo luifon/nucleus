@@ -1,6 +1,9 @@
 # ADR-031 — News: profile ranking and widget-only delivery
 
-**Status:** Accepted (2026-09-13) — Implemented (2026-09-13)
+**Status:** Accepted (2026-09-13) — Implemented (2026-09-13) — Withdrawn
+2026-12-07 (ADR-052, sixth round): the news fetcher, its job, its settings,
+the dashboard news page and the vote code were removed. `memory/news.db`
+stays on disk, unopened.
 
 **Builds on:**
 - [[ADR-001]] — the news pipeline as originally shipped (S2), and the

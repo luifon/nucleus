@@ -26,7 +26,6 @@ Services (run by launchd):
   gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
-  news-fetcher          feed pull + profile ranking → widget feed
   dashboard             web dashboard + API
   vault-sync <sub>      regenerate credential exclusions (stignore)
   deploy <sub>          job templates from tools/jobs.toml (units)
@@ -162,7 +161,6 @@ async fn run_main() -> Result<()> {
             no_args(&name, &sub, "run one daily diary distillation pass")?;
             distiller::run(sub).await
         }
-        "news-fetcher" => news_fetcher::run(sub).await,
         "dashboard" => {
             no_args(&name, &sub, "serve the web dashboard and its API")?;
             nucleus_dashboard::run(sub).await

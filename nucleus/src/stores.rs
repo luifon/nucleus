@@ -287,7 +287,6 @@ async fn migrate(root: &Path) -> Result<()> {
         gmail::SCHEMA,
         gmail::open_store(&root.join(gmail::SCHEMA.db))
     );
-    store!(news_fetcher::store::SCHEMA, news_fetcher::open_store(root));
     store!(
         nucleus_dashboard::CHAT_SCHEMA,
         nucleus_dashboard::open_chat_store(root)
@@ -429,11 +428,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir(root.join("memory")).unwrap();
-        for db in ["memory/intake.db", "memory/work.db"] {
+        for db in ["memory/intake.db", "memory/work.db", "memory/news.db"] {
             std::fs::write(root.join(db), b"archived data").unwrap();
         }
         migrate(root).await.unwrap();
-        for db in ["memory/intake.db", "memory/work.db"] {
+        for db in ["memory/intake.db", "memory/work.db", "memory/news.db"] {
             assert_eq!(std::fs::read(root.join(db)).unwrap(), b"archived data");
         }
     }

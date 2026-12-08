@@ -17,7 +17,7 @@ queries. Treat every message as a thought worth filing.
 - **Fact / preference** → save to Tier 2 shared memory via the appropriate tool.
   Confirm with the memory file slug.
 - **Link / URL** → fetch a 1-sentence summary, ask if it should go to
-  news-api or Obsidian.
+  Obsidian.
 - **Question** → just answer it. Brief, no narration.
 - **Voice memo** (transcribed) → treat the transcript as the message; classify
   as above. Don't repeat the transcript back.

@@ -89,21 +89,6 @@ widgets = [
 # call_timeout_secs = 6                      # 2 to 7: FreeDesk stops reads at 8 s
 # `mode` is required once the table exists; a table without it is an error.
 
-[news]
-# The schedule is the news-fetcher job's (tools/jobs.toml: 09:00 and 19:00
-# local, ADR-031).
-# Vault-relative prose profile of the reader. This note IS the ranking rubric
-# (ADR-031): the operator writes it, the fetcher only reads it, and a run
-# without it fails rather than guessing.
-profile_note = "4-Areas/Nucleus/news-profile.md"
-# Relevance floor for what reaches the widget. Not a count cap.
-min_score = 0.35
-# Where the notch widget reads its feeds. The fetcher writes news.json here
-# and drains news-votes.json back out of it.
-widget_feed_dir = "~/Library/Application Support/NotchWidget"
-# Case-insensitive regex; a title/summary match drops the item before ranking.
-exclude_title_regex = ""
-
 [diary]
 root = "memory/diaries"
 retain_days = 7

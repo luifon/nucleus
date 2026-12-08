@@ -281,7 +281,7 @@ launch = "in-process"
         let p = write_tmp(
             r#"
 [[agent]]
-name = "news-fetcher"
+name = "distiller"
 class = "scheduled"
 launch = "launchd-cron"
 "#,

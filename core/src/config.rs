@@ -18,7 +18,6 @@ pub struct Settings {
     pub obsidian: ObsidianConfig,
     pub diary: DiaryConfig,
     pub distiller: DistillerConfig,
-    pub news: NewsConfig,
     pub gmail: GmailConfig,
     pub session_search: SessionSearchConfig,
     pub usage: UsageConfig,
@@ -121,58 +120,6 @@ fn default_distiller_cron() -> String {
 
 fn default_true_bool() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct NewsConfig {
-    /// Vault-relative path of the prose profile of the reader. This note IS
-    /// the ranking rubric (ADR-031) — the operator owns it, the fetcher only
-    /// reads it, and a run without it fails rather than guessing.
-    #[serde(default = "default_news_profile_note")]
-    pub profile_note: String,
-    /// Relevance floor for what reaches the widget. Not a count cap — a day
-    /// with twenty items above the floor surfaces twenty.
-    #[serde(default = "default_news_min_score")]
-    pub min_score: f64,
-    /// Directory the notch widget reads its feeds from. The fetcher writes
-    /// `news.json` here and reads `news-votes.json` back out of it.
-    #[serde(default = "default_news_widget_feed_dir")]
-    pub widget_feed_dir: String,
-    /// Case-insensitive regex matched against each fetched item's title and
-    /// summary; a match drops the item before ranking. Empty disables it.
-    #[serde(default = "default_news_exclude_title_regex")]
-    pub exclude_title_regex: String,
-}
-
-impl NewsConfig {
-    /// `widget_feed_dir` with a leading `~/` expanded to `$HOME`.
-    pub fn widget_feed_path(&self) -> std::path::PathBuf {
-        expand_home(&self.widget_feed_dir)
-    }
-
-    pub fn exclude_regex(&self) -> Option<regex::Regex> {
-        let pat = self.exclude_title_regex.trim();
-        if pat.is_empty() {
-            return None;
-        }
-        regex::Regex::new(pat).ok()
-    }
-}
-
-fn default_news_profile_note() -> String {
-    "4-Areas/Nucleus/news-profile.md".to_string()
-}
-
-fn default_news_min_score() -> f64 {
-    0.35
-}
-
-fn default_news_widget_feed_dir() -> String {
-    "~/Library/Application Support/NotchWidget".to_string()
-}
-
-fn default_news_exclude_title_regex() -> String {
-    String::new()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1145,7 +1092,6 @@ struct TomlConfig {
     diary: DiaryConfig,
     #[serde(default)]
     distiller: DistillerConfig,
-    news: NewsConfig,
     gmail: GmailConfig,
     #[serde(default)]
     session_search: SessionSearchConfig,
@@ -1181,7 +1127,7 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 14] = [
+    static REMOVED_SECTIONS: [(&str, Once); 15] = [
         ("discord", Once::new()),
         ("approvals", Once::new()),
         ("sandbox", Once::new()),
@@ -1197,6 +1143,8 @@ fn warn_retired_settings(text: &str) {
         // ADR-052 sixth round: update generations and their install settings.
         ("generations", Once::new()),
         ("install", Once::new()),
+        // ADR-052 sixth round: the news fetcher and page.
+        ("news", Once::new()),
     ];
     for (section, warn) in &REMOVED_SECTIONS {
         if value.get(*section).is_some() {
@@ -1232,13 +1180,8 @@ fn warn_retired_settings(text: &str) {
         static WARN: Once = Once::new();
         WARN.call_once(|| eprintln!("warning: ignoring the removed [gmail] calendar_default_duration_min in nucleus.toml"));
     }
-    // ADR-052 fifth round: keys no code read. The news schedule is the
-    // job's (tools/jobs.toml); the inbox sweep resolves its model through
-    // the model policy.
-    if value.get("news").and_then(|news| news.get("fetch_cron")).is_some() {
-        static WARN: Once = Once::new();
-        WARN.call_once(|| eprintln!("warning: ignoring the removed [news] fetch_cron in nucleus.toml"));
-    }
+    // ADR-052 fifth round: a key no code read; the inbox sweep resolves its
+    // model through the model policy.
     if value.get("gmail").and_then(|gmail| gmail.get("classifier_model")).is_some() {
         static WARN: Once = Once::new();
         WARN.call_once(|| eprintln!("warning: ignoring the removed [gmail] classifier_model in nucleus.toml"));
@@ -1306,7 +1249,6 @@ impl Settings {
             obsidian: toml.obsidian,
             diary: toml.diary,
             distiller: toml.distiller,
-            news: toml.news,
             gmail,
             session_search: toml.session_search,
             usage: toml.usage,

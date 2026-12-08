@@ -27,7 +27,6 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::vault::check::SCHEMA,
     &nucleus_core::vault::index::SCHEMA,
     &gmail::SCHEMA,
-    &news_fetcher::store::SCHEMA,
     &nucleus_dashboard::CHAT_SCHEMA,
 ];
 

@@ -1,9 +1,7 @@
 import { Link } from "react-router-dom";
 import {
   BookOpen,
-  Newspaper,
   MessageSquare,
-  Sparkles,
 } from "lucide-react";
 import Tile from "@/components/Tile";
 import { type Glances } from "@/lib/api";
@@ -22,18 +20,6 @@ export default function GlancesTile({ data }: { data: Glances | null }) {
             label="diary"
             primary={data.latest_diary.first_section ?? `${data.latest_diary.agent} · ${data.latest_diary.date}`}
             secondary={`${data.latest_diary.agent} · ${data.latest_diary.date}`}
-          />
-        )}
-        {data.top_news && (
-          <Glance
-            to={`/news`}
-            Icon={Newspaper}
-            label="top news"
-            primary={data.top_news.title}
-            secondary={`${data.top_news.source_name}${data.top_news.notable_score != null ? ` · ${data.top_news.notable_score.toFixed(2)}` : ""}`}
-            leading={data.top_news.notable_score != null && data.top_news.notable_score >= 0.7 ? (
-              <Sparkles size={10} strokeWidth={1.75} className="text-[var(--color-nucleus-accent)]" />
-            ) : null}
           />
         )}
         {data.latest_chat && (

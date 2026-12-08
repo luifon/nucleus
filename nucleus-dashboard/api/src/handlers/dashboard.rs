@@ -21,9 +21,8 @@ use tokio::process::Command;
 pub struct DashboardState {
     pub vault_path: PathBuf,
     pub diary_root: PathBuf,
-    pub news_pool: Option<SqlitePool>,
     pub chat_pool: Option<SqlitePool>,
-    /// Public news URL for the cloudflared probe. None = skip tunnel
+    /// Public dashboard URL for the cloudflared probe. None = skip tunnel
     /// tile entirely.
     pub tunnel_probe_url: Option<String>,
 }
@@ -66,7 +65,6 @@ async fn health(State(s): State<Arc<DashboardState>>) -> Json<HealthOverview> {
 
     checks.push(check_path("vault", &s.vault_path));
     checks.push(check_path("diary", &s.diary_root));
-    checks.push(check_db("news.db", &s.news_pool).await);
     checks.push(check_db("chat.db", &s.chat_pool).await);
     checks.push(check_tmux().await);
 
@@ -153,7 +151,6 @@ async fn check_tmux() -> HealthCheck {
 #[ts(export)]
 struct Glances {
     latest_diary: Option<DiaryGlance>,
-    top_news: Option<NewsGlance>,
     latest_chat: Option<ChatGlance>,
 }
 
@@ -167,15 +164,6 @@ struct DiaryGlance {
 
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
-struct NewsGlance {
-    title: String,
-    source_name: String,
-    url: String,
-    notable_score: Option<f64>,
-}
-
-#[derive(Serialize, ts_rs::TS)]
-#[ts(export)]
 struct ChatGlance {
     id: String,
     title: Option<String>,
@@ -185,7 +173,6 @@ struct ChatGlance {
 async fn glances(State(s): State<Arc<DashboardState>>) -> Json<Glances> {
     Json(Glances {
         latest_diary: glance_latest_diary(&s.diary_root).await,
-        top_news: glance_top_news(&s.news_pool).await,
         latest_chat: glance_latest_chat(&s.chat_pool).await,
     })
 }
@@ -227,31 +214,6 @@ async fn glance_latest_diary(diary_root: &std::path::Path) -> Option<DiaryGlance
             .map(|s| s.trim_start_matches("## ").to_string())
     });
     Some(DiaryGlance { agent, date, first_section })
-}
-
-async fn glance_top_news(pool: &Option<SqlitePool>) -> Option<NewsGlance> {
-    let pool = pool.as_ref()?;
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    sqlx::query_as::<_, (String, String, String, Option<f64>)>(
-        // stale = 1 is resurfaced old content (ADR-031); it stays in the DB
-        // for the record but never represents "today".
-        "SELECT i.title, s.name, i.url, i.notable_score
-           FROM items i JOIN sources s ON s.id = i.source_id
-          WHERE i.fetch_date = ?1 AND i.stale = 0
-          ORDER BY i.notable_score DESC NULLS LAST, i.published_at DESC
-          LIMIT 1",
-    )
-    .bind(&today)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .map(|(title, source_name, url, notable_score)| NewsGlance {
-        title,
-        source_name,
-        url,
-        notable_score,
-    })
 }
 
 async fn glance_latest_chat(pool: &Option<SqlitePool>) -> Option<ChatGlance> {

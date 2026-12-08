@@ -1110,7 +1110,7 @@ impl Default for PoolConfig {
 /// explicit or via `reap_idle`.
 ///
 /// `chat_key` is whatever string identifies the conversation to the caller —
-/// WhatsApp chat JID, "news-fetcher", etc. The pool
+/// WhatsApp chat JID, a job name, etc. The pool
 /// uses it both as the HashMap key and (truncated to 8 chars) as the tmux
 /// window name.
 pub struct SessionPool {

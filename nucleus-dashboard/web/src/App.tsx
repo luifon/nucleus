@@ -4,7 +4,6 @@ import {
   LayoutDashboard,
   MessageSquare,
   BookOpen,
-  Newspaper,
   FolderLock,
   Activity,
   Gauge,
@@ -17,7 +16,6 @@ import {
 } from "lucide-react";
 import StatusPage from "./pages/StatusPage";
 import HomePage from "./pages/HomePage";
-import NewsPage from "./pages/NewsPage";
 import DiaryPage from "./pages/DiaryPage";
 import ChatPage from "./pages/ChatPage";
 import DocumentsPage from "./pages/DocumentsPage";
@@ -55,7 +53,6 @@ export const ROUTES: RouteEntry[] = [
   { path: "/chat",      label: "chat",      icon: MessageSquare,   group: "daily",         impl: "scaffolded" },
   { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
-  { path: "/news",      label: "news",      icon: Newspaper,       group: "daily",         impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
   { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
@@ -113,7 +110,6 @@ export default function App() {
             <Routes>
               <Route path={HOME_PATH} element={<HomePage />} />
               <Route path={STATUS_PATH} element={<StatusPage />} />
-              <Route path="/news" element={<NewsPage />} />
               <Route path="/diary" element={<DiaryPage />} />
               <Route path="/operator" element={<OperatorPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />

@@ -61,8 +61,6 @@ design-mocks/
 
 # playwright-mcp screenshot + snapshot artifacts
 .playwright-mcp/
-*-news-*.png
-*-news-*.yml
 
 # Sibling-project artifacts that land HERE by accident.
 # Screenshots/dumps taken while working on other local repos get written to

@@ -92,19 +92,6 @@ interval = 3600
 log = "gmail-metabolism.log"
 
 [[job]]
-name = "news-fetcher"
-description = "Nucleus news fetcher (ADR-031)"
-notes = """
-Two runs a day (ADR-031). The widget shows a rolling 24h window, so the
-evening run refreshes it without discarding the morning's. On the control
-plane the widget feed directory ([news] widget_feed_dir) is a Syncthing
-folder shared with the Mac, where the notch widget reads it (ADR-047)."""
-command = ["{bin}", "news-fetcher"]
-claude = true
-calendar = [{ hour = 9, minute = 0 }, { hour = 19, minute = 0 }]
-log = "news-fetcher.log"
-
-[[job]]
 name = "vault-check"
 description = "Nucleus weekly vault check (ADR-035)"
 notes = """

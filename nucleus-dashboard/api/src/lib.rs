@@ -1,8 +1,8 @@
 //! nucleus-dashboard — unified operator app (ADR-015).
 //!
-//! Single axum binary subsuming the standalone `dashboard/`, `chat/`,
-//! and `news/api/` crates. Serves the React SPA shell + every operator
-//! API surface + the chat API + the public news API at one origin.
+//! Single axum binary subsuming the standalone `dashboard/` and `chat/`
+//! crates. Serves the React SPA shell + every operator API surface + the
+//! chat API at one origin.
 //!
 //! Routes are path-scoped; see ADR-015 §"Routes (axum)". The frontend
 //! lives at `nucleus-dashboard/web/` (React + Vite + Tailwind v4),
@@ -89,17 +89,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, background: bool) -> Result<Router> {
     let settings = settings.clone();
     let workspace_root = settings.workspace_root()?;
-    // The DB is tolerated-missing — if the news subsystem hasn't been
-    // initialized yet on this machine its routes are skipped
-    // (requests fall through to a JSON 404) rather than crashing the binary.
-    let news_pool = match db::open(&workspace_root.join("memory/news.db")).await {
-        Ok(p) => Some(p),
-        Err(e) => {
-            tracing::warn!("nucleus-dashboard: news.db not openable: {}", e);
-            None
-        }
-    };
-
     // ADR-040 §6: one operator gate for every route that changes state (the
     // dashboard ruling on state-changing routes) or returns secret material.
     let operator_gate = Arc::new(
@@ -112,11 +101,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
         gate: operator_gate.clone(),
         unlock_minutes: settings.operator_auth.unlock_minutes,
     })));
-
-    if let Some(pool) = news_pool.clone() {
-        let news_state = Arc::new(handlers::news::NewsState { pool, gate: operator_gate.clone() });
-        app = app.nest(handlers::news::PREFIX, handlers::news::router(news_state));
-    }
 
     // Usage accounting (ADR-034) — read-only over memory/usage.db; refresh
     // spawns `nucleus usage refresh` (the DB's single writer). Always
@@ -166,7 +150,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     let dashboard_state = Arc::new(handlers::dashboard::DashboardState {
         vault_path: vault_root.clone(),
         diary_root: diary_root_for_dash,
-        news_pool: news_pool.clone(),
         chat_pool: chat_pool_for_dash,
         tunnel_probe_url: settings.public_urls.nucleus.clone(),
     });
@@ -604,7 +587,7 @@ mod frame_policy_tests {
         // asset.
         for (path, site, status) in [
             ("/", "same-origin", StatusCode::OK),
-            ("/news?x=1", "same-origin", StatusCode::OK),
+            ("/documents?x=1", "same-origin", StatusCode::OK),
             ("/api/health", "same-origin", StatusCode::OK),
             (LIST_PATH, "same-origin", StatusCode::OK),
             (LIST_PATH, "cross-site", StatusCode::FORBIDDEN),
@@ -617,7 +600,7 @@ mod frame_policy_tests {
             assert_denied(path, &h);
         }
         // The page keeps its own `frame-src`, merged into one policy.
-        let (_, h, _) = get(&app, "/news", "same-origin").await;
+        let (_, h, _) = get(&app, "/documents", "same-origin").await;
         assert_eq!(policies(&h), ["frame-src dash.example.test/local-pages/; frame-ancestors 'none'"]);
 
         // The static local-page route keeps its own policy: a served file
@@ -637,9 +620,9 @@ mod frame_policy_tests {
 
         // The page's error: index.html missing.
         std::fs::remove_file(web.join("index.html")).unwrap();
-        let (got, h, _) = get(&app, "/news", "same-origin").await;
+        let (got, h, _) = get(&app, "/documents", "same-origin").await;
         assert_eq!(got, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_denied("/news (error)", &h);
+        assert_denied("/documents (error)", &h);
     }
 
     #[test]

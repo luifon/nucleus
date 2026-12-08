@@ -18,7 +18,6 @@ backup = { path = "../chores/backup" }
 delete-guard = { path = "../tools/hooks/delete-guard" }
 deploy = { path = "../chores/deploy" }
 gmail = { path = "../messaging/gmail" }
-news-fetcher = { path = "../news/fetcher" }
 nucleus-dashboard = { path = "../nucleus-dashboard/api" }
 tokio = { workspace = true }
 anyhow = { workspace = true }

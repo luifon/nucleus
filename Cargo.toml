@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "core",
     "messaging/gmail",
-    "news/fetcher",
     "chores/distiller",
     "chores/vault-check",
     "chores/backup",
@@ -51,7 +50,6 @@ futures = "0.3"
 ts-rs = { version = "12", features = ["serde-compat"] }
 
 nucleus-core = { path = "core" }
-news-fetcher = { path = "news/fetcher" }
 
 [profile.release]
 lto = "thin"

@@ -4,8 +4,6 @@ act POST /api/home/attention
 act POST /api/home/attention/{id}
 act POST /chat/api/chats
 act POST /chat/api/chats/{id}/messages
-act POST /news/api/open
-act POST /news/api/vote
 act POST /operator/api/lock-devices
 act POST /usage/api/refresh
 grant GET /local-pages/{scope}/{grant}/{*path}
@@ -39,11 +37,6 @@ read GET /diary/api/recent
 read GET /documents/api/audit
 read GET /documents/api/list
 read GET /needs-you/api/list
-read GET /news/api/brief
-read GET /news/api/items
-read GET /news/api/items/notable
-read GET /news/api/runs
-read GET /news/api/sources
 read GET /usage/api/limits
 read GET /usage/api/nucleus
 read GET /usage/api/projects

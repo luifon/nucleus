@@ -22,16 +22,15 @@ fn retired_settings_are_ignored_with_one_warning_each() {
     std::fs::create_dir_all(ws.join("memory")).unwrap();
     let example = include_str!("../../nucleus.toml.example")
         .replacen("[gmail]\n", "[gmail]\ncalendar_default_duration_min = 30\nclassifier_model = 'retired'\n", 1)
-        .replacen("[news]\n", "[news]\nfetch_cron = '0 9 * * *'\n", 1)
         .replacen("[vault_search]\n", "[vault_search]\ndashboard_reindex_fresh_secs = 30\n", 1);
     std::fs::write(ws.join("nucleus.toml"), format!(
-        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\ncodex_bin = 'codex'\n[skill_learner]\nnotify = true\n[reminders]\ndefault_channels = ['whatsapp-dm']\n[work]\n[\"intake\"]\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n[generations]\ncheck_window = '30m'\ndir = 'generations'\n[install]\nwait_timeout = '5m'\n"
+        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\ncodex_bin = 'codex'\n[skill_learner]\nnotify = true\n[reminders]\ndefault_channels = ['whatsapp-dm']\n[work]\n[\"intake\"]\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n[generations]\ncheck_window = '30m'\ndir = 'generations'\n[install]\nwait_timeout = '5m'\n[news]\nfetch_cron = '0 9 * * *'\nmin_score = 0.35\n"
     )).unwrap();
     std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
 
     let (code, out) = run(&ws, &["needs-you", "list"]);
     assert_eq!(code, 0, "{out}");
-    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner", "reminders", "generations", "install"] {
+    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner", "reminders", "generations", "install", "news"] {
         let warning = format!("warning: ignoring the removed [{section}] section in nucleus.toml");
         assert_eq!(out.matches(&warning).count(), 1, "{out}");
     }
@@ -43,7 +42,6 @@ fn retired_settings_are_ignored_with_one_warning_each() {
         "warning: ignoring the removed [gmail] calendar_default_duration_min",
         "warning: ignoring the removed dashboard search settings in [vault_search]",
         "warning: ignoring the removed agent profile settings",
-        "warning: ignoring the removed [news] fetch_cron",
         "warning: ignoring the removed [gmail] classifier_model",
     ] {
         assert_eq!(out.matches(warning).count(), 1, "{out}");
