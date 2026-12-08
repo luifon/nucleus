@@ -276,7 +276,6 @@ async fn migrate(root: &Path) -> Result<()> {
         core::chore_state::MACHINE_SCHEMA,
         core::chore_state::open_machine(root)
     );
-    store!(core::session_index::SCHEMA, core::session_index::open(root));
     store!(core::tasks::SCHEMA, core::tasks::open(root));
     store!(core::usage::schema::SCHEMA, core::usage::open(root));
     store!(core::vault::check::SCHEMA, core::vault::check::open(root));
@@ -428,11 +427,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir(root.join("memory")).unwrap();
-        for db in ["memory/intake.db", "memory/work.db", "memory/news.db"] {
+        for db in ["memory/intake.db", "memory/work.db", "memory/news.db", "memory/session_index.db"] {
             std::fs::write(root.join(db), b"archived data").unwrap();
         }
         migrate(root).await.unwrap();
-        for db in ["memory/intake.db", "memory/work.db", "memory/news.db"] {
+        for db in ["memory/intake.db", "memory/work.db", "memory/news.db", "memory/session_index.db"] {
             assert_eq!(std::fs::read(root.join(db)).unwrap(), b"archived data");
         }
     }

@@ -525,7 +525,7 @@ async fn await_reply(
 }
 
 fn transcripts_dir(workspace_root: &Path) -> PathBuf {
-    crate::session_index::transcripts_dir(workspace_root)
+    crate::runlog::transcripts_dir(workspace_root)
 }
 
 #[cfg(test)]

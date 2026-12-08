@@ -57,7 +57,6 @@ pub mod secret_filter;
 pub mod session_ancestry;
 pub mod credential_scan;
 pub mod cron;
-pub mod session_index;
 pub mod session_profile;
 pub mod session_settings;
 pub mod skills;
@@ -77,7 +76,7 @@ pub fn init_tracing() {
 }
 
 /// Tracing for operator tools whose stdout is their output (`tasks`,
-/// `session-send`, `session-search`): log lines go to stderr so a caller
+/// `session-send`, `needs-me`): log lines go to stderr so a caller
 /// parsing stdout (a chat session reading `tasks list --json`) gets only the
 /// result.
 pub fn init_tracing_stderr() {

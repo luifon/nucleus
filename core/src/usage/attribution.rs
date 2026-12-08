@@ -8,7 +8,10 @@
 //! 1. venue DBs — `discord.db channel_sessions` (kept from the removed
 //!    Discord bot, ADR-052, for the sessions it recorded), `whatsapp.db chat_sessions`,
 //!    `chat.db obsidian_chats`, `jobs.db jobs`;
-//! 2. `session_index.db indexed_sessions.agent` (ADR-023, long retention);
+//! 2. `session_index.db indexed_sessions.agent` (ADR-023, long retention;
+//!    the index was removed in ADR-052's sixth round and nothing writes
+//!    the file any more: its rows still label older sessions when usage.db
+//!    is built again);
 //! 3. `memory/logs/<agent>/runs.jsonl` (ADR-016);
 //! 4. `reminders.db reminder_fires.msg_id = skill-fire:<session>[|…]` →
 //!    the reminder id (agent `reminders-fire`).
@@ -77,7 +80,7 @@ pub async fn collect(workspace_root: &Path) -> HashMap<String, Label> {
     {
         put(sid, agent, "session-index", None);
     }
-    for (sid, agent) in crate::session_index::load_agent_map(workspace_root) {
+    for (sid, agent) in crate::runlog::load_agent_map(workspace_root) {
         put(sid, agent, "run-log", None);
     }
     for (msg_id, rid) in read_pairs(

@@ -158,19 +158,9 @@ metabolism_cron = "0 5 * * *"
 killlist_auto_promote_threshold = 3
 
 [ports]
-# Single operator app per ADR-015. Serves dashboard widgets, chat,
-# the public news API, and every admin surface from one origin.
-# Public news routes at /news/api/* stay through cloudflared; the
-# rest gates behind Tailscale per ADR-011.
+# Single operator app per ADR-015. Serves dashboard widgets, chat and
+# every admin surface from one origin, behind Tailscale per ADR-011.
 nucleus_dashboard = 8092
-
-# ADR-023 session-search maintenance (distiller daily pass). prune_apply
-# arms real deletion of junk transcripts (no substantive exchange, older
-# than prune_max_age_days); false = dry-run reporting only. Flip to true
-# after a week of clean dry-run counts in the distiller diary.
-[session_search]
-prune_apply = false
-prune_max_age_days = 14
 
 # ADR-035 vault search (`nucleus vault-search`, the dashboard search box).
 # `exclude` ADDS vault-relative globs to a built-in floor that cannot be

@@ -1,7 +1,10 @@
 # ADR-023 — Session search: transcript retrieval between T1 and T2
 
 Date: 2026-07-18
-Status: accepted + built (2026-07-19)
+Status: accepted + built (2026-07-19). Withdrawn 2026-12-07 (ADR-052, sixth
+round): the index, `nucleus session-search`, the distiller maintenance step
+and `[session_search]` were removed. `memory/session_index.db` stays on
+disk; usage accounting still reads its agent labels read-only.
 
 > **As-built** (`core/src/session_index.rs` + `session-search` bin;
 > maintenance folded into the distiller daily pass; `[session_search]`

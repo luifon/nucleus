@@ -1,5 +1,5 @@
 //! `vault-search` — full-text search over the Obsidian vault (ADR-035).
-//! Callable from any session via Bash, like `session-search`.
+//! Callable from any session via Bash.
 //!
 //! Examples:
 //!   nucleus vault-search "rocket engine budget"

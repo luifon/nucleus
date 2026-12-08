@@ -33,7 +33,6 @@ Services (run by launchd):
   models show           the table of models per level and the latest choice per level (ADR-049)
 
 Operator tools:
-  session-search        FTS5 search over session transcripts
   vault-search          FTS5 search over the Obsidian vault
   session-send          send a message into another agent session
   usage <sub>           token and cost accounting (refresh|report)
@@ -140,7 +139,6 @@ async fn run_main() -> Result<()> {
             | "home"
             | "needs-me"
             | "session-send"
-            | "session-search"
             | "operator-auth"
             | "secrets"
             | "sandbox"
@@ -167,7 +165,6 @@ async fn run_main() -> Result<()> {
         }
         "needs-you" => nucleus_core::cmd::needs_you::run(sub).await,
         "gmail-metabolism" => gmail::run(sub).await,
-        "session-search" => nucleus_core::cmd::session_search::run(sub).await,
         "vault-search" => nucleus_core::cmd::vault_search::run(sub).await,
         "vault-check" => vault_check::run(sub).await,
         "backup" => backup::run(sub).await,

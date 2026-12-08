@@ -475,7 +475,7 @@ nucleus/
 - `docs/ADR-020-architecture-hardening.md` — hardening pass: session profiles, migrations, DB ownership rule, ops pruning/rotation, typegen — and the rejected alternatives
 - `docs/ADR-021-agent-session-messaging.md` — `session-send`: the one sanctioned agent-to-agent session injection primitive (attributed, idle-gated, logged)
 - `docs/ADR-022-concurrent-browser-automation.md` — Playwright MCP isolated contexts + shared storage state; `tools/playwright-auth/` owns logins
-- `docs/ADR-023-session-search.md` — FTS5 transcript retrieval between T1 and T2, junk-session gate + pruning (`session-search` CLI)
+- `docs/ADR-023-session-search.md` — FTS5 transcript retrieval and junk-session pruning (removed, ADR-052 sixth round; `memory/session_index.db` stays on disk)
 - `docs/ADR-024-reminder-condition-watchers.md` — reminder condition watchers (removed with the reminders, ADR-052 fourth round)
 - `docs/ADR-025-pre-rotation-memory-flush.md` — the 04:00 job compacts each chat session in place (`/compact`, same session id) after a summary turn whose DURABLE section is the memory flush; the compaction lock that makes the 04:00 restart wait
 - `docs/ADR-026-heartbeat.md` — HEARTBEAT.md checklist sweep + reply-gated silent fires
@@ -549,10 +549,6 @@ tmux attach -t nucleus-tasks                        # watch the workers
 # Give the WhatsApp DM session context without a message from you (ADR-021/033)
 ./target/release/nucleus session-send --to whatsapp-dm --from main --message "<brief>"
 
-# Search past session transcripts (ADR-023; index refreshes on every run)
-./target/release/nucleus session-search "what did we decide about X" --days 30
-./target/release/nucleus session-search --prune            # junk-transcript report (dry-run)
-
 # Token and estimated-cost accounting, Claude Code + Codex (ADR-034).
 # The distiller refreshes daily; the dashboard /usage page refreshes on demand.
 ./target/release/nucleus usage refresh                     # incremental; --full re-reads everything
@@ -570,7 +566,7 @@ tmux attach -t nucleus-tasks                        # watch the workers
 ./target/release/nucleus backup run                     # back up now (--check also verifies)
 ./target/release/nucleus backup guard                   # is the repository on the HDD? (exit 1 = no)
 ./target/release/nucleus backup snapshots
-./target/release/nucleus backup restore --to /tmp/nucleus-restore --path memory/session_index.db --path .nucleus
+./target/release/nucleus backup restore --to /tmp/nucleus-restore --path memory/usage.db --path .nucleus
 ./target/release/nucleus backup offsite status          # the homelab's off-site copy (ADR-039 amendment)
 tail -f memory/backup.log
 

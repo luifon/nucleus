@@ -21,7 +21,6 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::backup_offsite::SCHEMA,
     &nucleus_core::chore_state::SCHEMA,
     &nucleus_core::chore_state::MACHINE_SCHEMA,
-    &nucleus_core::session_index::SCHEMA,
     &nucleus_core::tasks::SCHEMA,
     &nucleus_core::usage::schema::SCHEMA,
     &nucleus_core::vault::check::SCHEMA,
@@ -87,7 +86,6 @@ mod tests {
         let opened = vec![
             (nucleus_core::tasks::SCHEMA.db, nucleus_core::tasks::open(root).await.unwrap()),
             (nucleus_core::chore_state::SCHEMA.db, nucleus_core::chore_state::open(root).await.unwrap()),
-            (nucleus_core::session_index::SCHEMA.db, nucleus_core::session_index::open(root).await.unwrap()),
             (nucleus_core::usage::schema::SCHEMA.db, nucleus_core::usage::open(root).await.unwrap()),
             (nucleus_core::vault::check::SCHEMA.db, nucleus_core::vault::check::open(root).await.unwrap()),
         ];

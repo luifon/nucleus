@@ -165,17 +165,15 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 }
 
 /// The steps that read only this machine's files and write only its own
-/// stores: the session-search index (`memory/session_index.db`) and the
-/// usage refresh (`memory/usage.db`).
+/// store: the usage refresh (`memory/usage.db`).
 async fn machine_steps(workspace_root: &Path, settings: &Settings) {
-    session_index_maintenance(workspace_root, settings).await;
     usage_maintenance(workspace_root, settings).await;
 }
 
 
 /// ADR-034 daily usage refresh. Claude Code deletes transcripts after about
 /// 30 days; a daily pass keeps `memory/usage.db` complete whether or not
-/// anyone opens the dashboard. Best-effort like the index maintenance; a
+/// anyone opens the dashboard. Best-effort; a
 /// refresh already running (started from the dashboard) is not an error.
 async fn usage_maintenance(workspace_root: &Path, settings: &Settings) {
     use nucleus_core::usage;
@@ -207,50 +205,6 @@ async fn usage_maintenance(workspace_root: &Path, settings: &Settings) {
         }
         Err(e) => {
             tracing::warn!(err = %format!("{e:#}"), "usage refresh failed");
-        }
-    }
-}
-
-/// ADR-023 daily catch-up: refresh the session-search index and prune
-/// junk transcripts. Best-effort — index maintenance must never fail the
-/// distillation pass. Prune stays dry-run until
-/// `[session_search] prune_apply = true` in nucleus.toml; counts go to
-/// the diary either way (no silent caps, ADR-020).
-async fn session_index_maintenance(workspace_root: &Path, settings: &Settings) {
-    use nucleus_core::session_index;
-    let result = async {
-        let pool = session_index::open(workspace_root).await?;
-        let idx = session_index::update_index(&pool, workspace_root).await?;
-        let prune = session_index::prune_junk(
-            &pool,
-            workspace_root,
-            settings.session_search.prune_apply,
-            settings.session_search.prune_max_age_days,
-        )
-        .await?;
-        anyhow::Ok((idx, prune))
-    }
-    .await;
-    match result {
-        Ok((idx, prune)) => {
-            let _ = nucleus_core::diary::record_observation(
-                workspace_root,
-                "distiller",
-                "session-index",
-                &format!(
-                    "session-search index: {} (re)indexed, {} ineligible, {} unchanged; prune{}: {} junk candidate(s), {} deleted",
-                    idx.indexed,
-                    idx.ineligible,
-                    idx.skipped_unchanged,
-                    if prune.dry_run { " (dry-run)" } else { "" },
-                    prune.candidates,
-                    prune.deleted,
-                ),
-                nucleus_core::diary::Tag::Routine,
-            );
-        }
-        Err(e) => {
-            tracing::warn!(err = %format!("{e:#}"), "session-index maintenance failed");
         }
     }
 }

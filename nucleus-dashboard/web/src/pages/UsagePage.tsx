@@ -872,9 +872,6 @@ function Sessions({ view }: { view: View }) {
               ),
             ])}
           />
-          <p className={`mt-3 text-xs ${faint}`}>
-            Claude sessions of this workspace are searchable with <code>nucleus session-search</code>.
-          </p>
         </Panel>
       )}
     </Loading>

@@ -19,7 +19,6 @@ pub struct Settings {
     pub diary: DiaryConfig,
     pub distiller: DistillerConfig,
     pub gmail: GmailConfig,
-    pub session_search: SessionSearchConfig,
     pub usage: UsageConfig,
     pub vault_search: VaultSearchConfig,
     pub vault_check: VaultCheckConfig,
@@ -131,28 +130,6 @@ pub struct GmailConfig {
     /// `${GMAIL_ACCOUNT}` substitutions become empty strings in that case.
     #[serde(default)]
     pub account: String,
-}
-
-/// ADR-023 session-search maintenance knobs. `prune_apply` arms the junk
-/// transcript deletion the distiller runs daily — false ships as the
-/// default so a fresh install (and the first production week) only
-/// reports what WOULD be deleted.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct SessionSearchConfig {
-    #[serde(default)]
-    pub prune_apply: bool,
-    #[serde(default = "default_prune_max_age_days")]
-    pub prune_max_age_days: i64,
-}
-
-fn default_prune_max_age_days() -> i64 {
-    14
-}
-
-impl Default for SessionSearchConfig {
-    fn default() -> Self {
-        Self { prune_apply: false, prune_max_age_days: default_prune_max_age_days() }
-    }
 }
 
 /// ADR-034 usage accounting. Every field is optional: the defaults read the
@@ -1094,8 +1071,6 @@ struct TomlConfig {
     distiller: DistillerConfig,
     gmail: GmailConfig,
     #[serde(default)]
-    session_search: SessionSearchConfig,
-    #[serde(default)]
     usage: UsageConfig,
     #[serde(default)]
     vault_search: VaultSearchConfig,
@@ -1127,7 +1102,7 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 15] = [
+    static REMOVED_SECTIONS: [(&str, Once); 16] = [
         ("discord", Once::new()),
         ("approvals", Once::new()),
         ("sandbox", Once::new()),
@@ -1145,6 +1120,8 @@ fn warn_retired_settings(text: &str) {
         ("install", Once::new()),
         // ADR-052 sixth round: the news fetcher and page.
         ("news", Once::new()),
+        // ADR-052 sixth round: the session index and its maintenance.
+        ("session_search", Once::new()),
     ];
     for (section, warn) in &REMOVED_SECTIONS {
         if value.get(*section).is_some() {
@@ -1250,7 +1227,6 @@ impl Settings {
             diary: toml.diary,
             distiller: toml.distiller,
             gmail,
-            session_search: toml.session_search,
             usage: toml.usage,
             vault_search: toml.vault_search,
             vault_check: toml.vault_check,

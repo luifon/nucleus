@@ -11,7 +11,6 @@ pub mod models;
 pub mod needs_you;
 pub mod secrets;
 pub mod sandbox;
-pub mod session_search;
 pub mod session_send;
 pub mod usage;
 pub mod vault_search;
