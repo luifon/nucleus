@@ -683,6 +683,68 @@ done
 assert_not_contains "$(logf systemctl)" "disable"
 assert_not_contains "$(logf systemctl)" "stop"
 
+# One file of the pair present, the other absent: the absent unit gets the
+# same check as when both are absent. A plain and a trailing-slash
+# XDG_CONFIG_HOME give the same result.
+for config in "" /; do
+  test_case "systemd --remove-job refuses an active service without its file next to a marked timer (XDG_CONFIG_HOME ending '.config$config')"
+  new_box
+  mkdir -p "$H/$UNITS"
+  printf '[Timer]\n# nucleus-instance: dev.nucleus\n' > "$H/$UNITS/nucleus-needs-you-tick.timer"
+  # The service file was deleted without a reload and the service still runs.
+  for kind in service timer; do
+    printf '%s\n' "$H/$UNITS/nucleus-needs-you-tick.$kind" > "$S/nucleus-needs-you-tick.$kind.FragmentPath"
+  done
+  printf '%s\n' active > "$S/nucleus-needs-you-tick.service.ActiveState"
+  for flag in --dry-run ""; do
+    EXTRA_ENV="XDG_CONFIG_HOME=$H/.config$config" run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+    assert_eq "$RC" 2 "$OUT"
+    assert_eq "$(printf '%s\n' "$OUT" | grep -c "^error: unit nucleus-needs-you-tick.service is still active but has no unit file; stop it by hand; nothing changed$")" 1 "$OUT"
+    assert_not_contains "$OUT" "remove $H"
+  done
+  [ -f "$H/$UNITS/nucleus-needs-you-tick.timer" ] || fail_test "the marked timer was removed although the service still runs"
+  assert_not_contains "$(logf systemctl)" "disable"
+  assert_not_contains "$(logf systemctl)" "stop"
+
+  test_case "systemd --remove-job removes a marked timer when the service without its file is inactive (XDG_CONFIG_HOME ending '.config$config')"
+  new_box
+  mkdir -p "$H/$UNITS"
+  printf '[Timer]\n# nucleus-instance: dev.nucleus\n' > "$H/$UNITS/nucleus-needs-you-tick.timer"
+  for kind in service timer; do
+    printf '%s\n' "$H/$UNITS/nucleus-needs-you-tick.$kind" > "$S/nucleus-needs-you-tick.$kind.FragmentPath"
+  done
+  printf '%s\n' inactive > "$S/nucleus-needs-you-tick.service.ActiveState"
+  EXTRA_ENV="XDG_CONFIG_HOME=$H/.config$config" run tools/systemd/install.sh --dry-run --remove-job needs-you-tick
+  assert_eq "$RC" 0 "$OUT"
+  assert_contains "$OUT" "remove $H/$UNITS/nucleus-needs-you-tick.timer"
+  assert_not_contains "$OUT" "already removed"
+  [ -f "$H/$UNITS/nucleus-needs-you-tick.timer" ] || fail_test "the dry run removed the timer"
+  EXTRA_ENV="XDG_CONFIG_HOME=$H/.config$config" run tools/systemd/install.sh --remove-job needs-you-tick
+  assert_eq "$RC" 0 "$OUT"
+  assert_not_contains "$OUT" "already removed"
+  [ ! -e "$H/$UNITS/nucleus-needs-you-tick.timer" ] || fail_test "the marked timer was kept"
+  assert_contains "$(logf systemctl)" "disable --now nucleus-needs-you-tick.timer"
+  assert_not_contains "$(logf systemctl)" "disable --now nucleus-needs-you-tick.service"
+done
+
+test_case "systemd --remove-job with a '.' component in XDG_CONFIG_HOME matches the simplified stale own path"
+new_box
+mkdir -p "$H/$UNITS"
+# Both files absent; the manager reports each deleted file's own path in
+# simplified form, while the configured directory ends with "/./".
+for kind in service timer; do
+  printf '%s\n' "$H/$UNITS/nucleus-needs-you-tick.$kind" > "$S/nucleus-needs-you-tick.$kind.FragmentPath"
+  printf '%s\n' inactive > "$S/nucleus-needs-you-tick.$kind.ActiveState"
+done
+for flag in --dry-run ""; do
+  EXTRA_ENV="XDG_CONFIG_HOME=$H/.config/./" run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+  assert_eq "$RC" 0 "$OUT"
+  assert_eq "$(printf '%s\n' "$OUT" | grep -c '^already removed: nucleus-needs-you-tick$')" 1 "$OUT"
+  assert_not_contains "$OUT" "uses a different file"
+done
+assert_not_contains "$(logf systemctl)" "disable"
+assert_not_contains "$(logf systemctl)" "stop"
+
 for installer in launchd systemd; do
   test_case "$installer accepts one exact job list and rejects a partial name"
   new_box

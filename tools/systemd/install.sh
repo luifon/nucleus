@@ -42,9 +42,14 @@ LOGINCTL="${LOGINCTL:-loginctl}"
 NUCLEUS_BIN="${NUCLEUS_BIN:-$WORKSPACE_ROOT/target/release/nucleus}"
 DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 # One spelling of the unit directory for every comparison and destination
-# path: repeated slashes (a trailing slash in XDG_CONFIG_HOME or HOME) are
-# collapsed into one. Symbolic links are not resolved.
+# path, the simplified form the user manager reports as FragmentPath:
+# repeated slashes (a trailing slash in XDG_CONFIG_HOME or HOME) are
+# collapsed into one, then every `.` component (`/./` inside, a trailing
+# `/.`) is removed. `..` components are kept and symbolic links are not
+# resolved.
 DEST="$(printf '%s\n' "$DEST" | tr -s /)"
+while [[ "$DEST" == */./* ]]; do DEST="${DEST//\/.\//\/}"; done
+DEST="${DEST%/.}"
 GENERATED_TAG="GENERATED from tools/jobs.toml"
 
 refuse_legacy_role() {
@@ -166,30 +171,36 @@ done
 for job in $REMOVE_JOBS; do
   service="$DEST/$UNIT_PREFIX-$job.service"
   timer="$DEST/$UNIT_PREFIX-$job.timer"
-  # Both files absent (a repeated cleanup, or a machine that never had the
-  # job): nothing to remove, unless the manager still has a unit of that
-  # name loaded from another file, or still running after its file was
+  # A file present must carry this instance's marker. A unit whose file is
+  # absent (both absent: a repeated cleanup, or a machine that never had
+  # the job) has nothing to remove, unless the manager still has a unit of
+  # that name loaded from another file, or still running after its file was
   # deleted (with or without a reload since). Such a unit is not stopped:
-  # without a file its owner cannot be checked.
-  if ! { [ -e "$service" ] || [ -L "$service" ] || [ -e "$timer" ] || [ -L "$timer" ]; }; then
-    check_absent_unit_fragment "$service"
-    check_absent_unit_fragment "$timer"
-    for unit in "${service##*/}" "${timer##*/}"; do
-      active="$("$SYSTEMCTL" --user show "$unit" -p ActiveState --value)" ||
-        job_selection_error "could not inspect the unit $unit"
-      case "$active" in
-        ""|inactive|failed) ;;
-        *) job_selection_error "unit $unit is still $active but has no unit file; stop it by hand" ;;
-      esac
-    done
-    echo "already removed: $UNIT_PREFIX-$job"
-    continue
-  fi
+  # without a file its owner cannot be checked. Each absent unit is checked
+  # whether or not the other file of the pair exists, before anything is
+  # stopped, disabled or deleted.
+  absent=()
   for path in "$service" "$timer"; do
-    [ -e "$path" ] || [ -L "$path" ] || continue
-    owned_job_file "$path" || job_selection_error "cannot remove unowned unit: $path"
-    check_unit_fragment "$path"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      owned_job_file "$path" || job_selection_error "cannot remove unowned unit: $path"
+      check_unit_fragment "$path"
+    else
+      absent+=("$path")
+    fi
   done
+  for path in ${absent[@]+"${absent[@]}"}; do
+    check_absent_unit_fragment "$path"
+  done
+  for path in ${absent[@]+"${absent[@]}"}; do
+    unit="${path##*/}"
+    active="$("$SYSTEMCTL" --user show "$unit" -p ActiveState --value)" ||
+      job_selection_error "could not inspect the unit $unit"
+    case "$active" in
+      ""|inactive|failed) ;;
+      *) job_selection_error "unit $unit is still $active but has no unit file; stop it by hand" ;;
+    esac
+  done
+  [ "${#absent[@]}" != 2 ] || echo "already removed: $UNIT_PREFIX-$job"
 done
 PLAN="$(mktemp -d)"
 trap 'rm -rf "$PLAN"' EXIT
