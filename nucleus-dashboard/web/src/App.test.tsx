@@ -11,7 +11,7 @@ describe("sidebar", () => {
   test("two groups in order: daily, observability", () => {
     expect(SIDEBAR_GROUPS).toEqual(["daily", "observability"]);
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
-    expect(labels("daily")).toEqual(["home", "Blocked", "operator access", "documents"]);
+    expect(labels("daily")).toEqual(["home", "operator access", "documents"]);
     expect(labels("observability")).toEqual(["status", "diary", "usage"]);
   });
 

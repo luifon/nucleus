@@ -30,7 +30,6 @@ read GET /diary/api/entry
 read GET /diary/api/recent
 read GET /documents/api/audit
 read GET /documents/api/list
-read GET /needs-you/api/list
 read GET /usage/api/limits
 read GET /usage/api/nucleus
 read GET /usage/api/projects

@@ -1,30 +1,5 @@
-import { describe, expect, test } from "vitest";
-import { linkedNumber, needsYouFocus, rowFocus } from "./focus";
+import { expect, test } from "vitest";
 import { clock, initial, LENGTH, pause, remaining, reset, restore, skip, start, tick } from "./focus";
-
-describe("deep links (ADR-046)", () => {
-  test("a parameter names a positive number, with or without #", () => {
-    expect(linkedNumber("21")).toBe(21);
-    expect(linkedNumber("#21")).toBe(21);
-    expect(linkedNumber(" 7 ")).toBe(7);
-    for (const bad of [null, "", "0", "-3", "1.5", "2e3", "abc", "9".repeat(20)]) expect(linkedNumber(bad)).toBeNull();
-  });
-
-  test("a list loaded whole marks the linked row or says it is not there", () => {
-    expect(rowFocus(null, [1, 2])).toBeNull();
-    expect(rowFocus("x", [1, 2])).toBeNull();
-    expect(rowFocus("2", null)).toEqual({ id: 2, loaded: false, found: false });
-    expect(rowFocus("#2", [1, 2])).toEqual({ id: 2, loaded: true, found: true });
-    expect(rowFocus("3", [1, 2])).toEqual({ id: 3, loaded: true, found: false });
-  });
-
-  test("the needs-you page reads ?backup and ?application", () => {
-    expect(needsYouFocus(new URLSearchParams(""))).toBeNull();
-    expect(needsYouFocus(new URLSearchParams("backup=4"))).toEqual({ kind: "backup", param: "4" });
-    expect(needsYouFocus(new URLSearchParams("application=8"))).toEqual({ kind: "job_application", param: "8" });
-  });
-});
-
 
 const MIN = 60_000;
 

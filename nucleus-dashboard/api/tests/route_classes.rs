@@ -127,7 +127,7 @@ async fn every_route_answers_by_its_class() {
     // Every surface is mounted: each prefix appears.
     for prefix in [
         "/api/health", "/usage/api", "/api/dashboard", "/api/home",
-        "/operator/api", "/needs-you/api", "/diary/api", "/documents/api",
+        "/operator/api", "/diary/api", "/documents/api",
         "/documents/files", "/api/local-pages", "/local-pages",
     ] {
         assert!(routes.iter().any(|e| e.path.starts_with(prefix)), "no route under {prefix}");

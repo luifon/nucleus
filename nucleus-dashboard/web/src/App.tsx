@@ -7,7 +7,6 @@ import {
   Activity,
   Gauge,
   ShieldCheck,
-  BellDot,
   AppWindow,
   Menu,
   X,
@@ -19,11 +18,9 @@ import DiaryPage from "./pages/DiaryPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
 import OperatorPage from "./pages/OperatorPage";
-import NeedsYouPage from "./pages/NeedsYouPage";
 import LocalPage from "./pages/LocalPage";
-import { useFetch, usePolling } from "./lib/hooks";
-import { getLocalPages, getNeedsYou, localPagePath, type LocalPageView } from "./lib/api";
-import { badgeText, waitingCount } from "./lib/needsYou";
+import { useFetch } from "./lib/hooks";
+import { getLocalPages, localPagePath, type LocalPageView } from "./lib/api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import UnlockPanel from "./components/UnlockPanel";
 
@@ -47,7 +44,6 @@ const STATUS_PATH = "/status";
 
 export const ROUTES: RouteEntry[] = [
   { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
-  { path: "/needs-you", label: "Blocked", icon: BellDot,         group: "daily",         impl: "scaffolded" },
   { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
@@ -74,10 +70,6 @@ function PendingPage({ label, Icon }: { label: string; Icon: LucideIcon }) {
 export default function App() {
   const [navOpen, setNavOpen] = useState(false);
   const location = useLocation();
-  // ADR-046: the count of what waits on the operator, always visible in the
-  // sidebar and the top bar.
-  const needsYou = usePolling((signal?: AbortSignal) => getNeedsYou(signal), NEEDS_YOU_POLL_MS);
-  const waiting = waitingCount(needsYou.data);
   // ADR-053: the operator's local pages, after the built-in ones.
   const localPages = useFetch((signal) => getLocalPages(signal));
   const available = (localPages.data ?? []).filter((p) => p.available);
@@ -97,9 +89,9 @@ export default function App() {
           aria-hidden
         />
       )}
-      <Sidebar open={navOpen} onClose={() => setNavOpen(false)} waiting={waiting} localPages={available} />
+      <Sidebar open={navOpen} onClose={() => setNavOpen(false)} localPages={available} />
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TopBar onMenuToggle={() => setNavOpen((v) => !v)} navOpen={navOpen} waiting={waiting} localPages={localPages.data ?? []} />
+        <TopBar onMenuToggle={() => setNavOpen((v) => !v)} navOpen={navOpen} localPages={localPages.data ?? []} />
         <div className="flex-1 overflow-auto">
           {/* Keyed by pathname so navigating away from a crashed page
               auto-resets the boundary; sidebar/topbar stay alive. */}
@@ -109,7 +101,6 @@ export default function App() {
               <Route path={STATUS_PATH} element={<StatusPage />} />
               <Route path="/diary" element={<DiaryPage />} />
               <Route path="/operator" element={<OperatorPage />} />
-              <Route path="/needs-you" element={<NeedsYouPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
               <Route path="/usage" element={<UsagePage />} />
               <Route path={localPagePath(":slug")} element={<LocalPage />} />
@@ -125,18 +116,13 @@ export default function App() {
   );
 }
 
-/** How often the always-visible "Blocked" count refreshes. */
-const NEEDS_YOU_POLL_MS = 60_000;
-
 function Sidebar({
   open,
   onClose,
-  waiting,
   localPages,
 }: {
   open: boolean;
   onClose: () => void;
-  waiting: number;
   localPages: LocalPageView[];
 }) {
 
@@ -172,7 +158,7 @@ function Sidebar({
         {SIDEBAR_GROUPS.map((g, i) => (
           <div key={g}>
             {i > 0 && <div className="my-4 border-t border-[var(--color-nucleus-border)]" />}
-            <SidebarSection label={g} items={ROUTES.filter((r) => r.group === g)} onNavigate={onClose} waiting={waiting} />
+            <SidebarSection label={g} items={ROUTES.filter((r) => r.group === g)} onNavigate={onClose} />
           </div>
         ))}
         <LocalPagesNav pages={localPages} onNavigate={onClose} />
@@ -227,12 +213,10 @@ function SidebarSection({
   label,
   items,
   onNavigate,
-  waiting,
 }: {
   label: string;
   items: RouteEntry[];
   onNavigate: () => void;
-  waiting: number;
 }) {
   return (
     <div>
@@ -250,11 +234,6 @@ function SidebarSection({
             >
               <r.icon size={15} strokeWidth={1.75} className="shrink-0" />
               <span>{r.label}</span>
-              {r.path === "/needs-you" && badgeText(waiting) && (
-                <span className="ml-auto rounded-full bg-[var(--color-status-warn)] px-1.5 text-[10px] leading-4 text-[var(--color-nucleus-bg)]">
-                  {badgeText(waiting)}
-                </span>
-              )}
               {r.impl === "pending" && (
                 <span className="ml-auto text-[10px] text-[var(--color-nucleus-faint)] opacity-70">soon</span>
               )}
@@ -269,12 +248,10 @@ function SidebarSection({
 function TopBar({
   onMenuToggle,
   navOpen,
-  waiting,
   localPages,
 }: {
   onMenuToggle: () => void;
   navOpen: boolean;
-  waiting: number;
   localPages: LocalPageView[];
 }) {
   const location = useLocation();
@@ -309,15 +286,6 @@ function TopBar({
       </div>
 
       <div className="flex items-center gap-4 text-xs text-[var(--color-nucleus-faint)]">
-        {badgeText(waiting) && (
-          <NavLink
-            to="/needs-you"
-            className="flex items-center gap-1.5 text-[var(--color-status-warn)] hover:text-[var(--color-nucleus-accent)]"
-          >
-            <BellDot size={12} strokeWidth={2} />
-            <span>{badgeText(waiting)} need you</span>
-          </NavLink>
-        )}
         <ConnectionPill />
       </div>
     </header>

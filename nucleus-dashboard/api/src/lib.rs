@@ -140,14 +140,6 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
     });
     app = app.nest(handlers::dashboard::PREFIX, handlers::dashboard::router(dashboard_state, operator_gate.clone()));
 
-    // What needs you (ADR-046) — the code-built list of what waits on the
-    // operator, from every source's store. Read-only; always mounted (a
-    // missing store is an empty source).
-    let needs_you_state = Arc::new(handlers::needs_you::NeedsYouState {
-        workspace_root: workspace_root.clone(),
-    });
-    app = app.nest(handlers::needs_you::PREFIX, handlers::needs_you::router(needs_you_state, operator_gate.clone()));
-
     // Local pages (ADR-053) — the operator's own static pages, named in
     // `[[dashboard.local_pages]]`. A wrong entry is logged and listed as not
     // available; it never stops the dashboard.
