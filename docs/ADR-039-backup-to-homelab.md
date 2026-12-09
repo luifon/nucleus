@@ -266,13 +266,20 @@ failed item keeps only one message and one count: a further failed run
 replaces the stored message with its own and adds one to the count
 (`observe`, the update of the open failed item), and the report lists
 that item once, with the current message under a key that holds the
-current count. While `notify` is false or no alert channel is set,
-`notify` (`chores/backup/src/lib.rs`) returns without sending and records
-nothing as sent, so no failed run sends anything. After a channel is set (the settings are read again on each
-run of the command), the next wake sends one message for the open failed
-item: the message of its latest failed run, with the count, normally
-once per key on each channel (on WhatsApp once the queue has accepted
-it, on ntfy once it was published). The reason of an earlier failed run
+current count. `notify` (`chores/backup/src/lib.rs`) returns before
+trying any channel when `[backup] notify` is false, and with no channel
+set it has none to try; either way it sends nothing and records nothing
+as sent. An alert is therefore sent only when `[backup] notify` is true
+and at least one channel is set; setting a channel alone sends nothing.
+Once both hold (the settings are read again on each run of the command),
+the next wake sends one message for the open failed item: the stored
+message of its latest failed run, unchanged, normally once per key on
+each channel (on WhatsApp once the queue has accepted it, on ntfy once
+it was published), and each further failed run then sends its own
+latest message under its new key. The count of failed runs goes into
+the key only (`backup-offsite:failed:<id>:<count>`, built in `observe`
+in `core/src/backup_offsite.rs`); it is not part of the message text
+(`failed_alert` in the same file). The reason of an earlier failed run
 of that item is not sent. An alert that a listed channel did not deliver
 (for example `whatsapp-dm` without a target) is tried again the same way
 on a later wake while its item stays open. On ntfy the
