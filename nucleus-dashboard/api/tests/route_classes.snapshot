@@ -1,4 +1,3 @@
-act GET /documents/files/{file}
 act POST /api/home/attention
 act POST /api/home/attention/{id}
 act POST /operator/api/lock-devices
@@ -30,6 +29,7 @@ read GET /diary/api/entry
 read GET /diary/api/recent
 read GET /documents/api/audit
 read GET /documents/api/list
+read GET /documents/files/{file}
 read GET /usage/api/limits
 read GET /usage/api/nucleus
 read GET /usage/api/projects

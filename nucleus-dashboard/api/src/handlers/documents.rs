@@ -13,6 +13,8 @@
 //! the operator", not "looked at").
 //!
 //! File delivery checks the active document row before reading its bytes.
+//! `GET /documents/files/{file}` is a read route like the list (ADR-052,
+//! ninth round): it no longer needs the browser's unlock.
 
 
 use axum::{
@@ -54,7 +56,7 @@ pub fn files_router(
 ) -> Router {
     use crate::route_policy::{Method::Get, Routes};
     Routes::new(FILES_PREFIX, gate)
-        .act(Get, "/{file}", file)
+        .read(Get, "/{file}", file)
         .finish()
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store")))
         .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff")))

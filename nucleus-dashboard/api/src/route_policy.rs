@@ -2,8 +2,8 @@
 //! ruled 2026-11-20), and the class decides the check that runs before the
 //! handler:
 //!
-//! - [`Class::Act`]: the route changes state or returns secret material (the
-//!   documents' files, anything with a token, key or OTP secret). It needs this
+//! - [`Class::Act`]: the route changes state or returns secret material
+//!   (anything with a token, key or OTP secret). It needs this
 //!   browser's short unlock (ADR-040 §6: a one-time code or a passkey,
 //!   `[operator_auth] unlock_minutes`).
 //! - [`Class::Read`]: every other route that returns private or operational

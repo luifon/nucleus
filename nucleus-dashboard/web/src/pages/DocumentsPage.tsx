@@ -1,11 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { File, FileText, Search } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import StatusPill, { type StatusKind } from "@/components/StatusPill";
 import Tabs from "@/components/Tabs";
 import { useFetch } from "@/lib/hooks";
-import { getUnlockStatus } from "@/lib/api";
-import { requestUnlock, subscribeUnlock } from "@/lib/gate";
 import {
   documentFileUrl,
   humanBytes,
@@ -43,28 +41,8 @@ function matches(d: DocumentRow, q: string): boolean {
   );
 }
 
-/** Whether this browser holds the short unlock: the files are secret
- *  material (class act, dashboard access ruled 2026-11-20), so a preview or
- *  a file opens only after it. Re-read when the unlock step closes. */
-function useUnlocked(): [boolean, () => Promise<boolean>] {
-  const [unlocked, setUnlocked] = useState(false);
-  const refresh = async () => {
-    const s = await getUnlockStatus().catch(() => null);
-    setUnlocked(!!s?.unlocked);
-    return !!s?.unlocked;
-  };
-  useEffect(() => {
-    void refresh();
-    return subscribeUnlock((open) => {
-      if (!open) void refresh();
-    });
-  }, []);
-  const ensure = async () => (unlocked || (await refresh()) ? true : (await requestUnlock()) && refresh());
-  return [unlocked, ensure];
-}
-
-function DocumentTile({ d, unlocked, ensure }: { d: DocumentRow; unlocked: boolean; ensure: () => Promise<boolean> }) {
-  const isImage = d.mimetype.startsWith("image/") && unlocked;
+function DocumentTile({ d }: { d: DocumentRow }) {
+  const isImage = d.mimetype.startsWith("image/");
   const tags = parseTags(d.tags);
   const keywords = parseTags(d.keywords);
   const retrieved =
@@ -73,9 +51,7 @@ function DocumentTile({ d, unlocked, ensure }: { d: DocumentRow; unlocked: boole
       : "never sent";
   return (
     <button
-      onClick={async () => {
-        if (await ensure()) window.open(documentFileUrl(d), "_blank", "noopener");
-      }}
+      onClick={() => window.open(documentFileUrl(d), "_blank", "noopener")}
       className="group flex flex-col overflow-hidden rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] text-left transition-colors hover:border-[var(--color-nucleus-accent)]"
     >
       <div className="flex h-36 items-center justify-center overflow-hidden bg-[var(--color-nucleus-bg)]">
@@ -132,7 +108,6 @@ function DocumentTile({ d, unlocked, ensure }: { d: DocumentRow; unlocked: boole
 
 export default function DocumentsPage() {
   const docs = useFetch(listDocuments);
-  const [unlocked, ensure] = useUnlocked();
   const audit = useFetch(listDocumentAudit);
   const [tab, setTab] = useState<TabValue>("library");
   const [query, setQuery] = useState("");
@@ -183,7 +158,7 @@ export default function DocumentsPage() {
           )}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             {filtered.map((d) => (
-              <DocumentTile key={d.id} d={d} unlocked={unlocked} ensure={ensure} />
+              <DocumentTile key={d.id} d={d} />
             ))}
           </div>
         </>
