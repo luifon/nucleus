@@ -174,20 +174,17 @@ const PERSONAS: &[(&str, &str, Option<&str>)] = &[
     ("WhatsApp group persona", "whatsapp", Some("group")),
     ("WhatsApp DM persona", "whatsapp", Some("dm")),
     ("WhatsApp brain-dump persona", "whatsapp", Some("braindump")),
-    ("Dashboard chat persona", "chat", None),
 ];
 
 fn add_persona_rows(
     report: &mut Report,
     identity: &crate::config::Identity,
     jobs: &[String],
-    dashboard_chat: bool,
 ) {
     for &(name, venue, context) in PERSONAS {
         let selected = |job| jobs.is_empty() || jobs.iter().any(|name| name == job);
         let enabled = match venue {
             "whatsapp" => selected("whatsapp"),
-            "chat" => dashboard_chat && selected("nucleus-dashboard"),
             _ => false,
         };
         if !enabled {
@@ -278,9 +275,9 @@ impl Report {
 }
 
 /// Load the settings and build the report (`nucleus instance check`).
-pub fn check(jobs: &[String], dashboard_chat: bool) -> Result<Report> {
+pub fn check(jobs: &[String]) -> Result<Report> {
     let settings = crate::config::Settings::load()?;
     let mut report = Report { paths: Vec::new(), states: Vec::new(), warnings: Vec::new() };
-    add_persona_rows(&mut report, &settings.identity, jobs, dashboard_chat);
+    add_persona_rows(&mut report, &settings.identity, jobs);
     Ok(report)
 }

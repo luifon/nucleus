@@ -1,9 +1,6 @@
-act DELETE /chat/api/chats/{id}
 act GET /documents/files/{file}
 act POST /api/home/attention
 act POST /api/home/attention/{id}
-act POST /chat/api/chats
-act POST /chat/api/chats/{id}/messages
 act POST /operator/api/lock-devices
 act POST /usage/api/refresh
 grant GET /local-pages/{scope}/{grant}/{*path}
@@ -28,9 +25,6 @@ read GET /api/home/layout
 read GET /api/home/study
 read GET /api/home/vault
 read GET /api/local-pages
-read GET /chat/api/chats
-read GET /chat/api/chats/{id}
-read GET /chat/api/info
 read GET /diary/api/agents
 read GET /diary/api/entry
 read GET /diary/api/recent

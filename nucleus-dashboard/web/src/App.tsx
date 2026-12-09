@@ -2,7 +2,6 @@ import { useState, useEffect } from "react";
 import { Routes, Route, NavLink, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
-  MessageSquare,
   BookOpen,
   FolderLock,
   Activity,
@@ -17,7 +16,6 @@ import {
 import StatusPage from "./pages/StatusPage";
 import HomePage from "./pages/HomePage";
 import DiaryPage from "./pages/DiaryPage";
-import ChatPage from "./pages/ChatPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
 import OperatorPage from "./pages/OperatorPage";
@@ -50,7 +48,6 @@ const STATUS_PATH = "/status";
 export const ROUTES: RouteEntry[] = [
   { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
   { path: "/needs-you", label: "Blocked", icon: BellDot,         group: "daily",         impl: "scaffolded" },
-  { path: "/chat",      label: "chat",      icon: MessageSquare,   group: "daily",         impl: "scaffolded" },
   { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
@@ -113,7 +110,6 @@ export default function App() {
               <Route path="/diary" element={<DiaryPage />} />
               <Route path="/operator" element={<OperatorPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
-              <Route path="/chat" element={<ChatPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
               <Route path="/usage" element={<UsagePage />} />
               <Route path={localPagePath(":slug")} element={<LocalPage />} />

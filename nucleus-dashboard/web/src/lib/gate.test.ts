@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { unlockBrowser, passkeyUnlock } from "./api/operator";
-import { deleteChat } from "./api/chat";
+import { startUsageRefresh } from "./api/usage";
 import { ApiError, jsonGet, jsonPost, textGet } from "./api/client";
 import { finishUnlock, requestUnlock, subscribeUnlock } from "./gate";
 
@@ -73,9 +73,9 @@ describe("dashboard access (ruled 2026-11-20): every request through one functio
     return { result, asked };
   }
 
-  test("review DG-5: the chat delete opens the unlock step and is sent once more", async () => {
+  test("review DG-5: an act route of a page opens the unlock step and is sent once more", async () => {
     for (const [name, call, body] of [
-      ["delete chat", () => deleteChat("c1"), { ok: true, deleted: "c1" }],
+      ["usage refresh", () => startUsageRefresh(), { started: true }],
     ] as const) {
       const replies = [locked(), ok(body)];
       const fetchMock = vi.fn(async () => replies.shift()!);

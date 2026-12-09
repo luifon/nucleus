@@ -63,7 +63,6 @@ pub mod skills;
 pub mod tasks;
 pub mod timestamp;
 pub mod usage;
-pub mod venue_turns;
 pub mod vault;
 pub mod turn_tracker;
 pub mod whatsapp_queue;

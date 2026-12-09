@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// ADR-015. Dev: Vite at :5173 proxies the /api, /chat/api and other API
+// ADR-015. Dev: Vite at :5173 proxies the /api and other API
 // routes to the axum server at :8092. Prod: axum serves `dist/` (no Vite).
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -19,7 +19,6 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/api": "http://localhost:8092",
-      "/chat/api": "http://localhost:8092",
       "/tasks/api": "http://localhost:8092",
       "/work/api": "http://localhost:8092",
       "/skills/api": "http://localhost:8092",

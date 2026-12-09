@@ -7,7 +7,9 @@
 //!
 //! 1. venue DBs — `discord.db channel_sessions` (kept from the removed
 //!    Discord bot, ADR-052, for the sessions it recorded), `whatsapp.db chat_sessions`,
-//!    `chat.db obsidian_chats`, `jobs.db jobs`;
+//!    `chat.db obsidian_chats` (kept from the dashboard chat, removed in
+//!    ADR-052's seventh round; nothing writes the file any more),
+//!    `jobs.db jobs`;
 //! 2. `session_index.db indexed_sessions.agent` (ADR-023, long retention;
 //!    the index was removed in ADR-052's sixth round and nothing writes
 //!    the file any more: its rows still label older sessions when usage.db

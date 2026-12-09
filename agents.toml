@@ -34,17 +34,6 @@ diary_key     = "whatsapp"
 persona_venue = "whatsapp"
 capabilities  = ["rotates"]
 
-[[agent]]
-name          = "chat"
-class         = "conversational"
-# Hosted in-process by the nucleus-dashboard daemon; liveness tracks the host.
-launch        = "in-process"
-runtime       = "rust"
-tmux_session  = "nucleus-chat"
-diary_key     = "chat"
-persona_venue = "chat"
-capabilities  = ["rotates"]
-
 # ── scheduled (launchd-cron domain jobs that drive Claude) ──
 
 [[agent]]

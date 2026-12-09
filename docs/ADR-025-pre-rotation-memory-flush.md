@@ -2,7 +2,9 @@
 
 Date: 2026-07-18
 Status: accepted + built (2026-07-18); the rotation became a compaction in
-place on 2026-10-15 (next section)
+place on 2026-10-15 (next section). Amended 2026-12-08 (ADR-052, seventh
+round): the dashboard chat and its daily compaction were removed; the
+WhatsApp bot compacts its sessions as before.
 
 ## As built since 2026-10-15: daily compaction in place
 

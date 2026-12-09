@@ -1,7 +1,7 @@
 # nucleus-dashboard
 
 Unified operator app per [ADR-015](../docs/ADR-015-nucleus-dashboard-unified-operator-app.md).
-Subsumes the standalone `dashboard/`, `chat/`, and `news/api/` crates (the news page was removed in ADR-052, sixth round)
+Subsumes the standalone `dashboard/`, `chat/`, and `news/api/` crates (the news page was removed in ADR-052, sixth round, and the chat in the seventh round)
 into one axum binary serving a React SPA at the origin in
 `$NUCLEUS_PUBLIC_URL` (port 8092).
 
@@ -24,7 +24,7 @@ Two terminals during development:
 # Terminal 1 — axum backend on :8092
 cargo run -p nucleus-dashboard
 
-# Terminal 2 — Vite dev server on :5173 (proxies /api/* and /chat/ws → :8092)
+# Terminal 2 — Vite dev server on :5173 (proxies /api/* and the other API routes → :8092)
 cd nucleus-dashboard/web
 npm install
 npm run dev

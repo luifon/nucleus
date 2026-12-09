@@ -1,8 +1,8 @@
 //! nucleus-dashboard — unified operator app (ADR-015).
 //!
-//! Single axum binary subsuming the standalone `dashboard/` and `chat/`
-//! crates. Serves the React SPA shell + every operator API surface + the
-//! chat API at one origin.
+//! Single axum binary subsuming the standalone `dashboard/` crate. Serves
+//! the React SPA shell and every operator API surface at one origin. The
+//! dashboard chat was removed (ADR-052, seventh round).
 //!
 //! Routes are path-scoped; see ADR-015 §"Routes (axum)". The frontend
 //! lives at `nucleus-dashboard/web/` (React + Vite + Tailwind v4),
@@ -10,27 +10,17 @@
 //! ServeDir at the root.
 
 mod handlers;
-/// ADR-049 S11: chat.db's write function for a returning node's records.
 pub mod route_policy;
 
 /// The Content-Security-Policy of every local page file (ADR-053).
 pub use handlers::local_pages::CSP as LOCAL_PAGE_CSP;
-
-/// chat.db and its migrations (ADR-020).
-pub use handlers::chat::SCHEMA as CHAT_SCHEMA;
-
-pub async fn open_chat_store(root: &std::path::Path) -> Result<sqlx::SqlitePool> {
-    let pool = db::open(&root.join(CHAT_SCHEMA.db)).await?;
-    handlers::chat::ensure_schema(&pool).await?;
-    Ok(pool)
-}
 
 use anyhow::{Context, Result};
 use axum::{
     response::{Html, IntoResponse, Json},
     Router,
 };
-use nucleus_core::{claude_session, config::Settings, db, session_profile};
+use nucleus_core::{config::Settings, db};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -68,7 +58,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         Some(dir) => PathBuf::from(dir),
         None => settings.workspace_root()?.join("nucleus-dashboard/web/dist"),
     };
-    let app = build_app(&settings, &web_dist, true).await?;
+    let app = build_app(&settings, &web_dist).await?;
 
     let port = settings.ports.nucleus_dashboard;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -85,8 +75,8 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 
 /// The dashboard's whole app for `settings`: every surface whose store can
 /// be opened, each route with its class (`route_policy`), and the page from
-/// `web_dist`. `background` starts the daily chat compaction (off in tests).
-pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, background: bool) -> Result<Router> {
+/// `web_dist`.
+pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Result<Router> {
     let settings = settings.clone();
     let workspace_root = settings.workspace_root()?;
     // ADR-040 §6: one operator gate for every route that changes state (the
@@ -118,7 +108,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     let usage_state = Arc::new(usage_state);
     app = app.nest(handlers::usage::PREFIX, handlers::usage::router(usage_state));
 
-    // The Obsidian vault root, for Home and the chat. Tilde-expand the
+    // The Obsidian vault root, for Home and the status page. Tilde-expand the
     // configured vault_path since the config loader does not do it.
     let vault_path_raw = &settings.obsidian.vault_path;
     let vault_root = if let Some(rest) = vault_path_raw.strip_prefix("~/") {
@@ -143,31 +133,12 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path, backgrou
     app = app.merge(handlers::home::mounted(home_state, operator_gate.clone()));
 
     let diary_root_for_dash = workspace_root.join(&settings.diary.root);
-    let chat_pool_for_dash = match db::open(&workspace_root.join("memory/chat.db")).await {
-        Ok(p) => Some(p),
-        Err(_) => None,
-    };
     let dashboard_state = Arc::new(handlers::dashboard::DashboardState {
         vault_path: vault_root.clone(),
         diary_root: diary_root_for_dash,
-        chat_pool: chat_pool_for_dash,
         tunnel_probe_url: settings.public_urls.nucleus.clone(),
     });
     app = app.nest(handlers::dashboard::PREFIX, handlers::dashboard::router(dashboard_state, operator_gate.clone()));
-
-    match init_chat(&workspace_root, &settings, &vault_root).await {
-        Ok(mut state) => {
-            state.gate = operator_gate.clone();
-            let state = Arc::new(state);
-            if background {
-                spawn_daily_compaction(state.clone());
-            }
-            app = app.nest(handlers::chat::PREFIX, handlers::chat::router(state));
-        }
-        Err(e) => {
-            tracing::warn!("nucleus-dashboard: chat init failed: {} — surface disabled", e);
-        }
-    }
 
     // What needs you (ADR-046) — the code-built list of what waits on the
     // operator, from every source's store. Read-only; always mounted (a
@@ -264,7 +235,7 @@ fn infra_routes(gate: Arc<handlers::operator_gate::OperatorGate>) -> Router {
 /// (`LocalPagesState::page_csp`); without them, `frame-src 'none'`.
 fn with_spa(app: Router, web_dist: &std::path::Path, local_pages: Option<Arc<handlers::local_pages::LocalPagesState>>) -> Router {
     // SPA fallback — any path that ServeDir can't resolve (React Router
-    // routes like /news, /chat) returns index.html with 200 so the
+    // routes like /diary, /status) returns index.html with 200 so the
     // client-side router takes over. ServeDir's own not_found_service
     // preserves the 404 status which Playwright + browsers treat as a
     // failed navigation, so we do the fallback ourselves.
@@ -402,113 +373,6 @@ fn forbid_framing(h: &mut axum::http::HeaderMap) {
         h.append(header::CONTENT_SECURITY_POLICY, v);
     }
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-}
-
-async fn init_chat(
-    workspace_root: &std::path::Path,
-    settings: &Settings,
-    vault_path: &std::path::Path,
-) -> Result<handlers::chat::ChatState> {
-    const CHAT_DB_PATH: &str = "memory/chat.db";
-
-    // The one-time dashboard.db → chat.db migration is retired (ADR-016):
-    // chat.db has long existed, so the `if !chat_db.exists()` guard never
-    // fired, and dashboard.db's sole chat is already present in chat.db.
-    let chat_db = workspace_root.join(CHAT_DB_PATH);
-    let pool = open_chat_store(&workspace_root).await?;
-    let pool = Some(pool);
-
-    let persona = nucleus_core::config::resolve_persona(&settings.identity, "chat", None)
-        .context("resolving chat persona")?;
-    let persona_display_name = persona.display_name.clone();
-    // ADR-012: the canvas spec is a VENUE capability, not part of the
-    // persona character — appended here so only chat-hosted sessions ever
-    // learn the block format (WhatsApp/Gmail stay text-only).
-    let persona_body = format!("{}\n\n{}", persona.body, include_str!("canvas_spec.md"));
-
-    let (mut pool_config, ask_options) = session_profile::interactive_pool(
-        &session_profile::ProfileContext {
-            workspace_root,
-            claude: &settings.claude,
-            tmux_session: "nucleus-chat",
-            agent_label: "chat",
-        },
-        persona_body,
-        std::time::Duration::from_secs(60 * 60 * 2),
-    );
-    // Vault answering needs --add-dir; pool fields are public for exactly
-    // this kind of per-venue extension.
-    pool_config.add_dirs = vec![vault_path.to_path_buf()];
-    let sessions = claude_session::SessionPool::new(pool_config);
-
-    Ok(handlers::chat::ChatState {
-        // Replaced by the dashboard's shared gate before the routes mount;
-        // until then every state-changing route is refused.
-        gate: Arc::new(handlers::operator_gate::OperatorGate::new(Default::default())),
-        pool,
-        db_path: chat_db,
-        persona_display_name,
-        vault_path: vault_path.to_path_buf(),
-        workspace_root: workspace_root.to_path_buf(),
-        sessions,
-        ask_options,
-        claude: settings.claude.clone(),
-        background: Default::default(),
-        commit_gate: Default::default(),
-    })
-}
-
-/// Daily 04:00 compaction (ADR-025) of the vault chats' sessions: every
-/// chat in obsidian_chats with a session, active in the last 24 h, is
-/// compacted in place (same session id). The lock under memory/compaction/
-/// makes tools/restart-bots.sh, which restarts the dashboard at the same
-/// minute, wait.
-fn spawn_daily_compaction(state: Arc<handlers::chat::ChatState>) {
-    tokio::spawn(async move {
-        loop {
-            let _lock =
-                nucleus_core::compaction_lock::wait_for_daily_compaction(&state.workspace_root, "chat").await;
-            let pool = match state.connection_pool().await {
-                Ok(pool) => pool,
-                Err(e) => {
-                    tracing::warn!("chat: daily compaction: opening chat.db failed: {e:#}");
-                    continue;
-                }
-            };
-            let rows: Vec<(String, String, String)> = match sqlx::query_as(
-                "SELECT id, claude_session_id, last_active FROM obsidian_chats \
-                 WHERE claude_session_id IS NOT NULL",
-            )
-            .fetch_all(&pool)
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("chat: daily compaction: reading obsidian_chats failed: {e:#}");
-                    continue;
-                }
-            };
-            let stored = rows
-                .into_iter()
-                .map(|(id, session, last_active)| claude_session::StoredSession::new(id, session, &last_active))
-                .collect();
-            let stats = state
-                .sessions
-                .daily_compact(
-                    "chat",
-                    stored,
-                    nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET,
-                )
-                .await;
-            tracing::info!(
-                "chat: daily compaction — considered={} compacted={} skipped={} failed={}",
-                stats.considered,
-                stats.compacted,
-                stats.skipped,
-                stats.failed
-            );
-        }
-    });
 }
 
 /// ADR-053: no answer of the dashboard outside the static local-page route

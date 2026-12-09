@@ -2,7 +2,7 @@
 //! health overview + activity glances + docker + tunnel probe.
 //!
 //! It has no agents-health surface (the `/agents` page was removed,
-//! ADR-052). This hub reads only paths, DBs and tmux.
+//! ADR-052). This hub reads only paths, files and tmux.
 
 use axum::{
     extract::State,
@@ -11,7 +11,6 @@ use axum::{
     Router,
 };
 use serde::Serialize;
-use sqlx::SqlitePool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +20,6 @@ use tokio::process::Command;
 pub struct DashboardState {
     pub vault_path: PathBuf,
     pub diary_root: PathBuf,
-    pub chat_pool: Option<SqlitePool>,
     /// Public dashboard URL for the cloudflared probe. None = skip tunnel
     /// tile entirely.
     pub tunnel_probe_url: Option<String>,
@@ -65,7 +63,6 @@ async fn health(State(s): State<Arc<DashboardState>>) -> Json<HealthOverview> {
 
     checks.push(check_path("vault", &s.vault_path));
     checks.push(check_path("diary", &s.diary_root));
-    checks.push(check_db("chat.db", &s.chat_pool).await);
     checks.push(check_tmux().await);
 
     let ok_count = checks.iter().filter(|c| c.ok).count();
@@ -89,28 +86,6 @@ fn check_path(name: &'static str, p: &std::path::Path) -> HealthCheck {
             name,
             ok: false,
             detail: format!("{}: {}", p.display(), e),
-        },
-    }
-}
-
-async fn check_db(name: &'static str, pool: &Option<SqlitePool>) -> HealthCheck {
-    match pool {
-        None => HealthCheck {
-            name,
-            ok: false,
-            detail: "not opened at startup".into(),
-        },
-        Some(p) => match sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(p).await {
-            Ok(_) => HealthCheck {
-                name,
-                ok: true,
-                detail: "reachable".into(),
-            },
-            Err(e) => HealthCheck {
-                name,
-                ok: false,
-                detail: e.to_string(),
-            },
         },
     }
 }
@@ -151,7 +126,6 @@ async fn check_tmux() -> HealthCheck {
 #[ts(export)]
 struct Glances {
     latest_diary: Option<DiaryGlance>,
-    latest_chat: Option<ChatGlance>,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -162,18 +136,9 @@ struct DiaryGlance {
     first_section: Option<String>,
 }
 
-#[derive(Serialize, ts_rs::TS)]
-#[ts(export)]
-struct ChatGlance {
-    id: String,
-    title: Option<String>,
-    last_active: String,
-}
-
 async fn glances(State(s): State<Arc<DashboardState>>) -> Json<Glances> {
     Json(Glances {
         latest_diary: glance_latest_diary(&s.diary_root).await,
-        latest_chat: glance_latest_chat(&s.chat_pool).await,
     })
 }
 
@@ -214,19 +179,6 @@ async fn glance_latest_diary(diary_root: &std::path::Path) -> Option<DiaryGlance
             .map(|s| s.trim_start_matches("## ").to_string())
     });
     Some(DiaryGlance { agent, date, first_section })
-}
-
-async fn glance_latest_chat(pool: &Option<SqlitePool>) -> Option<ChatGlance> {
-    let pool = pool.as_ref()?;
-    sqlx::query_as::<_, (String, Option<String>, String)>(
-        "SELECT id, title, last_active FROM obsidian_chats
-          ORDER BY last_active DESC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .map(|(id, title, last_active)| ChatGlance { id, title, last_active })
 }
 
 // ─── docker ─────────────────────────────────────────────────────────────────

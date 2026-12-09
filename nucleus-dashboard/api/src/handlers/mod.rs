@@ -1,6 +1,5 @@
 pub mod operator;
 pub mod operator_gate;
-pub mod chat;
 pub mod dashboard;
 pub mod diary;
 pub mod documents;

@@ -7,7 +7,7 @@ committed — whatever fits the operator's privacy posture.
 
 ## How it works
 
-Each conversational venue (WhatsApp, Gmail, the dashboard chat) reads
+Each conversational venue (WhatsApp, Gmail) reads
 a `NUCLEUS_PERSONA_<VENUE>` env var from `.env`. The value is a slug
 (e.g. `assistant`, `robot`) that resolves to `personas/<slug>.md` at
 spawn time. The helper `nucleus_core::config::resolve_persona()`

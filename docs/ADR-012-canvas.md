@@ -1,6 +1,9 @@
 # ADR-012 — Canvas: agent-rendered interactive components in the dashboard chat
 
-**Status:** Accepted + built (2026-07-18; proposed 2026-05-16)
+**Status:** Accepted + built (2026-07-18; proposed 2026-05-16) — Withdrawn
+2026-12-08 (ADR-052, seventh round): the dashboard chat was removed, and the
+canvas with it (`canvas_spec.md`, the block parser and its widgets).
+`memory/chat.db` stays on disk; nothing writes it.
 
 > **As-built (S12, 2026-07-18).** Shipped inside `nucleus-dashboard`
 > per the ADR-015 reframing, incorporating the OpenClaw field notes

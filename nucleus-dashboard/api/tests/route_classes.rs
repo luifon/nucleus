@@ -69,7 +69,6 @@ async fn every_route_answers_by_its_class() {
     let root = d.path().canonicalize().unwrap();
     let ws = root.join("ws");
     let secret = root.join("secret/operator-totp");
-    write(&ws.join("personas/chat-test.md"), "---\ndisplay_name: Test\n---\nA test persona.\n");
     write(
         &ws.join("agents.toml"),
         "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"in-process\"\npersona_venue = \"whatsapp\"\n",
@@ -113,7 +112,6 @@ async fn every_route_answers_by_its_class() {
         std::env::set_var("NUCLEUS_USER_NAME", "op");
         std::env::set_var("NUCLEUS_WORKSPACE_ROOT", &ws);
         std::env::set_var("NUCLEUS_TIER2_DIR", ws.join("t2"));
-        std::env::set_var("NUCLEUS_PERSONA_CHAT", "chat-test");
         // The read handlers that ask docker and tmux find nothing.
         std::env::set_var("DOCKER_HOST", format!("unix://{}", root.join("no-docker.sock").display()));
         std::env::set_var("TMUX_TMPDIR", root.join("tmux"));
@@ -123,13 +121,13 @@ async fn every_route_answers_by_its_class() {
     let mut settings = nucleus_core::config::Settings::load().unwrap();
     use nucleus_core::config::DashboardReads;
     settings.operator_auth.reads = DashboardReads::Device;
-    let app = nucleus_dashboard::build_app(&settings, &root.join("web"), false).await.unwrap();
+    let app = nucleus_dashboard::build_app(&settings, &root.join("web")).await.unwrap();
 
     let routes = table();
     // Every surface is mounted: each prefix appears.
     for prefix in [
         "/api/health", "/usage/api", "/api/dashboard", "/api/home",
-        "/chat/api", "/operator/api", "/needs-you/api", "/diary/api", "/documents/api",
+        "/operator/api", "/needs-you/api", "/diary/api", "/documents/api",
         "/documents/files", "/api/local-pages", "/local-pages",
     ] {
         assert!(routes.iter().any(|e| e.path.starts_with(prefix)), "no route under {prefix}");
@@ -254,7 +252,7 @@ async fn every_route_answers_by_its_class() {
     for mode in [DashboardReads::Open, DashboardReads::Device] {
         settings.operator_auth.reads = mode;
         settings.operator_auth.confirmation = "none".into();
-        let app = nucleus_dashboard::build_app(&settings, &root.join("web"), false).await.unwrap();
+        let app = nucleus_dashboard::build_app(&settings, &root.join("web")).await.unwrap();
         for e in &routes {
             let (status, body) = request(&app, e, None).await;
             match e.class {

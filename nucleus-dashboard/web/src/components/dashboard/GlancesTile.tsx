@@ -1,8 +1,5 @@
 import { Link } from "react-router-dom";
-import {
-  BookOpen,
-  MessageSquare,
-} from "lucide-react";
+import { BookOpen } from "lucide-react";
 import Tile from "@/components/Tile";
 import { type Glances } from "@/lib/api";
 
@@ -20,15 +17,6 @@ export default function GlancesTile({ data }: { data: Glances | null }) {
             label="diary"
             primary={data.latest_diary.first_section ?? `${data.latest_diary.agent} · ${data.latest_diary.date}`}
             secondary={`${data.latest_diary.agent} · ${data.latest_diary.date}`}
-          />
-        )}
-        {data.latest_chat && (
-          <Glance
-            to={`/chat`}
-            Icon={MessageSquare}
-            label="last chat"
-            primary={data.latest_chat.title ?? `chat ${data.latest_chat.id.slice(0, 8)}`}
-            secondary={`active ${relTime(new Date(data.latest_chat.last_active).getTime())}`}
           />
         )}
       </ul>
@@ -67,13 +55,4 @@ function Glance({
       </Link>
     </li>
   );
-}
-
-function relTime(ms: number): string {
-  if (!Number.isFinite(ms)) return "—";
-  const sec = Math.floor((Date.now() - ms) / 1000);
-  if (sec < 60) return `${sec}s ago`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
-  return `${Math.floor(sec / 86400)}d ago`;
 }

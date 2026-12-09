@@ -13,7 +13,7 @@ brain is your existing Claude subscription — no separate API billing.
 | Surface | What you get |
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets, chat against your PARA vault, and the operator pages (Blocked, documents, diary, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (Blocked, documents, diary, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 | **Blocked list** | One code-built list of what waits on the operator (off-site backup problems, session start problems; ADR-046), on the dashboard and as one daily WhatsApp message when it is not empty. Reminders were removed (ADR-052, fourth round). |
 
@@ -92,7 +92,7 @@ reaper keeps the tmux server tidy.
   reachable via a subdomain; you can also just hit `localhost:8092` if you
   don't care about remote access).
 - **An Obsidian vault, PARA-organized** — required for brain-dump capture
-  and the chat surface. The default vault path is
+  and the dashboard's Home page. The default vault path is
   `~/Documents/Obsidian/` (override in `nucleus.toml` under
   `[obsidian].vault_path`). The vault MUST have these eight top-level
   folders, each containing a `README.md` describing what belongs there
@@ -440,6 +440,7 @@ nucleus/
 │   └── gmail/              gmail-metabolism — inbox triage via JARVIS persona (ADR-007)
 ├── nucleus-dashboard/      unified operator app (ADR-015) — axum API + React SPA;
 │                           subsumes the old dashboard/, chat/ and news/api/ crates
+│                           (the chat was removed in ADR-052, seventh round)
 ├── chores/
 │   ├── distiller/          one daily distillation pass (ADR-016; was hourly+weekly)
 ├── tools/
@@ -464,7 +465,7 @@ nucleus/
 - `docs/ADR-009-persona-configurability.md` — venue→persona mapping via `NUCLEUS_PERSONA_<VENUE>`; venue names in code, persona names in config
 - `docs/ADR-010-setup-wizard.md` — guided one-shot Nucleus install (proposed)
 - `docs/ADR-011-perimeter-tailscale.md` — perimeter: Tailscale + Caddy, dashboard at its real hostname
-- `docs/ADR-012-canvas.md` — agent-rendered interactive components in dashboard chat (proposed)
+- `docs/ADR-012-canvas.md` — agent-rendered interactive components in dashboard chat (withdrawn with the chat, ADR-052 seventh round)
 - `docs/ADR-013-vault-ingestion.md` — PDFs/Word/HTML → markdown in the PARA tree (deferred)
 - `docs/ADR-014-obsidian-vault-customization.md` — vault appearance/config for read-mostly operator use
 - `docs/ADR-015-nucleus-dashboard-unified-operator-app.md` — the single operator app + aesthetic guardrails
@@ -512,7 +513,6 @@ tail -f memory/nucleus-dashboard.log
 
 # Watch a bot think live (the tmux window claude is running in)
 tmux attach -t nucleus-whatsapp          # detach: Ctrl-b d
-tmux attach -t nucleus-chat               # Obsidian chat service
 # One-shot scheduled jobs only have a tmux session while they're running:
 tmux attach -t nucleus-distiller          # daily distillation pass
 tmux attach -t nucleus-gmail              # gmail metabolism (was nucleus-jarvis)

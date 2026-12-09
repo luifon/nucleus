@@ -89,10 +89,6 @@ export async function jsonPost<T, B>(path: string, body: B, signal?: AbortSignal
   return write<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, opts);
 }
 
-export async function jsonDelete<T>(path: string, signal?: AbortSignal): Promise<T> {
-  return write<T>(path, { method: "DELETE" }, { signal });
-}
-
 /** URL-search-params builder with omit-undefined semantics. Most
  *  list endpoints take optional filters; this saves every domain
  *  module from re-implementing the same null check. */
