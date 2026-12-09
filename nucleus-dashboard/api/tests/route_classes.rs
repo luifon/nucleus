@@ -119,12 +119,13 @@ async fn every_route_answers_by_its_class() {
     // Every surface is mounted: each prefix appears.
     for prefix in [
         "/api/health", "/usage/api", "/api/dashboard", "/api/home",
-        "/diary/api", "/documents/api",
+        "/documents/api",
         "/documents/files", "/api/local-pages", "/local-pages",
     ] {
         assert!(routes.iter().any(|e| e.path.starts_with(prefix)), "no route under {prefix}");
     }
     assert!(!routes.iter().any(|e| e.path.starts_with("/operator")), "the unlock routes are gone");
+    assert!(!routes.iter().any(|e| e.path.starts_with("/diary")), "the diary API is gone");
     // The open routes are exactly these.
     let open: BTreeSet<(String, &str)> =
         routes.iter().filter(|e| e.class == Class::Open).map(|e| (e.path.clone(), e.method.as_str())).collect();
@@ -178,10 +179,21 @@ async fn every_route_answers_by_its_class() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
         assert!(body.contains("no such API route"), "{method} {path}: {body}");
     }
-    // `/operator` is an unknown page: the same answer as any other.
-    let page = send(&app, "GET", "/operator", "same-origin").await;
-    assert_eq!(page.0, StatusCode::OK);
-    assert_eq!(page, send(&app, "GET", "/no-such-page", "same-origin").await);
+    // So do the removed diary API routes (ADR-052, ninth round).
+    for path in ["/diary/api/agents", "/diary/api/recent", "/diary/api/entry?path=x.md"] {
+        let (status, body) = send(&app, "GET", path, "same-origin").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert!(body.contains("no such API route"), "{path}: {body}");
+    }
+    // `/operator` and `/diary` are unknown pages: the same answer as any
+    // other.
+    let unknown = send(&app, "GET", "/no-such-page", "same-origin").await;
+    assert_eq!(unknown.0, StatusCode::OK);
+    for page in ["/operator", "/diary"] {
+        assert_eq!(send(&app, "GET", page, "same-origin").await, unknown, "{page}");
+    }
+    // The status page's glances still answer, with no diary glance.
+    assert_eq!(send(&app, "GET", "/api/dashboard/glances", "same-origin").await, (StatusCode::OK, "{}".to_string()));
 
     // The list (class read) gives a grant in the frame URL; the file route
     // serves that page with it, and only that page.

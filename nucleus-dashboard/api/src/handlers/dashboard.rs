@@ -19,7 +19,6 @@ use tokio::process::Command;
 #[derive(Clone)]
 pub struct DashboardState {
     pub vault_path: PathBuf,
-    pub diary_root: PathBuf,
     /// Public dashboard URL for the cloudflared probe. None = skip tunnel
     /// tile entirely.
     pub tunnel_probe_url: Option<String>,
@@ -62,7 +61,6 @@ async fn health(State(s): State<Arc<DashboardState>>) -> Json<HealthOverview> {
     let mut checks = Vec::new();
 
     checks.push(check_path("vault", &s.vault_path));
-    checks.push(check_path("diary", &s.diary_root));
     checks.push(check_tmux().await);
 
     let ok_count = checks.iter().filter(|c| c.ok).count();
@@ -122,63 +120,15 @@ async fn check_tmux() -> HealthCheck {
 
 // ─── glances ────────────────────────────────────────────────────────────────
 
+/// The activity glances. The one glance it had, the latest diary entry,
+/// was removed with the diary page (ADR-052, ninth round); the route stays
+/// and answers an empty object.
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
-struct Glances {
-    latest_diary: Option<DiaryGlance>,
-}
+struct Glances {}
 
-#[derive(Serialize, ts_rs::TS)]
-#[ts(export)]
-struct DiaryGlance {
-    agent: String,
-    date: String,
-    first_section: Option<String>,
-}
-
-async fn glances(State(s): State<Arc<DashboardState>>) -> Json<Glances> {
-    Json(Glances {
-        latest_diary: glance_latest_diary(&s.diary_root).await,
-    })
-}
-
-async fn glance_latest_diary(diary_root: &std::path::Path) -> Option<DiaryGlance> {
-    let mut best: Option<(String, String, std::path::PathBuf)> = None;
-    let mut entries = tokio::fs::read_dir(diary_root).await.ok()?;
-    while let Ok(Some(dirent)) = entries.next_entry().await {
-        let agent_dir = dirent.path();
-        if !dirent.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let agent = agent_dir.file_name()?.to_str()?.to_string();
-        let mut latest: Option<String> = None;
-        let mut entries = tokio::fs::read_dir(&agent_dir).await.ok()?;
-        while let Ok(Some(d)) = entries.next_entry().await {
-            let name = d.file_name().into_string().ok()?;
-            let stem = name.strip_suffix(".md")?;
-            if stem.starts_with('_') {
-                continue;
-            }
-            if latest.as_deref().is_none_or(|cur| stem > cur) {
-                latest = Some(stem.to_string());
-            }
-        }
-        if let Some(date) = latest {
-            if best.as_ref().is_none_or(|(_, bd, _)| date > *bd) {
-                let path = agent_dir.join(format!("{date}.md"));
-                best = Some((agent, date, path));
-            }
-        }
-    }
-    let (agent, date, path) = best?;
-    let first_section = tokio::fs::read_to_string(&path).await.ok().and_then(|content| {
-        content
-            .lines()
-            .skip_while(|l| !l.starts_with("## "))
-            .next()
-            .map(|s| s.trim_start_matches("## ").to_string())
-    });
-    Some(DiaryGlance { agent, date, first_section })
+async fn glances() -> Json<Glances> {
+    Json(Glances {})
 }
 
 // ─── docker ─────────────────────────────────────────────────────────────────

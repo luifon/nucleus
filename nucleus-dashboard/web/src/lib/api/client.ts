@@ -56,15 +56,6 @@ export async function jsonGet<T>(path: string, signal?: AbortSignal): Promise<T>
   return res.json() as Promise<T>;
 }
 
-/** A read route that answers plain text (a vault note, a diary entry). */
-export async function textGet(path: string, signal?: AbortSignal): Promise<string> {
-  const res = await send(path, {}, { signal });
-  if (!res.ok) {
-    throw new ApiError(path, res.status, await readErrorMessage(res, path));
-  }
-  return res.text();
-}
-
 /** A state-changing request: through `send`. */
 async function write<T>(path: string, init: RequestInit, opts: WriteOptions): Promise<T> {
   const res = await send(path, init, opts);

@@ -2,7 +2,6 @@ import { useState, useEffect } from "react";
 import { Routes, Route, NavLink, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
-  BookOpen,
   FolderLock,
   Activity,
   Gauge,
@@ -13,7 +12,6 @@ import {
 } from "lucide-react";
 import StatusPage from "./pages/StatusPage";
 import HomePage from "./pages/HomePage";
-import DiaryPage from "./pages/DiaryPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
 import LocalPage from "./pages/LocalPage";
@@ -43,7 +41,6 @@ export const ROUTES: RouteEntry[] = [
   { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
-  { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
   { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
 ];
 
@@ -95,7 +92,6 @@ export default function App() {
             <Routes>
               <Route path={HOME_PATH} element={<HomePage />} />
               <Route path={STATUS_PATH} element={<StatusPage />} />
-              <Route path="/diary" element={<DiaryPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
               <Route path="/usage" element={<UsagePage />} />
               <Route path={localPagePath(":slug")} element={<LocalPage />} />

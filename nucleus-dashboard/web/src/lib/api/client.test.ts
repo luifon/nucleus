@@ -2,7 +2,7 @@
 // round): each request is sent once, and a refusal is an ordinary error.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { ApiError, jsonGet, jsonPost, textGet } from "./client";
+import { ApiError, jsonGet, jsonPost } from "./client";
 import { startUsageRefresh } from "./usage";
 
 afterEach(() => {
@@ -15,7 +15,6 @@ describe("every request is sent once", () => {
     vi.stubGlobal("fetch", fetchMock);
     for (const call of [
       () => jsonGet("/usage/api/status"),
-      () => textGet("/diary/api/entry"),
       () => jsonPost("/api/home/attention", { title: "x" }),
       () => startUsageRefresh(),
     ]) {

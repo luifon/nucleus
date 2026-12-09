@@ -8,7 +8,6 @@ import type { TunnelResp } from "./generated/TunnelResp";
 
 export type { HealthCheck } from "./generated/HealthCheck";
 export type { HealthOverview } from "./generated/HealthOverview";
-export type { DiaryGlance } from "./generated/DiaryGlance";
 export type { Glances } from "./generated/Glances";
 export type { DockerContainer } from "./generated/DockerContainer";
 export type { DockerResp } from "./generated/DockerResp";

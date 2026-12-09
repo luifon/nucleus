@@ -121,10 +121,8 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
     home_state.prepare_ledger().await;
     app = app.merge(handlers::home::mounted(home_state));
 
-    let diary_root_for_dash = workspace_root.join(&settings.diary.root);
     let dashboard_state = Arc::new(handlers::dashboard::DashboardState {
         vault_path: vault_root.clone(),
-        diary_root: diary_root_for_dash,
         tunnel_probe_url: settings.public_urls.nucleus.clone(),
     });
     app = app.nest(handlers::dashboard::PREFIX, handlers::dashboard::router(dashboard_state));
@@ -144,11 +142,8 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
     ));
     app = app.merge(handlers::local_pages::mounted(local_pages.clone()));
 
-    // Diary router — per ADR-004, every bot writes to
-    // memory/diaries/<agent>/<YYYY-MM-DD>.md.
-    let diary_root = workspace_root.join(&settings.diary.root);
-    let diary_state = Arc::new(handlers::diary::DiaryState { root: diary_root });
-    app = app.nest(handlers::diary::PREFIX, handlers::diary::router(diary_state));
+    // The diary page and its API were removed (ADR-052, ninth round); the
+    // diaries under memory/diaries/ are still written (ADR-004).
 
     // Documents library viewer (ADR-018) — READ-ONLY over the TS-owned
     // documents.db (db::open_read_only; never db::open, whose
@@ -209,7 +204,7 @@ fn infra_routes() -> Router {
 /// (`LocalPagesState::page_csp`); without them, `frame-src 'none'`.
 fn with_spa(app: Router, web_dist: &std::path::Path, local_pages: Option<Arc<handlers::local_pages::LocalPagesState>>) -> Router {
     // SPA fallback — any path that ServeDir can't resolve (React Router
-    // routes like /diary, /status) returns index.html with 200 so the
+    // routes like /documents, /status) returns index.html with 200 so the
     // client-side router takes over. ServeDir's own not_found_service
     // preserves the 404 status which Playwright + browsers treat as a
     // failed navigation, so we do the fallback ourselves.

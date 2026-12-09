@@ -12,7 +12,7 @@ describe("sidebar", () => {
     expect(SIDEBAR_GROUPS).toEqual(["daily", "observability"]);
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
     expect(labels("daily")).toEqual(["home", "documents"]);
-    expect(labels("observability")).toEqual(["status", "diary", "usage"]);
+    expect(labels("observability")).toEqual(["status", "usage"]);
   });
 
   test("home and system status have separate routes", () => {
@@ -90,6 +90,13 @@ describe("registered screens", () => {
     const render = (path: string) => renderToStaticMarkup(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
     expect(render("/operator")).toBe(render("/no-such-page"));
     expect(render("/operator")).not.toContain("operator access");
+  });
+
+  // ADR-052 ninth round: the diary page is gone too.
+  test("/diary renders as any other unknown page", () => {
+    const render = (path: string) => renderToStaticMarkup(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
+    expect(render("/diary")).toBe(render("/no-such-page"));
+    expect(render("/diary")).not.toContain('href="/diary"');
   });
 });
 

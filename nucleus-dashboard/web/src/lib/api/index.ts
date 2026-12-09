@@ -5,6 +5,5 @@
 
 export * from "./client";
 export * from "./health";
-export * from "./diary";
 export * from "./dashboard";
 export * from "./localPages";
