@@ -6,6 +6,11 @@
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard
 operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+2026-12-09 (ADR-052, ninth round): the dashboard's operator authentication
+was removed; `[operator_auth]` is retired and `nucleus operator-auth` is gone.
+The operator gate, the route class `act`, the device cookie and the short
+unlock described below are the removed implementation; the route classes
+are now `read` (with a cross-site refusal), `open` and `grant`.
 
 
 ## Rules for builders
@@ -7849,6 +7854,10 @@ coordinator's rulings. Every finding was confirmed against the code.
 
 ## Dashboard: the operator gate on every state-changing route
 
+2026-12-09 (ADR-052, ninth round): the operator gate was removed. No route
+needs an unlock; every read route, state-changing ones included, refuses a
+cross-site request.
+
 Ruling (after review C12-02, revised 2026-11-20): every route of the
 dashboard API that changes state requires the operator gate; of the read
 routes, only those that return material a local process could not read from
@@ -8810,6 +8819,10 @@ device_days` (default 30) days. The gate accepts it only on read routes
   reads.
 
 ### Routes by class
+
+2026-12-09 (ADR-052, ninth round): the classes `act` and the device
+cookie of `read` were removed; `nucleus-dashboard/api/tests/route_classes.snapshot`
+lists the current routes and classes.
 
 **Act: the short unlock** (38 routes)
 

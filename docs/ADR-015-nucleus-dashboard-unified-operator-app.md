@@ -6,7 +6,12 @@ compaction and its status page check and glance were removed. The dashboard
 serves Home, Blocked, operator access, documents, status, diary, usage and
 the local pages. Amended 2026-12-08 (ADR-052, eighth round): the Blocked
 page, its sidebar entry and badge and its API were removed with the list
-(ADR-046).
+(ADR-046). Amended 2026-12-09 (ADR-052, ninth round): the operator access
+page (`/operator`) and the browser unlock were removed; the dashboard
+stays reachable only over the tailnet, every read route refuses a
+cross-site request, and no route needs an unlock. The diary page
+(`/diary`), its API and the status page's diary glance were removed too.
+The dashboard serves Home, documents, status, usage and the local pages.
 
 > **Updated by [[ADR-016]] (2026-05-24).** Two surfaces below were built then
 > **deleted**, so read the surface + route tables with these substitutions:

@@ -11,6 +11,8 @@ back automatically. The text below describes the removed design.
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard
 operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+2026-12-09 (ADR-052, ninth round): the dashboard's operator authentication
+was removed; `[operator_auth]` is retired and `nucleus operator-auth` is gone.
 
 
 Date: 2026-11-11

@@ -15,6 +15,8 @@ implementation.
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard
 operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+2026-12-09 (ADR-052, ninth round): the dashboard's operator authentication
+was removed; `[operator_auth]` is retired and `nucleus operator-auth` is gone.
 
 
 Date: 2026-11-11
@@ -67,7 +69,8 @@ the decisions of the review rounds are in
   and purges.
 - [[ADR-035]] — the credential exclusions of vault search apply to the
   Obsidian credential notes that stay in the vault.
-- [[ADR-015]] — the dashboard operator gate covers the
+- [[ADR-015]] (2026-12-09: the operator gate was removed, ADR-052 ninth
+  round) — the dashboard operator gate covers the
   broker unlock and the input of the live login view need a fresh passkey
   or TOTP confirmation.
 - [[ADR-033]] — browser tasks run as tasks; a login step that needs the

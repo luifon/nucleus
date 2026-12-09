@@ -5,6 +5,8 @@ eighth rounds 2026-12-08)
 Status: accepted. Decision 1, round 2 and the third to eighth rounds are
 done on the branch that contains this ADR. Decision 3 is a plan
 for later rounds.
+2026-12-09: the ninth round (the dashboard's operator unlock and the
+diary page) is added and done on the branch that contains it.
 
 ## Context
 
@@ -46,6 +48,8 @@ ordinary work, and the machinery was much larger than the problem it was
 built for. The operator judged that no part was worth keeping. Dashboard
 operator authentication, which used to live under `[approvals.dashboard]`,
 stays under `[operator_auth]`.
+2026-12-09, ninth round: the dashboard's operator authentication was
+removed and `[operator_auth]` is a retired section.
 
 **Session write sandbox (ADR-041).** Removed. The sandbox limited where a
 session could write. It was removed together with approvals, and the delete
@@ -458,6 +462,7 @@ unchanged.
   into the main file when that connection closes. The data does not
   change.
 - The chat's diary (`memory/diaries/chat/`) stays; the diary page shows it.
+  2026-12-09, ninth round: the diary page was removed; the files stay.
 - `core::compaction_lock` stays, and `claude_session::duration_until_next_compaction`
   with it. It is the Rust side of the lock protocol that the WhatsApp bot's
   TypeScript copy (`compaction_lock.ts`) and `tools/restart-bots.sh` share.
@@ -472,6 +477,8 @@ unchanged.
   carry them, and the vault check accepts them.
 - The other pages stay: Home, Blocked, operator access, documents, status,
   diary, usage and the local pages, with the operator gate.
+  2026-12-09, ninth round: operator access with the operator gate, and the
+  diary page, were removed.
 
 **What the operator loses.** The chat in the dashboard, its canvas widgets
 and the view of past chats; the chats stay in `memory/chat.db` without a
@@ -549,7 +556,108 @@ operator runs `nucleus backup offsite report`, or reads
 The dashboard no longer has the Blocked page or the count in its sidebar
 and top bar.
 
+## Ninth round (2026-12-09)
+
+On 2026-12-09 the operator decided to remove the "Operator access" page
+(`/operator`) and the unlock it gives, and, the same day, the diary page
+(`/diary`). The dashboard is reachable only over the tailnet (ADR-015), and
+its read routes were already open to the tailnet by default
+(`[operator_auth] reads = "open"`). Before the removal every user was
+checked with `rg operator_auth` and `rg -i unlock`. Each removal is its own
+commit.
+
+**The documents' files.** `GET /documents/files/{file}` stays, reachable
+over the tailnet without the unlock, together with the documents list and
+the image previews. This is the operator's decision of 2026-12-09, part of
+this round, in a commit of its own ("Serve the documents' files without the
+unlock"). That commit's message was written before the decision and says
+it can be dropped at review; the decision replaces that sentence.
+
+**The operator unlock (ADR-040 §6, ADR-053 "`__Host-` cookie names").**
+Removed: the operator access page with its route and sidebar entry, the
+confirmation and unlock components, the page's unlock-and-retry step
+(`lib/gate.ts`) with its tests, the passkey helpers of the page, the gate's
+API (`handlers/operator.rs`: `/operator/api/unlock` GET and POST, `/lock`,
+`/lock-devices`, `/passkey/options`, `/passkey/unlock`,
+`/passkey/register/options`, `/passkey/register`), the gate itself
+(`handlers/operator_gate.rs`: the unlock cookie and its tokens, the device
+cookie, the passkey ceremony cookie, the cookie names and the layer that
+expired the names from before 2026-12-07), the route class `act` and the
+device cookie check of the class `read` with the `reads = "device"` mode,
+`core::operator_auth` (the one-time code with its check state and
+lockouts, the passkeys, the device key and epoch), the terminal command
+`nucleus operator-auth` with the WhatsApp notices it and the gate queued,
+the `[operator_auth]` settings and the generated wire types only these
+used. A page request now goes out once, and a refusal is shown as any
+other error. A request to `/operator` gets the answer of any unknown page;
+every former `/operator/api/...` route gets the JSON 404 of an unknown API
+path. The binary answers `nucleus operator-auth` as an unknown command. A
+`nucleus.toml` that still has `[operator_auth]` (any key, `reads =
+"device"` included) loads with one warning line naming the section. The
+extra warning for `[approvals.dashboard]`, which said to move it to
+`[operator_auth]`, is removed with that section.
+
+**The former act routes.** Five routes needed the unlock:
+
+| Route | After this round |
+| --- | --- |
+| `GET /documents/files/{file}` | read route, without the unlock (above) |
+| the needs-me list's two POSTs under `/api/home/` (`attention` and `attention/{id}`) | read routes, without the unlock; their own same-origin check stays |
+| `POST /usage/api/refresh` | read route, without the unlock; its one-at-a-time rule stays |
+| `POST /operator/api/lock-devices` | removed |
+
+**The cross-site refusal stays.** The gate refused a cross-site request
+(`same_origin::cross_site_reason`, 403) before any other check, for every
+act and read route. That refusal is now one layer that `route_policy::Routes`
+puts on every route of the class `read`, whatever its method; the usage
+refresh gets its cross-site check only from that layer. The route table
+keeps the classes `read`, `open` (health and the static page) and `grant`
+(the local pages' files). `tests/route_classes.rs` requests every recorded
+read route cross-site (403) and same-origin without a cookie (no 401 or
+403), and the snapshot lists every route's class. A route that is not a
+GET must be a read route.
+
+**The diary page.** Removed: the diary page with its route and sidebar
+entry, its entry card, its API client and the plain-text helper only it
+used, `handlers/diary.rs` with `/diary/api/agents`, `/recent` and `/entry`,
+the status page's latest-diary glance and the diary folder check of the
+status health overview, and the generated wire types `Agent`, `Entry` and
+`DiaryGlance`. `/diary` is an unknown page and `/diary/api/...` an unknown
+API path. The status page's glances route stays and answers an empty
+object; the diary glance was its only one.
+
+**What stays, and why.**
+
+- `core::diary`, every writer of the diaries, the distiller, the `[diary]`
+  settings and the files under `memory/diaries/` (ADR-004). Nothing deletes
+  a diary file.
+- `random_hex` moved to `core::secret`: the local pages' grants and
+  `memory_files` use it.
+- `runner_secret_dirs` still hides `~/.config/nucleus` from a worker; it no
+  longer reads the `[operator_auth]` paths. A code secret or passkey file
+  that was configured outside that folder is therefore no longer hidden
+  from a worker, so the README tells the operator to delete those files.
+- `operator` and `diary` stay reserved local page slugs, as the names of
+  the other removed pages do.
+- The local pages' check of a live page's address keeps the public URL and
+  the loopback address as the dashboard's own origins; the passkey origin
+  is no longer one of them.
+- The files the unlock wrote stay on disk until the operator deletes them
+  (README "Remove round 9 settings and files").
+
+**What the operator loses.** A second confirmation before a change or a
+document file: any browser on the tailnet that opens the dashboard (and
+any client there that sends no cross-site headers, such as `curl`) can add
+and edit items of the needs-me list, start a usage refresh and open the
+documents' files, as it could already read every other route. The device
+read mode, the terminal command and its notices are gone. The diary page
+and the latest-diary glance are gone; the diaries are read as files.
+
 ## Consequences
+
+**At install after round 9.** The README section "Remove round 9 settings
+and files" lists the setting to delete and the files the unlock wrote. No
+job or unit changes.
 
 **At install after round 8.** The README section "Remove round 8 jobs and
 settings" lists the job to unload, the settings to delete and the file
@@ -580,7 +688,8 @@ the home server's off-site key change.
 `[[models.level]]`, the learner notice keys or the profile-only `[agents]`
 keys still loads; each retired section is ignored with one warning line. The
 operator should remove those sections, and move any `[approvals.dashboard]`
-settings to `[operator_auth]` first. The `services-check` job must be
+settings to `[operator_auth]` first (2026-12-09, ninth round: not any more;
+`[operator_auth]` is retired too, so both are deleted). The `services-check` job must be
 unloaded and its unit file removed. The approval hooks are removed with
 `tools/hooks/uninstall-approvals.sh` (run with `--dry-run` first), the
 profile session-start hook is removed from the Claude Code settings, and the
@@ -615,10 +724,11 @@ with 4,239 lines added and 62,139 lines removed
 
 | ADR | Status line after this round |
 | --- | --- |
+| ADR-004 | Amended 2026-12-09 (ninth round): the dashboard's diary page and its API were removed; the diaries, their writers and the distiller are unchanged. |
 | ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
 | ADR-012 | Withdrawn 2026-12-08 (seventh round). The canvas was removed with the dashboard chat. |
-| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. |
+| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. Amended 2026-12-09 (ninth round): the operator access page and the browser unlock were removed (every read route refuses a cross-site request; no route needs an unlock), and the diary page with its API and the status page's diary glance. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
 | ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. |
 | ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. |
@@ -629,7 +739,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
 | ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. Amended 2026-12-08 (eighth round): off-site problems are no longer on a standing list; the alerts and `nucleus backup offsite report` stay. |
 | ADR-038 | Withdrawn 2026-12-07. Skill suggestions and the transcript sweep were removed in the fourth round. |
-| ADR-040 | Withdrawn 2026-12-05. |
+| ADR-040 | Withdrawn 2026-12-05. Its §6, the dashboard confirmation kept after the withdrawal under `[operator_auth]`, was removed 2026-12-09 (ninth round). |
 | ADR-041 | Delete guard active. Write sandbox and reminder command authorization removed 2026-12-05. |
 | ADR-042 | Withdrawn 2026-12-06. |
 | ADR-043 | Withdrawn 2026-12-07 (sixth round). Revised 2026-12-05: no automatic rollback. |
@@ -639,6 +749,13 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-047 | Replaced 2026-12-06. Node placement and the vault sync service were removed in round 2. |
 | ADR-048 | Withdrawn 2026-12-06. The earlier majority-election prototype had already been rolled back. |
 | ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. |
+| ADR-053 | Amended 2026-12-09 (ninth round): the dashboard sets and reads no sign-in cookie any more (the `__Host-` names, the development names and the expiry of the old names were removed with the unlock); the local pages, their grants and their frame rules are unchanged. |
+
+2026-12-09, ninth round: ADR-036, ADR-043, ADR-045, ADR-046, ADR-047 and
+ADR-049, and the implementation notes of ADR-043, ADR-045, ADR-046,
+ADR-047 and ADR-049, said in a 2026-12-05 update that dashboard operator
+authentication uses `[operator_auth]` and `nucleus operator-auth`; each got
+a dated line that both were removed.
 
 ## Where the full earlier code is kept
 

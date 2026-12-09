@@ -4,6 +4,13 @@ Date: 2026-12-07
 Status: accepted, implemented. Amended 2026-12-07: the sign-in cookies
 have `__Host-` names over https, the old names are only expired, and the
 operator signs in again once ("`__Host-` cookie names" below).
+Amended 2026-12-09 (ADR-052, ninth round): the dashboard's operator unlock
+was removed. The dashboard sets and reads no sign-in cookie, the read policy
+(`[operator_auth] reads`) and the passkey origin are gone, and every read
+route, the local pages' list included, refuses a cross-site request. The
+grants, the file route and the frame rules below are unchanged; what this
+ADR says about the device and unlock cookies describes the removed
+implementation.
 
 ## Context
 
@@ -86,6 +93,8 @@ never stops the dashboard. The list checks again, at each request, that
 
 ### Routes
 
+- 2026-12-09 (ADR-052, ninth round): the read policy below was removed; the
+  list answers every same-origin request and refuses a cross-site one.
 - `GET /api/local-pages`, class read: under the dashboard's read policy
   (`[operator_auth] reads`), the same as every other read route. Every
   entry with `slug`, `title`, `kind` (`static` or `live`), `available`,
@@ -418,6 +427,11 @@ answer (the page, a deep link, an open and a read API answer, a refusal,
 an unknown API path, an asset, a missing asset, the page's 500).
 
 #### `__Host-` cookie names (changed 2026-12-07)
+
+2026-12-09 (ADR-052, ninth round): removed with the operator unlock. The
+dashboard sets no cookie under any of the names below, reads none, and no
+longer expires the names from before 2026-12-07; a browser that still has
+one sends it to no effect until it expires.
 
 Until 2026-12-07 the dashboard's cookies (device, unlock, passkey
 ceremony) omitted `Domain` and were `HttpOnly` and `SameSite=Strict`, but

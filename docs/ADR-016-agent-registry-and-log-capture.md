@@ -128,6 +128,7 @@ the persona `display_name`, and exposes the run-log. Tiles group by `class`;
 expanding shows the run-log (transcript pointers) for tmux agents or the
 launchd log tail for launchd agents. `/cron` keeps its launchctl-eye-view;
 `/diary` keeps its own discovery; `/status` summarizes agents by status.
+(2026-12-09, ADR-052 ninth round: the `/diary` page was removed.)
 
 ## Future work
 

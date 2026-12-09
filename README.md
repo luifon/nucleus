@@ -13,7 +13,7 @@ brain is your existing Claude subscription — no separate API billing.
 | Surface | What you get |
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (documents, diary, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (documents, status, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 
 ## Architecture at a glance
@@ -585,7 +585,7 @@ cd messaging/whatsapp && npm run discover
 
 ## Remove features retired by ADR-052
 
-ADR-052 lists the features removed from 2026-12-05 to 2026-12-08. On each
+ADR-052 lists the features removed from 2026-12-05 to 2026-12-09. On each
 machine that ran the earlier build, do the following from the checkout that
 contains this update.
 
@@ -845,7 +845,7 @@ the `nucleus-dashboard` job stays and keeps its unit.
   session labels. The scheduled backup opens it for its copy and may fold
   a leftover WAL file into it; the data does not change.
   The chat's diary (`memory/diaries/chat/`) stays and the diary page
-  shows it. `memory/compaction/chat.lock` exists only if the dashboard
+  shows it (2026-12-09: the diary page was removed; the files stay). `memory/compaction/chat.lock` exists only if the dashboard
   stopped during a compaction; `tools/restart-bots.sh` ignores it once
   its process is gone, and it can be moved to the Trash.
 
@@ -889,6 +889,46 @@ start problems are now reported once, when they happen.
   stay in the WhatsApp outbound queue, and its watermark rows stay in the
   chore state store.
 
+### Remove round 9 settings and files (2026-12-09)
+
+The dashboard's operator access page (`/operator`) and its unlock, the
+`nucleus operator-auth` command and the diary page (`/diary`) were removed
+(ADR-052, ninth round). No job or unit changes: the `nucleus-dashboard` job
+stays and keeps its unit. The diaries under `memory/diaries/` stay and are
+still written.
+
+- In `nucleus.toml`, delete the `[operator_auth]` section. It loads with
+  one warning line until it is removed. If an old `[approvals.dashboard]`
+  section is still there, delete it too; do not move it anywhere.
+- Delete the files the unlock wrote. Nothing reads them any more, and
+  some of them are secrets: the one-time code's secret, the passkeys'
+  public keys and the device cookie key. A worker's sandbox
+  (`runner_secret_dirs` in `core/src/tasks.rs`) still hides
+  `~/.config/nucleus`, but it no longer reads `[operator_auth]`, so a
+  secret or passkey file that `totp_secret_file` or `passkey_file` placed
+  outside that folder is no longer hidden from a worker. Before you delete
+  the section, note those two paths (defaults
+  `~/.config/nucleus/operator-totp` and `~/.config/nucleus/operator-passkeys`).
+  Then, for each file below, check that it exists (`ls -la <file>`) and
+  delete it, or move it to the Trash:
+  - the code secret: `<totp_secret_file>`, and next to it
+    `<totp_secret_file>.used`, `<totp_secret_file>.locked`,
+    `<totp_secret_file>.state`, and a leftover temporary file with the
+    secret's extension replaced by `.tmp` (`operator-totp.tmp` for the
+    default);
+  - in the code secret's folder: `dashboard-device-key`,
+    `dashboard-device-epoch`, and any leftover
+    `.dashboard-device-key.<number>.tmp` or
+    `.dashboard-device-epoch.<number>.tmp`;
+  - the passkeys: `<passkey_file>`, and next to it `<passkey_file>.lock`
+    and `<passkey_file>.tmp`.
+  Keep `~/.config/nucleus` itself: other settings and secrets live there.
+- `nucleus operator-auth` is gone; a script of yours that runs it must
+  drop it. Every browser that had unlocked the dashboard keeps its old
+  cookies until they expire; the dashboard ignores them.
+- The dashboard is reachable without a sign-in by any browser that can
+  reach it, so keep it on the tailnet only (ADR-015).
+
 ### Remove installed ADR-040 hooks
 
 Run these commands to remove the approvals hooks.
@@ -909,10 +949,9 @@ Remove the legacy `[approvals]`, `[sandbox]`, `[checked_output]`,
 `[[service]]`, `[instance]` and `[[models.level]]` sections from
 `nucleus.toml`, the skill learner's notice keys and the profile-only `[agents]`
 keys. Nucleus ignores each of them with one warning line until they are removed.
-If you use dashboard confirmation, move the authenticator settings from
-`[approvals.dashboard]` to `[operator_auth]` before deploying the new
-binary. Use `nucleus operator-auth` for authenticator setup
-and recovery. If you previously installed the user-level Claude Code sandbox
+Remove `[approvals.dashboard]` and `[operator_auth]` as well; the
+dashboard confirmation was removed on 2026-12-09 (ADR-052, ninth round, see
+"Remove round 9 settings and files"). If you previously installed the user-level Claude Code sandbox
 fallback, remove the installer-owned `sandbox` settings from your Claude
 settings file. To update the delete guard on that machine, build and
 install its standalone binary.

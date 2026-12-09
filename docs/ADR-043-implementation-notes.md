@@ -8,6 +8,8 @@ describe was removed; see the status note in
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard
 operator authentication uses `[operator_auth]` and `nucleus operator-auth`.
+2026-12-09 (ADR-052, ninth round): the dashboard's operator authentication
+was removed; `[operator_auth]` is retired and `nucleus operator-auth` is gone.
 
 
 Status: implemented 2026-11-12, not installed on the live system. These
@@ -625,7 +627,8 @@ Use the installed launchd prefix in the commands below. The default is
 4. Merge the reviewed update into `main` with
    `git merge --no-ff <reviewed-branch>` and verify the result with
    `git log --oneline -1`. Move any settings from
-   `[approvals.dashboard]` to `[operator_auth]` before installing. Remove
+   `[approvals.dashboard]` to `[operator_auth]` before installing
+   (2026-12-09, ADR-052 ninth round: both sections are retired). Remove
    the retired `[approvals]` and `[sandbox]` sections when ready. Keep the
    saved configuration in case you return to the previous release.
 5. Install the signed binary without a check window. Protocol 4 cannot

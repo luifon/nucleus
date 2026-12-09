@@ -2,6 +2,11 @@
 
 **Status:** Accepted (2026-05-12) — partially superseded by [[ADR-016]] (2026-05-24)
 
+2026-12-09 (ADR-052, ninth round): the dashboard's diary page (`/diary`),
+its API (`/diary/api/...`) and the status page's latest-diary glance were
+removed. The diaries under `memory/diaries/`, their writers, the
+distiller and the `[diary]` settings are unchanged.
+
 > **ADR-016 amendment.** The two-stage distiller below (hourly metabolism +
 > weekly contemplation) is consolidated into **one daily pass**; the diary
 > tier, tags, and PROMOTE/MERGE/ARCHIVE/DROP vocabulary are unchanged. The
