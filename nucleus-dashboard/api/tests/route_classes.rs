@@ -228,11 +228,20 @@ async fn every_route_answers_by_its_class() {
     // keeps its own policy (`frame-ancestors 'self'`).
     for e in &routes {
         let path = concrete(&e.path);
-        let resp = app
-            .clone()
-            .oneshot(Request::builder().method(e.method.as_str()).uri(&path).header("host", "localhost").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let mut req = Request::builder().method(e.method.as_str()).uri(&path).header("host", "localhost");
+        // A request without either origin header reaches a read route's
+        // handler, and the usage refresh's handler starts the current
+        // executable (here the test binary) and writes
+        // `memory/usage-refresh.log`. Sent cross-site, it is refused before
+        // the handler, and the refusal's frame headers are checked.
+        let refresh = e.path == "/usage/api/refresh";
+        if refresh {
+            req = req.header("sec-fetch-site", "cross-site");
+        }
+        let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        if refresh {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{} {path}", e.method.as_str());
+        }
         let h = resp.headers();
         let policies: Vec<&str> = h.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap()).collect();
         if path.starts_with("/local-pages/") {
@@ -243,6 +252,10 @@ async fn every_route_answers_by_its_class() {
             assert!(!policies.is_empty() && policies.iter().all(|p| p.ends_with("frame-ancestors 'none'")), "{path}: {policies:?}");
         }
     }
+    // No request of this test ran the usage refresh's handler: it opens
+    // this log before it starts its child.
+    let refresh_log = ws.join("memory/usage-refresh.log");
+    assert!(!refresh_log.exists(), "the usage refresh ran: {} was written", refresh_log.display());
 
     eprintln!("routes by class: read {}, open {}, grant {}", counts[0], counts[1], counts[2]);
     for e in &routes {
