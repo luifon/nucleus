@@ -919,7 +919,11 @@ deleted before the new dashboard answers.
    (`./tools/build.sh`), then rebuild the web app: the dashboard serves
    `nucleus-dashboard/web/dist` from disk, and the old bundle still shows
    Diary and Operator access, calls the removed APIs and asks for the
-   unlock on a document. `build.sh` does not build it.
+   unlock on a document. `build.sh` does not build it. At its end,
+   `build.sh` restarts a loaded or active dashboard job, so until the
+   restart below the new binary can serve the old bundle, and an open tab
+   can stop at the old unlock prompt when it opens a document: reload
+   every tab opened before that restart once it is done.
 
    ```sh
    (cd nucleus-dashboard/web && npm install && npm run build)
@@ -980,6 +984,13 @@ deleted before the new dashboard answers.
      && ! [ "$t" -ot "$s" ] && echo leftover
    ```
 
+   The check reads only the name, mode, size, content form and age, so it
+   cannot prove where the file came from: a file of the same name and
+   form made by another program also prints `leftover`. Only the old
+   unlock wrote a file of that name (`operator-totp.tmp` for the default);
+   if any other program on the machine writes a file of that name in that
+   folder, keep the file.
+
    Delete the `.tmp` only when it prints `leftover`. Otherwise (the secret
    file is already missing, or a check fails) leave it: look at it and
    remove it by hand if it is the unlock's.
@@ -1009,10 +1020,11 @@ deleted before the new dashboard answers.
    dashboard counts as its own the public URL, the loopback addresses and
    the `Host` a request arrives with, and refuses a live page on the same
    host as any of them, at any port or scheme; it no longer knows the
-   passkey origin. A request that arrives on another address, or through a
-   proxy that rewrites `Host`, would list a page at that address as
-   available and allow it in `frame-src` (ADR-053, "Behind a reverse
-   proxy").
+   passkey origin. A request whose `Host` carries another host name
+   (another address, or a proxy that rewrites the host name) would list a
+   page at that address as available and allow it in `frame-src`. With
+   that host name in `Host` at any port, the page is still refused
+   (ADR-053, "Behind a reverse proxy").
 
 Also:
 
