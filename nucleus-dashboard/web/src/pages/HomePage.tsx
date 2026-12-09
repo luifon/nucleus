@@ -30,7 +30,7 @@ const widgets = {
   areas: AreasWidget,
   "recent-notes": RecentWidget,
   wellbeing: WellbeingWidget,
-} satisfies Record<Exclude<WidgetId, "system-lines">, ComponentType<WidgetProps>>;
+} satisfies Record<WidgetId, ComponentType<WidgetProps>>;
 
 // The default arrangement shares the study column and aligns both rows at wide widths.
 const referenceOrder: WidgetId[] = ["attention", "calendars", "study-progress", "areas", "projects", "recent-notes", "wellbeing"];
@@ -51,7 +51,6 @@ function Home({ layout }: { layout: HomeLayout }) {
   const referenceLayout = layout.widgets.length === referenceOrder.length
     && layout.widgets.every(({ id }, index) => id === referenceOrder[index]);
   const tiles = layout.widgets.map(({ id, filters }) => {
-    if (id === "system-lines") return null; // Reserved by the startup registry.
     const Widget = widgets[id];
     const colors = id === "calendars" ? layout.calendar_colors : layout.attention_colors;
     return <Widget key={id} filters={filters} colors={colors} timezone={layout.timezone} vault={vault}

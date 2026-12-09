@@ -27,7 +27,6 @@ pub enum WidgetId {
     Areas,
     RecentNotes,
     Wellbeing,
-    SystemLines,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS)]
@@ -64,10 +63,6 @@ impl HomeConfig {
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::new();
         for widget in &self.widgets {
-            ensure!(
-                widget.id != WidgetId::SystemLines,
-                "[home] widget 'system-lines' is reserved and is not available yet"
-            );
             ensure!(
                 seen.insert(widget.id),
                 "[home] duplicate widget id {:?}",
@@ -281,21 +276,18 @@ mod tests {
     }
 
     #[test]
-    fn widget_registry_refuses_unknown_reserved_and_duplicate_ids() {
-        let error = toml::from_str::<HomeConfig>(r#"widgets = [{id="other"}]"#).unwrap_err();
-        assert!(error.to_string().contains("unknown variant `other`"));
-        for widget in ["system-lines", "attention"] {
-            let config: HomeConfig = toml::from_str(&format!(
+    fn widget_registry_refuses_unknown_and_duplicate_ids() {
+        // `system-lines` was a reserved id until ADR-052's tenth round; a
+        // file that still names it is refused as an unknown id.
+        for widget in ["other", "system-lines"] {
+            let error = toml::from_str::<HomeConfig>(&format!(
                 "widgets = [{{id=\"attention\"}}, {{id=\"{widget}\"}}]"
             ))
-            .unwrap();
-            assert!(config.validate().unwrap_err().to_string().contains(
-                if widget == "attention" {
-                    "duplicate widget"
-                } else {
-                    "reserved"
-                }
-            ));
+            .unwrap_err();
+            assert!(error.to_string().contains(&format!("unknown variant `{widget}`")), "{error}");
         }
+        let config: HomeConfig =
+            toml::from_str(r#"widgets = [{id="attention"}, {id="attention"}]"#).unwrap();
+        assert!(config.validate().unwrap_err().to_string().contains("duplicate widget"));
     }
 }

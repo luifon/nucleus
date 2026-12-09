@@ -1681,6 +1681,22 @@ mod legacy_settings_tests {
         warn_retired_settings(&text);
         assert!(!EXAMPLE.contains("[distiller]"));
     }
+
+    /// ADR-052 tenth round: the reserved widget id `system-lines` is gone; a
+    /// file that names it still does not load, through figment as
+    /// `Settings::load` reads the file, and the error names the id.
+    #[test]
+    fn a_system_lines_widget_is_refused() {
+        use figment::providers::Format;
+        let text = EXAMPLE.replacen("[home]\nwidgets = [\n", "[home]\nwidgets = [\n  { id = \"system-lines\" },\n", 1);
+        assert_ne!(text, EXAMPLE);
+        let error = figment::Figment::new()
+            .merge(figment::providers::Toml::string(&text))
+            .extract::<TomlConfig>()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown variant") && error.contains("system-lines"), "{error}");
+    }
 }
 
 #[cfg(test)]
