@@ -1552,11 +1552,11 @@ mod persona_tests {
             "---\ndisplay_name: ROBOT\n---\n\nHello ${USER_NAME}.\n",
         )
         .unwrap();
-        std::env::set_var("NUCLEUS_PERSONA_DASHBOARD", "robot");
-        let p = resolve_persona(&ident(&dir), "dashboard", None).unwrap();
+        std::env::set_var("NUCLEUS_PERSONA_GMAIL", "robot");
+        let p = resolve_persona(&ident(&dir), "gmail", None).unwrap();
         assert_eq!(p.display_name, "ROBOT");
         assert_eq!(p.body.trim(), "Hello Alice.");
-        std::env::remove_var("NUCLEUS_PERSONA_DASHBOARD");
+        std::env::remove_var("NUCLEUS_PERSONA_GMAIL");
     }
 
     #[test]
@@ -1589,11 +1589,11 @@ mod persona_tests {
     fn errors_when_persona_file_missing() {
         let _g = ENV_LOCK.lock().unwrap();
         let dir = tempdir();
-        std::env::set_var("NUCLEUS_PERSONA_DASHBOARD", "ghost");
-        let err = resolve_persona(&ident(&dir), "dashboard", None).unwrap_err();
+        std::env::set_var("NUCLEUS_PERSONA_GMAIL", "ghost");
+        let err = resolve_persona(&ident(&dir), "gmail", None).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("ghost") && msg.contains("personas"), "got: {msg}");
-        std::env::remove_var("NUCLEUS_PERSONA_DASHBOARD");
+        std::env::remove_var("NUCLEUS_PERSONA_GMAIL");
     }
 
     #[test]

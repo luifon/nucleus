@@ -33,9 +33,9 @@ test("resolves frontmatter display_name and substitutes ${USER_NAME}", () => {
     path.join(dir, "personas/robot.md"),
     "---\ndisplay_name: ROBOT\n---\n\nHello ${USER_NAME}.\n",
   );
-  withClean(["NUCLEUS_PERSONA_DASHBOARD"], () => {
-    process.env.NUCLEUS_PERSONA_DASHBOARD = "robot";
-    const p = resolvePersona(dir, "Alice", "dashboard");
+  withClean(["NUCLEUS_PERSONA_GMAIL"], () => {
+    process.env.NUCLEUS_PERSONA_GMAIL = "robot";
+    const p = resolvePersona(dir, "Alice", "gmail");
     assert.equal(p.displayName, "ROBOT");
     assert.equal(p.body.trim(), "Hello Alice.");
   });
@@ -67,10 +67,10 @@ test("errors when env var missing", () => {
 
 test("errors when persona file missing", () => {
   const dir = tempWorkspace();
-  withClean(["NUCLEUS_PERSONA_DASHBOARD"], () => {
-    process.env.NUCLEUS_PERSONA_DASHBOARD = "ghost";
+  withClean(["NUCLEUS_PERSONA_GMAIL"], () => {
+    process.env.NUCLEUS_PERSONA_GMAIL = "ghost";
     assert.throws(
-      () => resolvePersona(dir, "Alice", "dashboard"),
+      () => resolvePersona(dir, "Alice", "gmail"),
       /ghost/,
     );
   });
