@@ -361,3 +361,5 @@ takeover reruns the check but cannot queue a second summary.
 - The dashboard chat surface runs a Claude session with the vault as an
   added directory; the exclusion rules here do not restrict what that
   session can read.
+  2026-12-09: the dashboard chat, and with it this path, was removed in
+  ADR-052's seventh round.

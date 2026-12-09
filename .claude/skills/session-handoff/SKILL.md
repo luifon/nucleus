@@ -70,9 +70,11 @@ notify_on_failure: []
 
    The bot types it within a few seconds, spawning or resuming the DM session
    if needed. The session's reply to it is not sent to WhatsApp.
-3. **Other venues (the dashboard chat):** find a live window with `tmux ls` and
-   `tmux list-windows -t <session>` (a live claude window is any window not
-   named `zsh`), then `session-send --to <session>:<window>`.
+3. **Other venues:** none is left. The dashboard chat, the last other venue
+   with a live session to brief, was removed (ADR-052, seventh round). A
+   handoff goes only through the targets this procedure still names: the
+   WhatsApp DM (step 2), a background task (step 4) or the outbound queue
+   (step 5).
 
 4. **Work that should run on its own** ("research X and report back"): start
    a background task with `--origin whatsapp-dm` instead of briefing the chat

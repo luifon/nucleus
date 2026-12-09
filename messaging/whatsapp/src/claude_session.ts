@@ -123,7 +123,7 @@ const DEFAULT_ASK: Required<AskOptions> = {
 };
 
 /** Prepend a fresh wall-clock context line to every payload. Long-lived
- *  SessionPool sessions otherwise stay anchored to spawn-day "today" —
+ *  chat sessions otherwise stay anchored to spawn-day "today" —
  *  the model has no built-in clock, and a single `date` call at session
  *  start gets carried as the anchor for every turn after. Recomputing
  *  per ask() keeps "tomorrow"/"in N hours" reasoning honest. */

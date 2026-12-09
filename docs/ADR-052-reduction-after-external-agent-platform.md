@@ -426,6 +426,10 @@ writer, and nothing read it), the dashboard chat persona row and the
 section was retired. The chat answered from the vault in Claude sessions
 in tmux windows of the `nucleus-chat` session; its code last existed at
 commit `85d117a0`.
+2026-12-09: a `.env` that still sets `NUCLEUS_PERSONA_CHAT` (or a scoped
+`NUCLEUS_PERSONA_CHAT_<CONTEXT>`) loads with one warning line, as a retired
+`nucleus.toml` section does; it was the only `.env` key the seventh and
+eighth rounds retired.
 
 **The Rust session pool.** `core::claude_session::SessionPool` was used
 only by the dashboard chat. It is removed with what only it used: its
@@ -437,6 +441,10 @@ compaction in `core::turn_tracker`, and `session_profile::interactive_pool`.
 The WhatsApp bot has its own TypeScript `SessionPool` and compaction, which
 are unchanged; the shared test vectors in `core/testdata/` stay because its
 tests read them.
+Correction 2026-12-09: the bot has no TypeScript `SessionPool`; ADR-033
+removed it. Its `ChatEngine` (`messaging/whatsapp/src/chat_engine.ts`)
+keeps one actor per chat and runs the daily compaction, and it is
+unchanged.
 
 **What stays, and why.**
 
@@ -444,6 +452,11 @@ tests read them.
   its read-only query of `obsidian_chats`, so the chat's sessions keep the
   label `chat` when `usage.db` is built again. Nothing writes the file. The
   sixth round did the same for `session_index.db`.
+  Correction 2026-12-09: no Nucleus feature writes the file, but the
+  scheduled backup opens it read-write for its copy
+  (`chores/backup/src/sqlite.rs`), and SQLite folds a leftover WAL file
+  into the main file when that connection closes. The data does not
+  change.
 - The chat's diary (`memory/diaries/chat/`) stays; the diary page shows it.
 - `core::compaction_lock` stays, and `claude_session::duration_until_next_compaction`
   with it. It is the Rust side of the lock protocol that the WhatsApp bot's
@@ -513,6 +526,11 @@ unknown command and writes nothing. A `nucleus.toml` that still has
 - The rows the list already queued stay in the outbound queue, and its
   watermark rows stay in the chore state store. `memory/needs-you.log`
   stays on disk. Nothing writes them any more.
+  Correction 2026-12-09: on the Mac the log rotation rule `memory/*.log`
+  (`tools/newsyslog/nucleus.conf.example`) still matches
+  `memory/needs-you.log` and may still rotate it: a file over 1 MiB is
+  moved once to `needs-you.log.0` and an empty file is left. The file and
+  its archives can be moved to the Trash.
 - `needs-you` stays a reserved local page slug, as the names of the other
   removed pages do, so an old link never opens an operator's page.
 - `tools/launchd/check.sh --start` stays: it starts jobs whose interval is

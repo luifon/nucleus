@@ -240,6 +240,10 @@ round it is a systemd credential, decision 4), [[ADR-046]] (a
 failed or overdue off-site copy is listed in the "what needs you" view),
 [[ADR-047]] (the control plane moves to the homelab).
 
+2026-12-09: the "what needs you" view named above was removed in ADR-052's
+eighth round; a failed or overdue off-site copy now reaches the operator
+once, through its WhatsApp alert. See the note under decision 7 below.
+
 ### Context
 
 A check on 2026-11-11 found that both restic repositories, the homelab's

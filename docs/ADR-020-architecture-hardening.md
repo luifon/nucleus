@@ -4,6 +4,10 @@
 2026-12-08 (ADR-052, seventh round): the Rust `SessionPool` (item 3) and
 `session_profile::interactive_pool` were removed with the dashboard chat,
 their only user. The WhatsApp bot's TypeScript `SessionPool` is unchanged.
+Correction 2026-12-09: the TypeScript `SessionPool` no longer existed then;
+ADR-033 removed it. The WhatsApp bot's `ChatEngine`
+(`messaging/whatsapp/src/chat_engine.ts`) keeps one actor per chat and runs
+the daily compaction, and it is unchanged.
 
 **Builds on / touches:**
 - [[ADR-006]] — reminders: the tick lock gains a heartbeat; the fire paths

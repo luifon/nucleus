@@ -27,7 +27,8 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentClass {
-    /// Long-lived, operator-facing, hosts a Claude session pool (rotates).
+    /// Long-lived, operator-facing, hosts long-lived Claude sessions (one
+    /// per chat, compacted daily).
     Conversational,
     /// launchd-cron domain job that drives Claude for a specific task.
     Scheduled,

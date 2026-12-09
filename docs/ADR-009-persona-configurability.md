@@ -134,6 +134,12 @@ NUCLEUS_PERSONA_CHAT=assistant
 `.env.example` ships with all four pointing at `assistant`. Fresh-clone
 operators get a single unified voice unless they explicitly diverge.
 
+2026-12-09: `NUCLEUS_PERSONA_CHAT` was retired with the dashboard chat in
+ADR-052's seventh round. A `.env` that still sets it (or a scoped form
+`NUCLEUS_PERSONA_CHAT_<CONTEXT>`) loads; the key is ignored with one
+warning line. `.env.example` no longer ships it. (`NUCLEUS_PERSONA_DISCORD`
+went earlier, with the Discord venue in the third round.)
+
 The operator can:
 
 - **Unify** — keep all four pointing at the same name (collapse to one

@@ -78,16 +78,18 @@ Templates use these placeholders, substituted at install/load:
 When adding a new committed template, follow the same pattern. Don't bake
 real values into the template "as a default."
 
-## Rule 4 — Never use `claude -p` (headless). Use Session / SessionPool.
+## Rule 4 — Never use `claude -p` (headless). Use Session.
 
 `-p` is API-only billing; the Max subscription only covers interactive
 mode. Every Nucleus call goes through tmux-hosted long-lived sessions.
 
 - **Rust**: `nucleus_core::claude_session::Session`. The Rust `SessionPool`
   was removed with the dashboard chat (ADR-052, seventh round).
-- **TypeScript** (`messaging/whatsapp/`): `Session` / `SessionPool` in
-  `src/claude_session.ts` — `Session` mirrors the Rust API; the pool keeps
-  the WhatsApp bot's keyed-per-chat live sessions.
+- **TypeScript** (`messaging/whatsapp/`): `Session` in
+  `src/claude_session.ts` mirrors the Rust API. The TypeScript
+  `SessionPool` was removed (ADR-033): `ChatEngine`
+  (`src/chat_engine.ts`) keeps one actor per chat, each owning that
+  chat's live `Session`, and runs the daily compaction.
 
 Centralizes permission mode, denylist plumbing, persona injection, the
 tmux-window lifecycle, transcript-tail parsing. Bypassing it = lose

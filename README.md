@@ -50,10 +50,11 @@ brain is your existing Claude subscription — no separate API billing.
 Every binary that needs Claude goes through `core::claude_session::Session`
 — the single seam for permission mode, denylist, persona injection, the tmux
 window lifecycle, and transcript-tail parsing. The TS port lives at
-`messaging/whatsapp/src/claude_session.ts`, mirrors `Session` and adds the
-`SessionPool` of the WhatsApp bot's per-chat sessions. WhatsApp chats run on a turn engine
-(`messaging/whatsapp/src/chat_engine.ts`, ADR-033) that follows each session's
-transcript and replies when the turn really ends; long work can run as a
+`messaging/whatsapp/src/claude_session.ts` and mirrors `Session`. WhatsApp
+chats run on a turn engine (`messaging/whatsapp/src/chat_engine.ts`,
+ADR-033) that follows each session's transcript and replies when the turn
+really ends; its `ChatEngine` keeps one actor per chat, each owning that
+chat's session, and runs the daily compaction. Long work can run as a
 background task (`nucleus tasks`, ADR-033).
 
 Why tmux? `claude -p` (headless) is moving to API-only billing; the Max
@@ -595,8 +596,10 @@ launchctl bootout gui/$(id -u)/"${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}".services
 ```
 
 Then move `~/Library/LaunchAgents/<prefix>.services-check.plist` to the
-Trash. On Linux, disable and remove the `nucleus-services-check` timer and
-service units.
+Trash. On Linux, preview with
+`./tools/systemd/install.sh --dry-run --remove-job services-check`, then
+run it without `--dry-run`; it removes the job's timer and service under
+this instance's unit prefix.
 
 Remove the profile session-start hook: in the Claude Code settings file,
 delete only the `hooks.SessionStart` entries that run
@@ -693,9 +696,10 @@ were removed (ADR-052, sixth round).
 
 - Before the install, unload and remove the `generations-supervisor` job
   (`./tools/launchd/install.sh --dry-run --remove-job generations-supervisor`
-  first; on Linux `systemctl --user disable --now
-  nucleus-generations-supervisor.timer nucleus-generations-supervisor.service`
-  and delete both unit files) and the `news-fetcher` job the same way.
+  first, then without `--dry-run`; on Linux the same with
+  `./tools/systemd/install.sh`, which removes the job's timer and service
+  under this instance's unit prefix) and the `news-fetcher` job the same
+  way.
 - Install with the new `./tools/build.sh` (`--dry-run` first shows the
   databases it copies, the jobs it restarts and the generations files it
   no longer uses). It refuses only while a generations restore or
@@ -721,15 +725,19 @@ were removed (ADR-052, sixth round).
 The dashboard chat was removed (ADR-052, seventh round). No job changes:
 the `nucleus-dashboard` job stays and keeps its unit.
 
-- In `.env`, delete `NUCLEUS_PERSONA_CHAT`; nothing reads it. No
-  `nucleus.toml` key belonged only to the chat.
+- In `.env`, delete `NUCLEUS_PERSONA_CHAT` (and any
+  `NUCLEUS_PERSONA_CHAT_<CONTEXT>`); nothing uses it, and it loads with one
+  warning until it is removed. No `nucleus.toml` key belonged only to the
+  chat.
 - After the install restarts the dashboard, the tmux session `nucleus-chat`
   (one window per chat session) has no owner. List it with `tmux ls` and
   close it with `tmux kill-session -t nucleus-chat`.
 - `nucleus instance check` has no `--dashboard-chat` flag any more; a
   script of yours that passes it must drop it.
 - Files that stay: `memory/chat.db` stays on disk and in the backups;
-  nothing writes it, and usage accounting still reads its session labels.
+  no Nucleus feature writes it, and usage accounting still reads its
+  session labels. The scheduled backup opens it for its copy and may fold
+  a leftover WAL file into it; the data does not change.
   The chat's diary (`memory/diaries/chat/`) stays and the diary page
   shows it. `memory/compaction/chat.lock` exists only if the dashboard
   stopped during a compaction; `tools/restart-bots.sh` ignores it once
@@ -745,16 +753,22 @@ start problems are now reported once, when they happen.
   `./tools/launchd/install.sh --dry-run --remove-job needs-you-tick`, then
   run it without `--dry-run` (launchd label `dev.nucleus.needs-you-tick`,
   or your `NUCLEUS_LAUNCHD_PREFIX`); a full `install.sh` run also lists it,
-  because its template is gone. On Linux, `systemctl --user disable --now
-  nucleus-needs-you-tick.timer nucleus-needs-you-tick.service`, then delete
-  both unit files and run `systemctl --user daemon-reload`.
+  because its template is gone. On Linux, preview with
+  `./tools/systemd/install.sh --dry-run --remove-job needs-you-tick`, then
+  run it without `--dry-run`: it disables and stops the job's timer and
+  service under this instance's unit prefix (`nucleus-needs-you-tick` for
+  the default prefix), deletes both unit files and reloads the user
+  manager.
 - In `nucleus.toml`, delete `[needs_you]` and `[needs_you.texts]`; the
   section loads with one warning until it is removed.
 - `nucleus needs-you` is gone; a script of yours that runs it must drop
   it. `nucleus backup offsite report` still prints the open off-site
   items.
-- Files that stay: `memory/needs-you.log` stays on disk; nothing writes it,
-  and it can be moved to the Trash. The messages the list already queued
+- Files that stay: `memory/needs-you.log` stays on disk and no Nucleus
+  code writes it. On the Mac the log rotation (`memory/*.log`,
+  `tools/newsyslog/nucleus.conf.example`) may still rotate it: a file over
+  1 MiB is moved once to `needs-you.log.0` and an empty one is left. The
+  file and its archives (`needs-you.log.*`) can be moved to the Trash. The messages the list already queued
   stay in the WhatsApp outbound queue, and its watermark rows stay in the
   chore state store.
 

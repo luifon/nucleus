@@ -98,6 +98,17 @@ Code: `ChatActor.compact` / `ChatEngine.compactAll` (WhatsApp),
 Discord bot and the dashboard chat). The summarize-and-respawn path
 (`rotate`, `daily_rotate`, the priming preamble) was removed.
 
+2026-12-09: the Rust paths named in the two paragraphs above are gone.
+ADR-052's seventh round removed `SessionPool::daily_compact`,
+`Session::compact` and the dashboard chat (agent `chat`); the Discord bot
+(agent `discord`) went in its third round; the eighth round removed
+`core/src/compaction_lock.rs`. The only compaction left is the WhatsApp
+bot's: `ChatActor.compact` and `ChatEngine.compactAll` in
+`messaging/whatsapp/src/chat_engine.ts`, started from
+`messaging/whatsapp/src/index.ts`, with its lock (agent `whatsapp`) in
+`messaging/whatsapp/src/compaction_lock.ts`. `tools/restart-bots.sh`
+waits for that lock as described above.
+
 The sections below record the design of 2026-07-18; where they say
 "rotation", the job is now the compaction described above.
 
