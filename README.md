@@ -608,35 +608,47 @@ installed binary, then run the cleanup.
 
 If the installer refuses a unit as unowned (`cannot remove unowned unit:
 <path>`), an older installer wrote it without this instance's ownership
-marker. The error line names one file; the job has two, and each is
-checked on its own. For the default prefix they are
-`nucleus-services-check.timer` and `nucleus-services-check.service` in
-`~/.config/systemd/user/`. For each of the two files that exists:
-
-1. Check that the file is a Nucleus job of this machine: a regular file,
-   not a symbolic link, whose comments describe the Nucleus job and, for
-   the service, whose `ExecStart=` runs this checkout's `nucleus` binary
-   or one of its scripts. A file you cannot place this way is not yours
-   to remove: leave it and its unit.
-2. Check that the user manager uses that file for its unit (`<unit>` is
-   the file's name, for example `nucleus-services-check.timer`):
-
-   ```sh
-   systemctl --user show <unit> -p FragmentPath --value
-   ```
-
-   It must print the full path of the file checked in step 1. An empty
-   line or another path: leave the unit and its file.
-
-Then, only for a unit whose file passed both checks, the timer before the
-service, one unit per command, disable and stop it and delete its file:
+marker. The installer leaves it. Whether it is yours to remove is
+decided by reading the unit, not by a script. The error line names one
+file; the job has two units, and each is decided on its own. For the
+default prefix they are `nucleus-services-check.timer` and
+`nucleus-services-check.service` (with a custom prefix, the names the
+installer printed). Print each unit, one command per unit:
 
 ```sh
-systemctl --user disable --now <unit>
-rm ~/.config/systemd/user/<unit>
+systemctl --user cat nucleus-services-check.timer
+systemctl --user cat nucleus-services-check.service
 ```
 
-Last, run `systemctl --user daemon-reload`.
+Remove a unit only if you see all of these in what it prints:
+
+- The header line (`# <path>`) names one file, with no drop-in, and that
+  file is `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/<unit>`
+  (`<unit>` is the unit's name, for example
+  `nucleus-services-check.timer`).
+- For the service: `ExecStart=` runs the `nucleus` binary of this
+  checkout (`<checkout>/target/release/nucleus`).
+- For the timer: it has no `Unit=` line, or its `Unit=` names the
+  matching Nucleus service of the same prefix
+  (`nucleus-services-check.service` for the default prefix).
+- The unit has no `Also=` line.
+
+If any item differs, or you cannot tell, do not remove that unit: leave
+it and its file. A unit for which the command prints no file has no file
+to delete.
+
+Then, for each unit that passed, the timer before the service, one unit
+per command: stop it, remove its enablement links (only because it has
+no `Also=` line; with one, `disable` would also disable the unit that
+line names) and delete its file:
+
+```sh
+systemctl --user stop <unit>
+systemctl --user disable --no-reload <unit>
+rm "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/<unit>"
+```
+
+Last, run `systemctl --user daemon-reload` once.
 
 Remove the profile session-start hook: in the Claude Code settings file,
 delete only the `hooks.SessionStart` entries that run
@@ -741,22 +753,17 @@ were removed (ADR-052, sixth round).
   build first (`cargo build --release -p nucleus`) or set `NUCLEUS_BIN` to
   the installed binary, then run the cleanup. If the Linux installer
   refuses a unit as unowned (an older installer wrote it without the
-  ownership marker; the error line names one file), check each of the
-  job's two unit files on its own (for the default prefix
-  `nucleus-generations-supervisor.timer` and
-  `nucleus-generations-supervisor.service` in `~/.config/systemd/user/`,
-  and the same for `news-fetcher`): first that the file is a Nucleus job
-  of this machine (a regular file, not a symbolic link, whose comments
-  describe the Nucleus job and, for the service, whose `ExecStart=` runs
-  this checkout's `nucleus` binary or one of its scripts), then that
-  `systemctl --user show <unit> -p FragmentPath --value` (`<unit>` is the
-  file's name) prints the full path of that same file. Leave a unit whose
-  file fails either check, and its file. Only for each unit that passed
-  both, the timer before the service, run
-  `systemctl --user disable --now <unit>` (one unit per command) and
-  delete its file; last, run `systemctl --user daemon-reload`. The service
-  watch steps at the start of "Remove features retired by ADR-052" show
-  the same checks with their commands.
+  ownership marker; the error line names one file), decide each of the
+  job's two units on its own by reading it, with the steps for the
+  service watch at the start of "Remove features retired by ADR-052"
+  (print the unit, check every item, then stop, disable without reload
+  and delete only a unit that passed, and reload once at the end). For
+  the default prefix the units are `nucleus-generations-supervisor.timer`
+  and `nucleus-generations-supervisor.service`, and the same for
+  `news-fetcher`. One item reads differently: the
+  `generations-supervisor` service's `ExecStart=` is a `/bin/sh -c` line
+  that runs `generations supervise` and ends with this checkout's path,
+  not the checkout's `nucleus` binary.
 - Install with the new `./tools/build.sh` (`--dry-run` first shows the
   databases it copies, the jobs it restarts and the generations files it
   no longer uses). It refuses only while a generations restore or
@@ -820,21 +827,13 @@ start problems are now reported once, when they happen.
   none: build first (`cargo build --release -p nucleus`) or set
   `NUCLEUS_BIN` to the installed binary, then run the cleanup. If the
   Linux installer refuses a unit as unowned (an older installer wrote it
-  without the ownership marker; the error line names one file), check
-  each of the job's two unit files on its own (for the default prefix
-  `nucleus-needs-you-tick.timer` and `nucleus-needs-you-tick.service` in
-  `~/.config/systemd/user/`): first that the file is a Nucleus job of this
-  machine (a regular file, not a symbolic link, whose comments describe
-  the Nucleus job and, for the service, whose `ExecStart=` runs this
-  checkout's `nucleus` binary or one of its scripts), then that
-  `systemctl --user show <unit> -p FragmentPath --value` (`<unit>` is the
-  file's name) prints the full path of that same file. Leave a unit whose
-  file fails either check, and its file. Only for each unit that passed
-  both, the timer before the service, run
-  `systemctl --user disable --now <unit>` (one unit per command) and
-  delete its file; last, run `systemctl --user daemon-reload`. The service
-  watch steps at the start of "Remove features retired by ADR-052" show
-  the same checks with their commands.
+  without the ownership marker; the error line names one file), decide
+  each of the job's two units on its own by reading it, with the steps
+  for the service watch at the start of "Remove features retired by
+  ADR-052" (print the unit, check every item, then stop, disable without
+  reload and delete only a unit that passed, and reload once at the end).
+  For the default prefix the units are `nucleus-needs-you-tick.timer` and
+  `nucleus-needs-you-tick.service`.
 - In `nucleus.toml`, delete `[needs_you]` and `[needs_you.texts]`; the
   section loads with one warning until it is removed.
 - `nucleus needs-you` is gone; a script of yours that runs it must drop

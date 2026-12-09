@@ -262,12 +262,25 @@ scheduled backup job when `[backup] offsite_status` is set (and on
 `nucleus backup offsite report`), and each time it lists the alert of
 every item that is still open. An alert that did not go out (no channel
 worked, or `notify` was false and is now true) therefore goes out on a
-later wake while its item stays open, at most once per alert key on each
+later wake while its item stays open, normally once per alert key on each
 channel: on WhatsApp once the queue has accepted it, on ntfy once it was
 published. A failed item's key holds its count of failed runs, so each
-further failed run gives a new alert. Once the item is closed, its alert
-is no longer listed; the recovery message is listed only on the wake that
-closes the item, and is not tried again if it did not go out then.
+further failed run gives a new alert. The open failed item keeps only one
+message and one count: a further failed run replaces the stored message
+with its own and adds one to the count (`observe`, the update of the open
+failed item), and the report lists that item once, with the current
+message under a key that holds the current count. So when an alert did
+not go out (for example because no channel was set) and a later run
+fails too, that later run's message goes out, under the key with the
+new count, and the earlier run's reason is not sent. On ntfy the
+"once" rests on a watermark per key in `machine_state.db`
+(`notify_ntfy`: the watermark is read before the publish and written
+after it): when the publish succeeds but writing the watermark fails, or
+two reports run at the same time and both read the watermark before
+either writes it, the same notice is published twice. Once the item is
+closed, its alert is no longer listed; the recovery message is listed
+only on the wake that closes the item, and is not tried again if it did
+not go out then.
 
 ### Context
 
