@@ -81,12 +81,12 @@ export function isOperatorDm(target: string, config: TargetConfig): boolean {
 }
 
 /** True when a queued message may only go to the operator (ADR-036): the
- *  `dm` shorthand, and every message from the issue pipeline, reminders
- *  and vault checks, whatever target it names. Chat-engine replies (and
- *  other replies in the chat that wrote) are not operator-only: they go to
- *  the allowed contact who wrote. */
+ *  `dm` shorthand, and every message from the issue pipeline and vault
+ *  checks, whatever target it names. Chat-engine replies (and other
+ *  replies in the chat that wrote) are not operator-only: they go to the
+ *  allowed contact who wrote. */
 export function isOperatorOnly(target: string, source: string): boolean {
-  return target === "dm" || isRetiredWorkSource(source) || source === "reminders" || source === "vault-check";
+  return target === "dm" || isRetiredWorkSource(source) || source === "vault-check";
 }
 
 /** A queue source of the work pipeline (ADR-036): `work` or `work:*`, and

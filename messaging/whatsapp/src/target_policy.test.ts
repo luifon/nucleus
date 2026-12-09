@@ -53,11 +53,14 @@ test("operator-only messages reach only the operator; replies stay in the writer
   assert.equal(await q("dm", "work:ask"), opChat);
   // A pipeline message addressed to the other contact's chat is refused.
   assert.equal(await q(otherChat, "work:3"), null);
-  assert.equal(await q(otherChat, "reminders"), null);
+  assert.equal(await q(otherChat, "vault-check"), null);
   // A chat-engine reply to the other contact goes to that contact.
   assert.equal(await q(otherChat, "chat-reply"), otherChat);
-  // A reminder to whatsapp-dm (the first allowlist entry) reaches the operator.
-  assert.equal(await q(OP, "reminders"), `${OP}@s.whatsapp.net`);
+  // `reminders` is no longer an operator-only source (ADR-052, round 10):
+  // it is judged like any other reply source.
+  assert.equal(await q(otherChat, "reminders"), otherChat);
+  // A vault check to whatsapp-dm (the first allowlist entry) reaches the operator.
+  assert.equal(await q(OP, "vault-check"), `${OP}@s.whatsapp.net`);
   // A LID the live check no longer accepts: `dm` falls back to the phone.
   assert.equal(await q("dm", "work:ask", () => opChat, async (j) => j.startsWith(`${OP}@`)), `${OP}@s.whatsapp.net`);
   // A task result for an operator LID chat not in the lists: delivered when

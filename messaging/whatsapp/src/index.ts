@@ -974,7 +974,7 @@ function startOutboundDrain(drain: OutboundDrain): void {
  *  target policy (target_policy.ts): `dm` (the operator's DM chat, resolved
  *  like session_inbox's `dm`, so a task's result and its context message
  *  land in the same chat), an allowed DM by number or JID, or an allowed
- *  group by JID or name. An operator-only message (reminders,
+ *  group by JID or name. An operator-only message (vault checks,
  *  `dm`) reaches a DM only when it is the operator by the live check.
  *  Returns null for anything else — no sending to arbitrary chats. */
 async function resolveOutboundTarget(
