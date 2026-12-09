@@ -1,7 +1,8 @@
 # ADR-052 — Reduction of Nucleus after the move to an external agent platform
 
-Date: 2026-12-06 (third to sixth rounds added 2026-12-07)
-Status: accepted. Decision 1, round 2 and the third to sixth rounds are
+Date: 2026-12-06 (third to sixth rounds added 2026-12-07, seventh round
+2026-12-08)
+Status: accepted. Decision 1, round 2 and the third to seventh rounds are
 done on the branch that contains this ADR. Decision 3 is a plan
 for later rounds.
 
@@ -116,7 +117,8 @@ when the list has at least one item. The list title shown to the operator is
 - **Vault search (ADR-035)** — search over his own notes (the CLI; the
   dashboard vault page was removed in the fourth round).
 - **The dashboard and the home feeds (ADR-015)** — his own view of his
-  data. The news ranking (ADR-031) was removed in the sixth round.
+  data. The news ranking (ADR-031) was removed in the sixth round, the
+  dashboard chat (ADR-012) in the seventh.
 
 ## Decision 3 — What moves to the platform in later rounds
 
@@ -398,7 +400,74 @@ and still creates the news feed folder.
 previous build automatically or by one command; he runs the printed
 commands. There is no news feed and no transcript search in Nucleus.
 
+## Seventh round (2026-12-08)
+
+On 2026-12-08 the operator asked whether the dashboard chat (`/chat`) is
+still needed. The external agent platform now gives him a chat with every
+agent, so the chat goes. Before the removal every caller was checked with
+`rg`; each part below was used only by the chat. Each removal is its own
+commit.
+
+**The dashboard chat (ADR-012, ADR-015).** Removed: the chat page with its
+route and sidebar entry, its components, the canvas (`canvas_spec.md`, the
+block parser and its widgets, ADR-012), the chat API
+(`handlers/chat.rs`) with its mount, the chat start, the daily 04:00
+compaction of the chat sessions, the `chat.db` store with its migrations
+and its entries in the store registry and in `nucleus stores migrate`, the
+`background` parameter of `build_app` (it only started that compaction),
+the status page's `chat.db` health check and "last chat" glance, the route
+class entries, the generated wire types only the chat used,
+`InlineConfirm` and `jsonDelete` (only the chat used them), the chat entry
+of the development proxy, `core::venue_turns` (the chat was its last
+writer, and nothing read it), the dashboard chat persona row and the
+`--dashboard-chat` flag of `nucleus instance check`, the `chat` agent of
+`agents.toml` (tmux `nucleus-chat`) and `NUCLEUS_PERSONA_CHAT` in
+`.env.example`. No `nucleus.toml` key was read only by the chat, so no
+section was retired. The chat answered from the vault in Claude sessions
+in tmux windows of the `nucleus-chat` session; its code last existed at
+commit `85d117a0`.
+
+**The Rust session pool.** `core::claude_session::SessionPool` was used
+only by the dashboard chat. It is removed with what only it used: its
+configuration and result types, the daily compaction of a pool (the
+stored-session input, the counts, the summary prompt and its reply split,
+the time limits), `Session::compact` and `Session::interrupt`, the wait for
+a compaction record, the window name helper, the turn count since the last
+compaction in `core::turn_tracker`, and `session_profile::interactive_pool`.
+The WhatsApp bot has its own TypeScript `SessionPool` and compaction, which
+are unchanged; the shared test vectors in `core/testdata/` stay because its
+tests read them.
+
+**What stays, and why.**
+
+- `memory/chat.db` stays on disk and in the backups. Usage accounting keeps
+  its read-only query of `obsidian_chats`, so the chat's sessions keep the
+  label `chat` when `usage.db` is built again. Nothing writes the file. The
+  sixth round did the same for `session_index.db`.
+- The chat's diary (`memory/diaries/chat/`) stays; the diary page shows it.
+- `core::compaction_lock` stays, and `claude_session::duration_until_next_compaction`
+  with it. It is the Rust side of the lock protocol that the WhatsApp bot's
+  TypeScript copy (`compaction_lock.ts`) and `tools/restart-bots.sh` share.
+  After this round no Rust code takes the lock; the bot takes it as before.
+- The "chat" session kind (`SESSION_CHAT`) and its checks stay: the
+  WhatsApp chat sessions use them.
+- The source names `obsidian-chat`, `nucleus-chat*` and `chat-braindump`
+  stay in the vault's default source vocabulary: notes written earlier
+  carry them, and the vault check accepts them.
+- The other pages stay: Home, Blocked, operator access, documents, status,
+  diary, usage and the local pages, with the operator gate.
+
+**What the operator loses.** The chat in the dashboard, its canvas widgets
+and the view of past chats; the chats stay in `memory/chat.db` without a
+viewer. The chat's daily summary and memory flush entries in its diary
+stop. The status page no longer checks `chat.db` or shows the last chat.
+He talks with his agents on the external platform.
+
 ## Consequences
+
+**At install after round 7.** The README section "Remove round 7
+settings" lists the `.env` key to delete, the `nucleus-chat` tmux session
+to close and the files that stay on disk. No job changes.
 
 **At install after round 6.** The README section "Remove round 6 jobs and
 settings" lists the jobs to unload, the settings to delete and the files
@@ -458,9 +527,13 @@ with 4,239 lines added and 62,139 lines removed
 | --- | --- |
 | ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
+| ADR-012 | Withdrawn 2026-12-08 (seventh round). The canvas was removed with the dashboard chat. |
+| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
+| ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. |
 | ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. |
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
+| ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. |
 | ADR-031 | Withdrawn 2026-12-07 (sixth round). The news fetcher and page were removed. |
 | ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |

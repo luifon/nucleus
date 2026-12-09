@@ -591,7 +591,7 @@ cd messaging/whatsapp && npm run discover
 
 ## Remove features retired by ADR-052
 
-ADR-052 lists the features removed on 2026-12-05, 2026-12-06 and 2026-12-07. On each
+ADR-052 lists the features removed from 2026-12-05 to 2026-12-08. On each
 machine that ran the earlier build, do the following from the checkout that
 contains this update.
 
@@ -720,6 +720,25 @@ were removed (ADR-052, sixth round).
 - The notch widget's news feed folder is no longer written.
   `tools/syncthing/setup.sh` (vault sync) still creates the news feed
   folder.
+
+### Remove round 7 settings (2026-12-08)
+
+The dashboard chat was removed (ADR-052, seventh round). No job changes:
+the `nucleus-dashboard` job stays and keeps its unit.
+
+- In `.env`, delete `NUCLEUS_PERSONA_CHAT`; nothing reads it. No
+  `nucleus.toml` key belonged only to the chat.
+- After the install restarts the dashboard, the tmux session `nucleus-chat`
+  (one window per chat session) has no owner. List it with `tmux ls` and
+  close it with `tmux kill-session -t nucleus-chat`.
+- `nucleus instance check` has no `--dashboard-chat` flag any more; a
+  script of yours that passes it must drop it.
+- Files that stay: `memory/chat.db` stays on disk and in the backups;
+  nothing writes it, and usage accounting still reads its session labels.
+  The chat's diary (`memory/diaries/chat/`) stays and the diary page
+  shows it. `memory/compaction/chat.lock` exists only if the dashboard
+  stopped during a compaction; `tools/restart-bots.sh` ignores it once
+  its process is gone, and it can be moved to the Trash.
 
 ### Remove installed ADR-040 hooks
 
