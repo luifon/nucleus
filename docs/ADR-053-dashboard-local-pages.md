@@ -340,6 +340,12 @@ listening program, so both name the same test app.
 
 #### Behind a reverse proxy
 
+2026-12-09 (ADR-052, ninth round): `[operator_auth] passkey_origin` is
+gone, so the configured origins are `NUCLEUS_PUBLIC_URL` alone; known
+limit: a dashboard address that only `passkey_origin` named is now such
+an unknown alias, and no live page may use it (README "Remove round 9
+settings and files").
+
 The check knows the dashboard's addresses from two places: the configured
 origins (`NUCLEUS_PUBLIC_URL`, `[operator_auth] passkey_origin`) and the
 request's `Host` header. A proxy that passes the browser's `Host` (Caddy's

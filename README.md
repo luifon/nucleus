@@ -894,28 +894,39 @@ start problems are now reported once, when they happen.
 The dashboard's operator access page (`/operator`) and its unlock, the
 `nucleus operator-auth` command and the diary page (`/diary`) were removed
 (ADR-052, ninth round). No job or unit changes: the `nucleus-dashboard` job
-stays and keeps its unit. The diaries under `memory/diaries/` stay and are
-still written.
+stays and keeps its unit. Round 9 deletes no diary file: the diaries
+under `memory/diaries/` are still written, and the distiller still
+deletes a day older than today that holds only routine entries, as
+before.
 
-- In `nucleus.toml`, delete the `[operator_auth]` section. It loads with
-  one warning line until it is removed. If an old `[approvals.dashboard]`
-  section is still there, delete it too; do not move it anywhere.
+Follow the steps in this order.
+
+- In `nucleus.toml`, note what `[operator_auth]` names, before anything
+  is deleted: the two paths `totp_secret_file` (default
+  `~/.config/nucleus/operator-totp`) and `passkey_file` (default
+  `~/.config/nucleus/operator-passkeys`), and `passkey_origin` if it is
+  set. A path that is not in the section has its default.
 - Delete the files the unlock wrote. Nothing reads them any more, and
   some of them are secrets: the one-time code's secret, the passkeys'
   public keys and the device cookie key. A worker's sandbox
   (`runner_secret_dirs` in `core/src/tasks.rs`) still hides
   `~/.config/nucleus`, but it no longer reads `[operator_auth]`, so a
   secret or passkey file that `totp_secret_file` or `passkey_file` placed
-  outside that folder is no longer hidden from a worker. Before you delete
-  the section, note those two paths (defaults
-  `~/.config/nucleus/operator-totp` and `~/.config/nucleus/operator-passkeys`).
-  Then, for each file below, check that it exists (`ls -la <file>`) and
-  delete it, or move it to the Trash:
+  outside that folder is no longer hidden from a worker. For each file
+  below, check that it exists (`ls -la <file>`) and delete it, or move it
+  to the Trash:
   - the code secret: `<totp_secret_file>`, and next to it
-    `<totp_secret_file>.used`, `<totp_secret_file>.locked`,
-    `<totp_secret_file>.state`, and a leftover temporary file with the
-    secret's extension replaced by `.tmp` (`operator-totp.tmp` for the
-    default);
+    `<totp_secret_file>.used`, `<totp_secret_file>.locked` and
+    `<totp_secret_file>.state`;
+  - next to the code secret, the file named like it with its extension
+    replaced by `.tmp` (or `.tmp` added when it has none:
+    `operator-totp.tmp` for the default), only when it is the unlock's
+    leftover: readable by its owner only (mode 600), one line of capital
+    letters and digits 2 to 7 (the form of the secret file), and not
+    older than the secret file, or the secret file is missing.
+    `wc -l < <file>` and `grep -cxE '[A-Z2-7]+' <file>` both print 1, and
+    `[ <file> -ot <totp_secret_file> ] || echo leftover` prints
+    `leftover`. Otherwise leave it;
   - in the code secret's folder: `dashboard-device-key`,
     `dashboard-device-epoch`, and any leftover
     `.dashboard-device-key.<number>.tmp` or
@@ -923,6 +934,30 @@ still written.
   - the passkeys: `<passkey_file>`, and next to it `<passkey_file>.lock`
     and `<passkey_file>.tmp`.
   Keep `~/.config/nucleus` itself: other settings and secrets live there.
+- In `nucleus.toml`, delete the `[operator_auth]` section. It loads with
+  one warning line until it is removed. If an old `[approvals.dashboard]`
+  section is still there, delete it too; do not move it anywhere.
+- If the noted `passkey_origin` named a dashboard address other than the
+  public URL (`NUCLEUS_PUBLIC_URL`), no `[[dashboard.local_pages]]` live
+  page may use that address: the dashboard no longer counts it as one of
+  its own origins, so behind a proxy that rewrites `Host` it would list
+  such a page as available and allow it in `frame-src` (ADR-053, "Behind a
+  reverse proxy").
+- After the new binary is installed (`./tools/build.sh`), rebuild the web
+  app: the dashboard serves `nucleus-dashboard/web/dist` from disk, and
+  the old bundle still shows Diary and Operator access, calls the removed
+  APIs and asks for the unlock on a document. `build.sh` does not build
+  it.
+
+  ```sh
+  (cd nucleus-dashboard/web && npm install && npm run build)
+  ```
+
+  Then restart the dashboard job. On the Mac:
+  `launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.nucleus-dashboard`.
+  On Linux: `systemctl --user restart nucleus-dashboard.service` (with a
+  custom `NUCLEUS_LAUNCHD_PREFIX`, the unit is that prefix with `.` as `-`,
+  then `-dashboard.service`). Reload open dashboard tabs.
 - `nucleus operator-auth` is gone; a script of yours that runs it must
   drop it. Every browser that had unlocked the dashboard keeps its old
   cookies until they expire; the dashboard ignores them.

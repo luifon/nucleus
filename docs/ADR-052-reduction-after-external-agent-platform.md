@@ -629,8 +629,12 @@ object; the diary glance was its only one.
 **What stays, and why.**
 
 - `core::diary`, every writer of the diaries, the distiller, the `[diary]`
-  settings and the files under `memory/diaries/` (ADR-004). Nothing deletes
-  a diary file.
+  settings and the files under `memory/diaries/` (ADR-004). Round 9 adds no
+  diary deletion; the existing retention stays as before: a distiller run
+  still deletes a day file older than today whose entries are all routine
+  (`diary::prune_routine_only_days`). The message of the commit "Remove
+  the diary page and its API from the dashboard" says that nothing deletes
+  a diary file; this paragraph corrects it.
 - `random_hex` moved to `core::secret`: the local pages' grants and
   `memory_files` use it.
 - `runner_secret_dirs` still hides `~/.config/nucleus` from a worker; it no
@@ -641,7 +645,12 @@ object; the diary glance was its only one.
   the other removed pages do.
 - The local pages' check of a live page's address keeps the public URL and
   the loopback address as the dashboard's own origins; the passkey origin
-  is no longer one of them.
+  is no longer one of them. Known limit, with no new setting: if the old
+  `passkey_origin` named a dashboard address other than the public URL and
+  a proxy rewrites `Host` (ADR-053, "Behind a reverse proxy"), a live page
+  at that address is listed as available and allowed in `frame-src`, so
+  no `[[dashboard.local_pages]]` live page may use that address (README
+  "Remove round 9 settings and files").
 - The files the unlock wrote stay on disk until the operator deletes them
   (README "Remove round 9 settings and files").
 
@@ -657,7 +666,9 @@ and the latest-diary glance are gone; the diaries are read as files.
 
 **At install after round 9.** The README section "Remove round 9 settings
 and files" lists the setting to delete and the files the unlock wrote. No
-job or unit changes.
+job or unit changes. The web app must be rebuilt and the dashboard
+restarted: `tools/build.sh` installs the binary but does not build
+`nucleus-dashboard/web/dist`, which the dashboard serves from disk.
 
 **At install after round 8.** The README section "Remove round 8 jobs and
 settings" lists the job to unload, the settings to delete and the file
