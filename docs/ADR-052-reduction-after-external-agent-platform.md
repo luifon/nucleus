@@ -449,6 +449,9 @@ tests read them.
   with it. It is the Rust side of the lock protocol that the WhatsApp bot's
   TypeScript copy (`compaction_lock.ts`) and `tools/restart-bots.sh` share.
   After this round no Rust code takes the lock; the bot takes it as before.
+  2026-12-08, eighth round: removed with both functions, because no Rust
+  code used them; the bot's `compaction_lock.ts` and the lock handling in
+  `tools/restart-bots.sh` stay.
 - The "chat" session kind (`SESSION_CHAT`) and its checks stay: the
   WhatsApp chat sessions use them.
 - The source names `obsidian-chat`, `nucleus-chat*` and `chat-braindump`

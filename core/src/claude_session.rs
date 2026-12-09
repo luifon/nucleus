@@ -1023,52 +1023,6 @@ fn nucleus_tz_from(candidates: [Option<String>; 2]) -> chrono_tz::Tz {
     chrono_tz::UTC
 }
 
-/// How long from now until the next daily compaction: the next 04:00 in
-/// [`nucleus_tz`]. Mirror of the WhatsApp bot's `msUntilNextCompaction`.
-///
-/// Testing override: `NUCLEUS_COMPACTION_TEST_DELAY_SECONDS=<n>` (a positive
-/// integer) makes it n seconds, to run the compaction end to end on a live
-/// bot without waiting for 04:00. Leave it unset in production.
-pub fn duration_until_next_compaction() -> Duration {
-    if let Ok(s) = std::env::var("NUCLEUS_COMPACTION_TEST_DELAY_SECONDS") {
-        if let Ok(secs) = s.parse::<u64>() {
-            if secs > 0 {
-                return Duration::from_secs(secs);
-            }
-        }
-    }
-    duration_until_next_4am(chrono::Utc::now(), nucleus_tz())
-}
-
-/// Compute how long from `now_utc` until the next 04:00 in `tz`. Pulled
-/// out so we can unit-test the wraparound (e.g. it's 03:30 → 30min; it's
-/// 04:30 → 23h30m).
-fn duration_until_next_4am(now_utc: chrono::DateTime<chrono::Utc>, tz: chrono_tz::Tz) -> Duration {
-    use chrono::{Datelike, TimeZone};
-    let now_local = now_utc.with_timezone(&tz);
-    let today_4am = tz
-        .with_ymd_and_hms(now_local.year(), now_local.month(), now_local.day(), 4, 0, 0)
-        .single();
-    let target_local = match today_4am {
-        Some(t) if now_local < t => t,
-        _ => {
-            let tomorrow = now_local.date_naive() + chrono::Duration::days(1);
-            tz.with_ymd_and_hms(tomorrow.year(), tomorrow.month(), tomorrow.day(), 4, 0, 0)
-                .single()
-                .unwrap_or_else(|| now_local + chrono::Duration::hours(24))
-        }
-    };
-    let target_utc = target_local.with_timezone(&chrono::Utc);
-    let delta = target_utc - now_utc;
-    // Clamp to a sane lower bound — a negative delta would mean we
-    // somehow computed a target in the past; fall back to a full day.
-    if delta.num_seconds() <= 0 {
-        Duration::from_secs(24 * 60 * 60)
-    } else {
-        Duration::from_secs(delta.num_seconds() as u64)
-    }
-}
-
 // ---- internals ----
 
 pub(crate) fn build_claude_args(
@@ -4210,30 +4164,6 @@ mod tests {
         assert!(matches!(&compact.kind, TranscriptEventKind::Text { meta: true, text, .. } if text == "/compact"));
         assert!(matches!(&read.events[0].kind, TranscriptEventKind::Text { meta: false, .. }));
         assert!(transcript_events(&path, 3).unwrap().turn_ends.is_empty());
-    }
-
-    /// Wraparound: at 03:30 local we sleep ~30 minutes; at 04:30 local we
-    /// sleep ~23h30m. Use UTC as the timezone so the test doesn't depend
-    /// on chrono-tz database availability for a specific region.
-    #[test]
-    fn duration_until_next_4am_wraps_correctly() {
-        use chrono::{TimeZone, Utc};
-        let tz = chrono_tz::UTC;
-
-        // 03:30 UTC → next 04:00 UTC is 30 minutes away.
-        let at_0330 = Utc.with_ymd_and_hms(2026, 5, 23, 3, 30, 0).unwrap();
-        let d = duration_until_next_4am(at_0330, tz);
-        assert_eq!(d.as_secs(), 30 * 60);
-
-        // 04:30 UTC → next 04:00 is tomorrow, 23h30m away.
-        let at_0430 = Utc.with_ymd_and_hms(2026, 5, 23, 4, 30, 0).unwrap();
-        let d = duration_until_next_4am(at_0430, tz);
-        assert_eq!(d.as_secs(), 23 * 3600 + 30 * 60);
-
-        // Exactly 04:00 → next 04:00 is tomorrow (24h), not "right now".
-        let at_0400 = Utc.with_ymd_and_hms(2026, 5, 23, 4, 0, 0).unwrap();
-        let d = duration_until_next_4am(at_0400, tz);
-        assert_eq!(d.as_secs(), 24 * 3600);
     }
 
     /// Run the production environment reader in a child so no other test

@@ -1,4 +1,5 @@
-// Daily compaction lock (ADR-025). Mirror of core/src/compaction_lock.rs.
+// Daily compaction lock (ADR-025). The Rust copy was removed in ADR-052's
+// eighth round; this is the only implementation.
 //
 // tools/restart-bots.sh restarts the resident bots at 04:00, the same minute
 // the daily compaction starts, and a compaction takes minutes. While a bot

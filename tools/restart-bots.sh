@@ -95,7 +95,7 @@ whatsapp_busy() {
 }
 
 # --- compaction guard ------------------------------------------------------
-# Same bound as COMPACTION_LOCK_MAX_AGE in core/src/compaction_lock.rs and
+# Same bound as COMPACTION_LOCK_MAX_AGE_SECS in
 # messaging/whatsapp/src/compaction_lock.ts.
 COMPACTION_MAX_AGE_SECS=2700
 COMPACTION_LOCK_DIR="memory/compaction"

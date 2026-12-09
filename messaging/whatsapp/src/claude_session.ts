@@ -1918,8 +1918,7 @@ export function splitRotationReply(reply: string): { summary: string; durable: s
 }
 
 /** Milliseconds from `now` until the next daily compaction: the next 04:00
- *  in NUCLEUS_TZ (then TZ, then UTC). Mirror of core's
- *  `duration_until_next_compaction`.
+ *  in NUCLEUS_TZ (then TZ, then UTC).
  *
  *  Testing override: NUCLEUS_COMPACTION_TEST_DELAY_SECONDS=<n> (a positive
  *  integer) makes it n seconds, to run the compaction end to end without
@@ -1948,8 +1947,7 @@ export function resolveTz(): string {
   return "UTC";
 }
 
-/** Milliseconds from `now` until the next 04:00 local time in `tz`.
- *  Mirror of `duration_until_next_4am`. */
+/** Milliseconds from `now` until the next 04:00 local time in `tz`. */
 export function msUntilNext4am(now: Date, tz: string): number {
   // Build "now" expressed in tz as the components we'd see on a wall
   // clock there. Intl.DateTimeFormat gives us those parts; we then build
