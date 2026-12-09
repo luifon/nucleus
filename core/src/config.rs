@@ -17,7 +17,6 @@ pub struct Settings {
     pub ntfy: Option<crate::ntfy::NtfyConfig>,
     pub obsidian: ObsidianConfig,
     pub diary: DiaryConfig,
-    pub distiller: DistillerConfig,
     pub gmail: GmailConfig,
     pub usage: UsageConfig,
     pub vault_search: VaultSearchConfig,
@@ -89,30 +88,6 @@ pub fn expand_home(path: &str) -> std::path::PathBuf {
 pub struct DiaryConfig {
     pub root: String,
     pub retain_days: u32,
-}
-
-/// Distiller settings. Consolidated to a single daily pass (ADR-016); the
-/// old hourly/weekly cron split is gone. All fields default so an operator's
-/// pre-ADR-016 `nucleus.toml` (with `metabolism_cron` etc.) still loads —
-/// the unknown keys are ignored and `cron` falls back to the daily default.
-/// Note: the binary doesn't read these today (the real schedule lives in the
-/// plist); they're documentary + reserved.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct DistillerConfig {
-    #[serde(default = "default_distiller_cron")]
-    pub cron: String,
-}
-
-impl Default for DistillerConfig {
-    fn default() -> Self {
-        Self {
-            cron: default_distiller_cron(),
-        }
-    }
-}
-
-fn default_distiller_cron() -> String {
-    "0 4 * * *".to_string()
 }
 
 fn default_true_bool() -> bool {
@@ -892,8 +867,6 @@ struct TomlConfig {
     claude: ClaudeConfig,
     obsidian: ObsidianConfig,
     diary: DiaryConfig,
-    #[serde(default)]
-    distiller: DistillerConfig,
     gmail: GmailConfig,
     #[serde(default)]
     usage: UsageConfig,
@@ -988,6 +961,12 @@ fn warn_retired_settings(text: &str) {
     if value.get("gmail").and_then(|gmail| gmail.get("classifier_model")).is_some() {
         static WARN: Once = Once::new();
         WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed [gmail] classifier_model in nucleus.toml")));
+    }
+    // ADR-052 tenth round: a key no code read; the distiller's schedule is
+    // its job in tools/jobs.toml.
+    if value.get("distiller").and_then(|distiller| distiller.get("cron")).is_some() {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed [distiller] cron in nucleus.toml")));
     }
 
 }
@@ -1097,7 +1076,6 @@ impl Settings {
             ntfy: crate::ntfy::NtfyConfig::from_env(),
             obsidian: toml.obsidian,
             diary: toml.diary,
-            distiller: toml.distiller,
             gmail,
             usage: toml.usage,
             vault_search: toml.vault_search,
@@ -1460,25 +1438,6 @@ mod vault_config_tests {
     }
 }
 #[cfg(test)]
-mod distiller_config_tests {
-    use super::*;
-
-    #[test]
-    fn new_distiller_shape_loads() {
-        // The removed `model` key (ADR-049 C2: no setting outside the table
-        // names a model) is ignored in an older file.
-        let cfg: DistillerConfig = toml::from_str("cron = \"30 3 * * *\"\nmodel = \"x\"").unwrap();
-        assert_eq!(cfg.cron, "30 3 * * *");
-    }
-
-    #[test]
-    fn empty_distiller_table_uses_defaults() {
-        let cfg: DistillerConfig = toml::from_str("").unwrap();
-        assert_eq!(cfg.cron, "0 4 * * *");
-    }
-}
-
-#[cfg(test)]
 mod dashboard_config_tests {
     use super::*;
 
@@ -1711,6 +1670,17 @@ mod legacy_settings_tests {
         assert!(!EXAMPLE.contains("[operator_auth]"));
     }
 
+    /// ADR-052 tenth round: an existing file with the removed `[distiller]
+    /// cron` (and the older `model` key) still loads. The warning line
+    /// itself is checked through the binary (`nucleus/tests/interlock_it.rs`).
+    #[test]
+    fn a_removed_distiller_cron_still_loads() {
+        let text = format!("{EXAMPLE}\n[distiller]\ncron = \"0 4 * * *\"\nmodel = \"x\"\n");
+        let cfg: TomlConfig = toml::from_str(&text).unwrap();
+        assert!(!cfg.claude.binary.is_empty());
+        warn_retired_settings(&text);
+        assert!(!EXAMPLE.contains("[distiller]"));
+    }
 }
 
 #[cfg(test)]

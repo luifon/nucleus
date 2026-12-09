@@ -129,12 +129,6 @@ max_sessions = 0
 # key_env = "NUCLEUS_PROVIDER_FICTIONAL_API_KEY"
 # simple use entry: { provider = "fictional", model = "model-x", reason = "operator choice", review_on = "2027-02-18" }
 
-[distiller]
-# ADR-016: one consolidated daily pass (extract → judge → archive → prune),
-# replacing the old hourly-metabolism + weekly-contemplation split. The real
-# schedule lives in tools/launchd/distiller.plist.example; this is documentary.
-cron = "0 4 * * *"
-
 [gmail]
 # Daily inbox metabolism (ADR-007). 5am local; cron evaluated in NUCLEUS_TZ.
 metabolism_cron = "0 5 * * *"
