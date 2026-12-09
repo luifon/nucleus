@@ -44,7 +44,6 @@ pub mod models;
 pub mod source_scan;
 pub mod ntfy;
 pub mod proc_tree;
-pub mod prompt_data;
 pub mod protected_path;
 pub mod runlog;
 pub mod runner;
