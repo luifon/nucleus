@@ -912,7 +912,7 @@ assert_contains "$OUT" "nothing to remove"
 
 # ── syncthing ──────────────────────────────────────────────────────────────
 ST_ARGS=(--tailnet-ip 100.64.0.20 --peer-name mac --peer-ip 100.64.0.10 --peer-id AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA)
-test_case "syncthing setup: dry run sends nothing; refuses a non-tailnet address"
+test_case "syncthing setup: dry run sends nothing; refuses a non-tailnet address and --feed-dir"
 new_box
 mkdir -p "$H/vault"
 run tools/syncthing/setup.sh "${ST_ARGS[@]}" --vault "$H/vault"
@@ -921,8 +921,14 @@ assert_contains "$OUT" '+ PATCH /rest/config/options {"listenAddresses":["tcp://
 assert_contains "$OUT" '"globalAnnounceEnabled":false'
 assert_contains "$OUT" '"relaysEnabled":false'
 assert_contains "$OUT" "+ PUT /rest/config/folders/nucleus-vault"
-assert_contains "$OUT" "\"path\":\"$H/nucleus-news-feed\""
+assert_contains "$OUT" "\"path\":\"$H/vault\""
+# Only the vault is shared: the news feed folder went with the news
+# fetcher (ADR-052, round 10).
+assert_not_contains "$OUT" "nucleus-news-feed"
+assert_eq "$(grep -c '/rest/config/folders/' <<<"$OUT")" 1
 assert_eq "$(logf curl)" ""
+run tools/syncthing/setup.sh "${ST_ARGS[@]}" --vault "$H/vault" --feed-dir "$H/feed"
+assert_eq "$RC" 2
 run tools/syncthing/setup.sh --tailnet-ip 192.168.1.5 --peer-name mac --peer-ip 100.64.0.10 --peer-id AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA
 assert_eq "$RC" 2
 
@@ -933,6 +939,8 @@ assert_contains "$(cat "$H/vault/.stignore")" "BEGIN nucleus vault-sync"
 st_line="$(grep -n '' "$L/nucleus.log" | head -1)"
 assert_contains "$st_line" "vault-sync stignore"
 assert_contains "$(logf curl)" "/rest/config/folders/nucleus-vault"
+assert_not_contains "$(logf curl)" "nucleus-news-feed"
+assert_eq "$(test -e "$H/nucleus-news-feed" && echo made || echo absent)" "absent"
 assert_contains "$(logf curl)" "BBBBBBB-BBBBBBB"
 assert_contains "$OUT" "This machine's device ID (give it to the peer's run):  BBBBBBB"
 assert_not_contains "$(logf curl)" "s3cr3tk3y"

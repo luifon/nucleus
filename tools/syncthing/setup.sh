@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Set up Syncthing for the ADR-047 vault sync on this machine (the homelab or
-# the Mac): the vault folder and the news widget's feed folder, shared with
-# one peer, over the tailnet only.
+# the Mac): the vault folder, shared with one peer, over the tailnet only.
 #
 # What it configures, through Syncthing's REST API on loopback:
 #   - the GUI/API on 127.0.0.1:8384 only;
@@ -14,10 +13,7 @@
 #   - the vault folder (id nucleus-vault) at the vault path, send-receive,
 #     with a trash-can version history of 30 days; BEFORE it is shared,
 #     `nucleus vault-sync stignore` writes the credential block into the
-#     vault's .stignore, so a credential note never leaves this machine;
-#   - the news feed folder (id nucleus-news-feed): news-fetcher on the
-#     homelab writes it, the notch widget on the Mac reads it and writes its
-#     votes back.
+#     vault's .stignore, so a credential note never leaves this machine.
 # Then it prints this machine's device ID (for the peer's run) and the API
 # key for NUCLEUS_SYNCTHING_API_KEY in .env.
 #
@@ -31,12 +27,12 @@
 # Usage:
 #   ./tools/syncthing/setup.sh --tailnet-ip <this machine's 100.x> \
 #       --peer-name <name> --peer-id <peer device ID> --peer-ip <peer's 100.x> \
-#       [--vault <path>] [--feed-dir <path>] [--apply]
+#       [--vault <path>] [--apply]
 #
-# --vault defaults to [obsidian] vault_path (~/Documents/Obsidian);
-# --feed-dir to ~/nucleus-news-feed (outside ~/Sync). Run it on both machines, each
-# naming the other. Rollback: remove the folders and the device in the
-# Syncthing GUI (or DELETE /rest/config/folders/<id>); the files stay.
+# --vault defaults to [obsidian] vault_path (~/Documents/Obsidian). Run it
+# on both machines, each naming the other. Rollback: remove the folder and
+# the device in the Syncthing GUI (or DELETE /rest/config/folders/<id>);
+# the files stay.
 #
 # Environment: SYNCTHING_URL (default http://127.0.0.1:8384),
 # SYNCTHING_API_KEY (default: NUCLEUS_SYNCTHING_API_KEY from .env, then the
@@ -52,9 +48,6 @@ URL="${SYNCTHING_URL:-http://127.0.0.1:8384}"
 NUCLEUS_BIN="${NUCLEUS_BIN:-$ROOT/target/release/nucleus}"
 APPLY=0 TAILNET_IP="" PEER_NAME="" PEER_ID="" PEER_IP=""
 VAULT="${HOME}/Documents/Obsidian"
-# Outside ~/Sync, Syncthing's default folder: a shared folder nested in
-# another is synced twice (review L14).
-FEED="${HOME}/nucleus-news-feed"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -64,7 +57,6 @@ while [ $# -gt 0 ]; do
     --peer-id) PEER_ID="${2:?}"; shift ;;
     --peer-ip) PEER_IP="${2:?}"; shift ;;
     --vault) VAULT="${2:?}"; shift ;;
-    --feed-dir) FEED="${2:?}"; shift ;;
     -h|--help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -134,9 +126,7 @@ folder() {  # <id> <label> <path>
   [ "$APPLY" = 1 ] && devs="[{\"deviceID\":\"$MY_ID\"},{\"deviceID\":\"$PEER_ID\"}]"
   call PUT "/rest/config/folders/$1" "{\"id\":\"$1\",\"label\":\"$2\",\"path\":\"$(json_str "$3")\",\"type\":\"sendreceive\",\"devices\":$devs,\"fsWatcherEnabled\":true,\"rescanIntervalS\":3600,\"versioning\":{\"type\":\"trashcan\",\"params\":{\"cleanoutDays\":\"30\"}}}"
 }
-[ "$APPLY" = 1 ] && mkdir -p "$FEED"
 folder nucleus-vault "Obsidian vault (Nucleus)" "$VAULT"
-folder nucleus-news-feed "Nucleus news feed" "$FEED"
 
 cat <<EOF
 
