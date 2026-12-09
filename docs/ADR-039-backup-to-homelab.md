@@ -260,19 +260,22 @@ channel and logs a warning; the other listed channels still run, and the
 run's own result does not change. The report runs on every wake of the
 scheduled backup job when `[backup] offsite_status` is set (and on
 `nucleus backup offsite report`), and each time it lists the alert of
-every item that is still open. An alert that did not go out (no channel
-worked, or `notify` was false and is now true) therefore goes out on a
-later wake while its item stays open, normally once per alert key on each
-channel: on WhatsApp once the queue has accepted it, on ntfy once it was
-published. A failed item's key holds its count of failed runs, so each
-further failed run gives a new alert. The open failed item keeps only one
-message and one count: a further failed run replaces the stored message
-with its own and adds one to the count (`observe`, the update of the open
-failed item), and the report lists that item once, with the current
-message under a key that holds the current count. So when an alert did
-not go out (for example because no channel was set) and a later run
-fails too, that later run's message goes out, under the key with the
-new count, and the earlier run's reason is not sent. On ntfy the
+every item that is still open. A failed item's key holds its count of
+failed runs, so each further failed run gives a new alert. The open
+failed item keeps only one message and one count: a further failed run
+replaces the stored message with its own and adds one to the count
+(`observe`, the update of the open failed item), and the report lists
+that item once, with the current message under a key that holds the
+current count. While `notify` is false or no alert channel is set,
+`notify` (`chores/backup/src/lib.rs`) returns without sending and records
+nothing as sent, so no failed run sends anything. After a channel is set (the settings are read again on each
+run of the command), the next wake sends one message for the open failed
+item: the message of its latest failed run, with the count, normally
+once per key on each channel (on WhatsApp once the queue has accepted
+it, on ntfy once it was published). The reason of an earlier failed run
+of that item is not sent. An alert that a listed channel did not deliver
+(for example `whatsapp-dm` without a target) is tried again the same way
+on a later wake while its item stays open. On ntfy the
 "once" rests on a watermark per key in `machine_state.db`
 (`notify_ntfy`: the watermark is read before the publish and written
 after it): when the publish succeeds but writing the watermark fails, or

@@ -613,12 +613,25 @@ decided by reading the unit, not by a script. The error line names one
 file; the job has two units, and each is decided on its own. For the
 default prefix they are `nucleus-services-check.timer` and
 `nucleus-services-check.service` (with a custom prefix, the names the
-installer printed). Print each unit, one command per unit:
+installer printed). Run these steps in a login session of the user that
+owns the jobs (not a shell entered with `su -`, which has no user bus).
+Print each unit, one command per unit:
 
 ```sh
 systemctl --user cat nucleus-services-check.timer
 systemctl --user cat nucleus-services-check.service
 ```
+
+`systemctl --user cat` prints the file on disk, which can differ from the
+loaded job when the file was replaced without a reload. Before the
+checklist, run for each unit:
+
+```sh
+systemctl --user show -p NeedDaemonReload <unit>
+```
+
+It must print `NeedDaemonReload=no`. If it prints `NeedDaemonReload=yes`,
+leave the unit: it does not pass.
 
 Remove a unit only if you see all of these in what it prints:
 
@@ -633,9 +646,21 @@ Remove a unit only if you see all of these in what it prints:
   (`nucleus-services-check.service` for the default prefix).
 - The unit has no `Also=` line.
 
+A timer passes only when the service it starts (its `Unit=`, or the
+service of the same name when it has no `Unit=`) also passes every item
+of this list. When that service fails any item or cannot be read, leave
+both the timer and the service.
+
 If any item differs, or you cannot tell, do not remove that unit: leave
-it and its file. A unit for which the command prints no file has no file
-to delete.
+it and its file. If a `systemctl --user` command exits with an error (for
+example `Failed to connect to bus`), stop, and do not treat the unit as
+absent; the one error that is not a reason to stop is
+`systemctl --user cat` reporting `No files found for <unit>.`. A unit
+counts as absent only when `systemctl --user cat` reports that no files
+were found for it and no file exists at its path under the installer's
+unit directory
+(`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/<unit>`); an absent unit
+has no file to delete.
 
 Then, for each unit that passed, the timer before the service, one unit
 per command: stop it, remove its enablement links (only because it has
@@ -763,7 +788,24 @@ were removed (ADR-052, sixth round).
   `news-fetcher`. One item reads differently: the
   `generations-supervisor` service's `ExecStart=` is a `/bin/sh -c` line
   that runs `generations supervise` and ends with this checkout's path,
-  not the checkout's `nucleus` binary.
+  not the checkout's `nucleus` binary. For this service only, `stop` can
+  leave a process running: the old template
+  (`tools/systemd/nucleus-generations-supervisor.service.example` at
+  commit `7743a035^`, lines 15 and 23) starts the supervisor as a
+  background child of that shell, as
+  `<dir>/supervisor/nucleus generations supervise --root <checkout> --dir <dir>`,
+  and sets `KillMode=process`, and the supervisor
+  (`chores/generations/src/supervisor.rs` at the same commit, `supervise`)
+  keeps running until no check window and no transaction is open. So after
+  `stop` and before deleting the service's file, list those processes:
+
+  ```sh
+  pgrep -af 'generations supervise'
+  ```
+
+  For each line whose `--root` names this checkout's path, stop it with
+  `kill <pid>` and check that it has exited (the same `pgrep` line no
+  longer lists that pid). Leave any process that names another path.
 - Install with the new `./tools/build.sh` (`--dry-run` first shows the
   databases it copies, the jobs it restarts and the generations files it
   no longer uses). It refuses only while a generations restore or
