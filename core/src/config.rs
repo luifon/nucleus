@@ -32,13 +32,13 @@ pub struct Settings {
     pub models: crate::models::ModelsConfig,
 }
 
-/// Public-facing URLs for each tunnel-fronted service. All optional —
-/// if a URL isn't set, that surface's tunnel health check is skipped and
-/// any cross-link to it is hidden in the UI.
+/// Public-facing URLs of the tunnel-fronted services Nucleus code reads.
+/// Optional — if a URL isn't set, that surface's tunnel health check is
+/// skipped and any cross-link to it is hidden in the UI.
+/// `NUCLEUS_CONTAINERS_PUBLIC_URL` is read only by `tools/cloudflared/`.
 #[derive(Debug, Clone, Default)]
 pub struct PublicUrls {
     pub nucleus: Option<String>,
-    pub containers: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1079,7 +1079,6 @@ impl Settings {
             // From the workspace's `.env` file itself, never this process's
             // environment, which a calling session sets (review H2).
             nucleus: public_url_of(&identity.workspace_root),
-            containers: env_optional("NUCLEUS_CONTAINERS_PUBLIC_URL"),
         };
 
         let mut gmail = toml.gmail;
