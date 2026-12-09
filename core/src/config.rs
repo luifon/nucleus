@@ -315,18 +315,16 @@ pub fn load_operator_auth(workspace_root: &Path) -> Result<OperatorAuthConfig> {
         approvals: Option<toml::Value>,
     }
     let path = workspace_root.join("nucleus.toml");
-    let mut cfg = match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(&path) {
         Ok(text) => {
             let settings: Partial = toml::from_str(&text)
                 .with_context(|| format!("reading {}", path.display()))?;
             warn_removed_dashboard_auth(settings.approvals.as_ref());
-            settings.operator_auth
+            Ok(settings.operator_auth)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OperatorAuthConfig::default(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    configure_operator_auth(workspace_root, &mut cfg);
-    Ok(cfg)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OperatorAuthConfig::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 fn warn_removed_dashboard_auth(approvals: Option<&toml::Value>) {
@@ -336,11 +334,6 @@ fn warn_removed_dashboard_auth(approvals: Option<&toml::Value>) {
         static WARN: std::sync::Once = std::sync::Once::new();
         WARN.call_once(|| warn_line(format_args!("warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth] in nucleus.toml")));
     }
-}
-
-fn configure_operator_auth(workspace_root: &Path, cfg: &mut OperatorAuthConfig) {
-    crate::operator_auth::passkey::fill_from_public_url(cfg, public_url_of(workspace_root).as_deref());
-
 }
 
 fn default_vault_exclude() -> Vec<String> {
@@ -866,7 +859,7 @@ impl Default for OperatorAuthConfig {
             unlock_minutes: 15,
             totp_secret_file: "~/.config/nucleus/operator-totp".into(),
             secure_cookie: false,
-            passkey_file: crate::operator_auth::passkey::DEFAULT_FILE.into(),
+            passkey_file: "~/.config/nucleus/operator-passkeys".into(),
             passkey_origin: String::new(),
             passkey_rp_id: String::new(),
             device_days: 30,
@@ -1189,8 +1182,7 @@ impl Settings {
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
         backup.hdd_uuid = env_optional("NUCLEUS_BACKUP_HDD_UUID");
 
-        let mut operator_auth = toml.operator_auth;
-        configure_operator_auth(&identity.workspace_root, &mut operator_auth);
+        let operator_auth = toml.operator_auth;
         Ok(Settings {
             identity,
             public_urls,

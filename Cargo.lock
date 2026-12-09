@@ -689,12 +689,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "data-encoding"
-version = "2.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
-
-[[package]]
 name = "delete-guard"
 version = "0.1.0"
 dependencies = [
@@ -1796,7 +1790,6 @@ dependencies = [
  "clap",
  "comrak",
  "croner",
- "data-encoding",
  "dotenvy",
  "emojis",
  "figment",
@@ -1811,14 +1804,12 @@ dependencies = [
  "quote",
  "regex",
  "reqwest",
- "ring",
  "rrule",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
- "sha1",
  "sha2",
  "sqlx",
  "syn 2.0.117",

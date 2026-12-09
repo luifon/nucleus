@@ -178,7 +178,7 @@ pub fn place_at(from: &rustix::fd::OwnedFd, name: &str, memory_fd: &rustix::fd::
         return Ok(());
     };
     remove_leftovers(memory, db);
-    let tmp = format!(".{db}.place-{}", crate::operator_auth::random_hex(8)?);
+    let tmp = format!(".{db}.place-{}", crate::secret::random_hex(8)?);
     let out = rustix::fs::openat(memory_fd, &tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, want)
         .context("creating the database's new file in memory/")?;
     let r = (|| -> Result<()> {

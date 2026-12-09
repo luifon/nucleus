@@ -57,20 +57,15 @@ async-trait = { workspace = true }
 # The skill-learner store's private copy for a dry run (`open_snapshot`).
 tempfile = "3"
 rrule = "0.14"
-# HMAC-SHA1 and base32 for dashboard TOTP (RFC 6238).
-sha1 = "0.10"
-data-encoding = "2"
-# ADR-047 node daemon: the HTTP server, Ed25519 request signatures.
+# ADR-047 node daemon: the HTTP server.
 axum = { workspace = true }
-ring = "0.17"
 base64 = "0.22"
 # Cron schedules of the backup and vault check settings (`cron`).
 croner = "3"
-# (sha1 and base64 are listed above.)
 
 [features]
-# The software passkey authenticator (`operator_auth::passkey::soft`) for other
-# crates' tests; never in a release build (review L7).
+# The structural source scans (`source_scan`) for other crates' tests;
+# never in a release build (review L7).
 test-soft = ["dep:syn", "dep:proc-macro2"]
 
 [dev-dependencies]

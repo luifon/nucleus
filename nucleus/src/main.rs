@@ -39,7 +39,6 @@ Operator tools:
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   home <sub>           shared Home widget feeds (attention|calendar|study|vault)
   needs-me <sub>        actions that need the operator (list|add|edit|…)
-  operator-auth <sub>   dashboard operator authentication
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
   sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
@@ -138,7 +137,6 @@ async fn run_main() -> Result<()> {
             | "home"
             | "needs-me"
             | "session-send"
-            | "operator-auth"
             | "secrets"
             | "sandbox"
             | "deploy"
@@ -171,7 +169,6 @@ async fn run_main() -> Result<()> {
         "home" => nucleus_core::cmd::home::run(sub).await,
         "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
-        "operator-auth" => nucleus_core::cmd::operator_auth::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
         "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
         "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,

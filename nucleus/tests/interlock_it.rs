@@ -162,6 +162,22 @@ fn the_generations_commands_are_removed() {
     assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
 }
 
+/// ADR-052 ninth round: the operator authentication command is gone; the
+/// binary answers it as an unknown command and writes nothing.
+#[test]
+fn the_operator_auth_command_is_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    for sub in ["totp-setup", "totp-unlock", "lock-devices", "passkey-enroll", "passkey-list", "passkey-remove", "--help"] {
+        let (code, out) = run(&ws, &["operator-auth", sub]);
+        assert_ne!(code, 0, "{sub}: {out}");
+        assert!(out.contains("unknown command: operator-auth"), "{sub}: {out}");
+    }
+    let (_, help) = run(&ws, &["--help"]);
+    assert!(!help.contains("operator-auth"), "{help}");
+    assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
+}
+
 /// ADR-052 eighth round: the Blocked list command is gone; the binary
 /// answers it as an unknown command and writes nothing.
 #[test]

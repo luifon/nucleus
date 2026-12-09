@@ -66,7 +66,7 @@ pub struct Grants {
 impl Grants {
     /// Grants that last `lifetime`.
     pub fn new(lifetime: std::time::Duration) -> anyhow::Result<Grants> {
-        let key = nucleus_core::operator_auth::random_hex(32)?;
+        let key = nucleus_core::secret::random_hex(32)?;
         Ok(Grants { key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes()), lifetime_secs: lifetime.as_secs() })
     }
 

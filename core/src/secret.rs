@@ -6,6 +6,19 @@
 
 use zeroize::Zeroizing;
 
+/// `n` random bytes as hex, from the system's random source: keys made at
+/// start (the dashboard's route grants) and unguessable file names
+/// (`memory_files`).
+pub fn random_hex(n: usize) -> anyhow::Result<String> {
+    use anyhow::Context;
+    use std::io::Read;
+    let mut buf = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")
+        .context("opening /dev/urandom")?
+        .read_exact(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
