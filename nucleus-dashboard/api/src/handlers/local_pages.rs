@@ -373,7 +373,7 @@ pub struct LiveRules {
 }
 
 /// The origins the dashboard is configured with: each of `configured`
-/// that parses (the public URL, the passkey origin), and the loopback
+/// that parses (the public URL), and the loopback
 /// address it listens on, `port`, by number and by name.
 pub fn dashboard_origins(configured: &[&str], port: u16) -> Vec<Url> {
     let mut out: Vec<Url> = configured.iter().filter(|s| !s.trim().is_empty()).filter_map(|s| Url::parse(s.trim()).ok()).collect();
@@ -670,14 +670,14 @@ pub struct LocalPageView {
 }
 
 /// The list route and the file route, each with its class.
-pub fn mounted(state: Arc<LocalPagesState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+pub fn mounted(state: Arc<LocalPagesState>) -> Router {
     use crate::route_policy::{Method::Get, Routes};
-    let list_routes = Routes::new("", gate.clone())
+    let list_routes = Routes::new("")
         .read(Get, LIST_PATH, list)
         .finish()
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .with_state(state.clone());
-    let files = Routes::new(FILES_PREFIX, gate)
+    let files = Routes::new(FILES_PREFIX)
         .grant(Get, "/{scope}/{grant}/{*path}", state.grants.clone(), file)
         .finish_with_not_found("no such local page file")
         // A served file sets [`CSP`] and its [`scoped_csp`] itself; every
@@ -824,7 +824,6 @@ async fn file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handlers::operator_gate::{locked_for_tests, OperatorGate};
     use axum::body::{to_bytes, Body};
     use tower::ServiceExt;
 
@@ -914,7 +913,7 @@ mod tests {
         assert!(reason(&pages[3]).contains("earlier entry"), "{:?}", pages[3].source);
         let grants = Arc::new(Grants::new(GRANT_LIFETIME).unwrap());
         let state = Arc::new(LocalPagesState::load(&entries, LiveRules::default(), grants));
-        let app = mounted(state.clone(), Arc::new(OperatorGate::open_for_tests()));
+        let app = mounted(state.clone());
         let u = format!("{FILES_PREFIX}/dup/{}/index.html", state.grants.issue(FILES_PREFIX, "dup"));
         let (status, _, body) = get(&app, &u).await;
         assert_eq!((status, body.as_slice()), (StatusCode::OK, b"from b".as_slice()));
@@ -993,7 +992,7 @@ mod tests {
         state: Arc<LocalPagesState>,
     }
 
-    fn fixture(gate: OperatorGate) -> Fixture {
+    fn fixture() -> Fixture {
         let t = tempfile::tempdir().unwrap();
         let root = page_dir(t.path(), "site");
         std::fs::create_dir_all(root.join("css")).unwrap();
@@ -1022,7 +1021,7 @@ mod tests {
         ];
         let grants = Arc::new(Grants::new(GRANT_LIFETIME).unwrap());
         let state = Arc::new(LocalPagesState::load(&entries, LiveRules::default(), grants));
-        let app = mounted(state.clone(), Arc::new(gate));
+        let app = mounted(state.clone());
         Fixture { root, app, state, _t: t }
     }
 
@@ -1052,7 +1051,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_list_gives_each_entry_and_a_frame_url_for_an_available_page() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         let (status, headers, body) = get(&f.app, LIST_PATH).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
@@ -1080,7 +1079,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_file_route_serves_plain_files_with_the_fixed_headers() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         for (path, ctype) in [
             ("index.html", "text/html; charset=utf-8"),
             ("css/site.css", "text/css; charset=utf-8"),
@@ -1098,7 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_file_route_refuses_everything_else() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         let cases = [
             // Traversal, raw and encoded, and absolute or empty segments.
             ("../outside.css", StatusCode::NOT_FOUND),
@@ -1157,7 +1156,7 @@ mod tests {
 
     #[tokio::test]
     async fn grant_refusal_extractor_error_and_fallback_send_file_headers() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         let cases = [
             (format!("{FILES_PREFIX}/site/123-abc/index.html"), StatusCode::UNAUTHORIZED),
             (url(&f, "site", "%FF.html"), StatusCode::BAD_REQUEST),
@@ -1178,7 +1177,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_file_prefix_with_a_trailing_slash_has_the_same_policy() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         let web = page_dir(f._t.path(), "web");
         let app = crate::with_spa(f.app, &web, Some(f.state.clone()));
         let (status, headers, _) = get(&app, &format!("{FILES_PREFIX}/")).await;
@@ -1190,7 +1189,7 @@ mod tests {
     /// blocking, refused by its type), as a file and as a folder.
     #[tokio::test]
     async fn a_fifo_does_not_block_the_file_route() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         for name in ["pipe.css", "pipedir"] {
             let c = std::ffi::CString::new(f.root.join(name).to_string_lossy().as_bytes()).unwrap();
             // SAFETY: a NUL-terminated path.
@@ -1209,7 +1208,7 @@ mod tests {
     /// O_NOFOLLOW from the descriptor before it.
     #[tokio::test]
     async fn a_replaced_parent_leaf_or_folder_cannot_leave_the_folder() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         let outside = f._t.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("site.css"), "p{}").unwrap();
@@ -1239,7 +1238,7 @@ mod tests {
     /// file's content.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_leaf_swapped_during_requests_never_serves_the_outside_file() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         let outside = f._t.path().join("secret.css");
         std::fs::write(&outside, "OUTSIDE").unwrap();
         let leaf = f.root.join("swap.css");
@@ -1298,7 +1297,7 @@ mod tests {
     /// only the first.
     #[tokio::test]
     async fn every_answer_is_sandboxed_and_a_file_is_limited_to_its_grant_path() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         assert!(CSP.starts_with("sandbox allow-scripts;"));
         assert!(!CSP.contains("allow-same-origin"));
         let grant = f.state.grants.issue(FILES_PREFIX, "site");
@@ -1376,7 +1375,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         let web = page_dir(f._t.path(), "web");
         let app = crate::with_spa(f.app.clone(), &web, Some(f.state.clone()));
         let grant = f.state.grants.issue(FILES_PREFIX, "site");
@@ -1402,7 +1401,7 @@ mod tests {
     /// route's 404 with its headers, never the web app's index.html.
     #[tokio::test]
     async fn no_path_of_the_file_prefix_reaches_the_web_app() {
-        let f = fixture(OperatorGate::open_for_tests());
+        let f = fixture();
         let web = page_dir(f._t.path(), "web");
         let app = crate::with_spa(f.app.clone(), &web, Some(f.state.clone()));
         let grant = f.state.grants.issue(FILES_PREFIX, "site");
@@ -1433,33 +1432,13 @@ mod tests {
         assert!(!under_prefix("/local-pagesx") && !under_prefix("/api/local-pages") && !under_prefix("/pages/x"));
     }
 
-    /// Not signed in: the list (class read) is refused, so no grant is
-    /// given, and the file route is refused without one, whatever cookie
-    /// the request carries.
+    /// A cross-site request to the list (class read) is refused, so no
+    /// grant is given that way, and the file route is refused without a
+    /// grant, whatever cookie the request carries (the old sign-in cookie
+    /// names included: nothing reads them).
     #[tokio::test]
-    async fn without_the_sign_in_there_is_no_list_and_no_file() {
-        use nucleus_core::config::{DashboardReads, OperatorAuthConfig};
-        let t = tempfile::tempdir().unwrap();
-        let f = fixture(locked_for_tests(t.path()));
-        // Device mode with a confirmation method set up and no cookie: 401.
-        let secret = t.path().join("secret/operator-totp");
-        let locked = OperatorGate::new(OperatorAuthConfig {
-            reads: DashboardReads::Device,
-            confirmation: "totp".into(),
-            totp_secret_file: secret.to_string_lossy().to_string(),
-            passkey_file: t.path().join("secret/passkeys").to_string_lossy().to_string(),
-            ..Default::default()
-        })
-        .with_workspace(t.path().to_path_buf());
-        let app = mounted(f.state.clone(), Arc::new(locked));
-        let (status, _, body) = get(&app, LIST_PATH).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{}", String::from_utf8_lossy(&body));
-        assert!(String::from_utf8_lossy(&body).contains("\"needs_confirmation\":true"));
-        // Device mode with no confirmation method: 403.
-        let none = OperatorGate::new(OperatorAuthConfig { reads: DashboardReads::Device, ..Default::default() });
-        let (status, _, _) = get(&mounted(f.state.clone(), Arc::new(none)), LIST_PATH).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        // A cross-site request to the list is refused even in open mode.
+    async fn cross_site_there_is_no_list_and_without_a_grant_no_file() {
+        let f = fixture();
         let r = f
             .app
             .clone()
@@ -1467,7 +1446,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
-        let r = app
+        let r = f
+            .app
             .clone()
             .oneshot(
                 axum::http::Request::get(format!("{FILES_PREFIX}/site/0-00/index.html"))
@@ -1687,7 +1667,7 @@ mod tests {
             live("app", "https://app.example.test/start?x=1"),
             live("bad", "http://app.example.test/"),
         ]);
-        let app = mounted(state, Arc::new(OperatorGate::open_for_tests()));
+        let app = mounted(state);
         let (status, _, body) = get_host(&app, LIST_PATH, "dash.example.test").await;
         assert_eq!(status, StatusCode::OK);
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1717,7 +1697,7 @@ mod tests {
     #[tokio::test]
     async fn the_list_refuses_requests_from_the_configured_sibling_app() {
         let state = live_state(&[live("app", "https://app.example.test/")]);
-        let app = mounted(state, Arc::new(OperatorGate::open_for_tests()));
+        let app = mounted(state);
         for (name, value) in [("sec-fetch-site", "same-site"), ("origin", "https://app.example.test")] {
             let response = app
                 .clone()
@@ -1775,7 +1755,7 @@ mod tests {
         ];
         for (entries, want) in cases {
             let state = live_state(&entries);
-            let app = crate::with_spa(mounted(state.clone(), Arc::new(OperatorGate::open_for_tests())), &web, Some(state));
+            let app = crate::with_spa(mounted(state.clone()), &web, Some(state));
             for path in ["/", "/pages/a", "/news"] {
                 let (status, h, _) = get_host(&app, path, "dash.example.test").await;
                 assert_eq!(status, StatusCode::OK);

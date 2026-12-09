@@ -79,18 +79,9 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Result<Router> {
     let settings = settings.clone();
     let workspace_root = settings.workspace_root()?;
-    // ADR-040 §6: one operator gate for every route that changes state (the
-    // dashboard ruling on state-changing routes) or returns secret material.
-    let operator_gate = Arc::new(
-        handlers::operator_gate::OperatorGate::new(settings.operator_auth.clone())
-            .with_workspace(workspace_root.clone()),
-    );
-
-    let mut app = Router::new().nest("/api", infra_routes(operator_gate.clone()));
-    app = app.nest(handlers::operator::PREFIX, handlers::operator::router(Arc::new(handlers::operator::OperatorState {
-        gate: operator_gate.clone(),
-        unlock_minutes: settings.operator_auth.unlock_minutes,
-    })));
+    // The browser unlock (`/operator`) was removed (ADR-052, ninth round):
+    // every route's class decides its check (`route_policy`).
+    let mut app = Router::new().nest("/api", infra_routes());
 
     // Usage accounting (ADR-034) — read-only over memory/usage.db; refresh
     // spawns `nucleus usage refresh` (the DB's single writer). Always
@@ -103,9 +94,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
                 .collect()
         })
         .unwrap_or_default();
-    let mut usage_state = handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents);
-    usage_state.gate = operator_gate.clone();
-    let usage_state = Arc::new(usage_state);
+    let usage_state = Arc::new(handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents));
     app = app.nest(handlers::usage::PREFIX, handlers::usage::router(usage_state));
 
     // The Obsidian vault root, for Home and the status page. Tilde-expand the
@@ -130,7 +119,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
         vault: vault_root.clone(),
     });
     home_state.prepare_ledger().await;
-    app = app.merge(handlers::home::mounted(home_state, operator_gate.clone()));
+    app = app.merge(handlers::home::mounted(home_state));
 
     let diary_root_for_dash = workspace_root.join(&settings.diary.root);
     let dashboard_state = Arc::new(handlers::dashboard::DashboardState {
@@ -138,16 +127,13 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
         diary_root: diary_root_for_dash,
         tunnel_probe_url: settings.public_urls.nucleus.clone(),
     });
-    app = app.nest(handlers::dashboard::PREFIX, handlers::dashboard::router(dashboard_state, operator_gate.clone()));
+    app = app.nest(handlers::dashboard::PREFIX, handlers::dashboard::router(dashboard_state));
 
     // Local pages (ADR-053) — the operator's own static pages, named in
     // `[[dashboard.local_pages]]`. A wrong entry is logged and listed as not
     // available; it never stops the dashboard.
     // A live page's address must not be one of the dashboard's own origins.
-    let configured: Vec<&str> = [settings.public_urls.nucleus.as_deref(), Some(settings.operator_auth.passkey_origin.as_str())]
-        .into_iter()
-        .flatten()
-        .collect();
+    let configured: Vec<&str> = settings.public_urls.nucleus.as_deref().into_iter().collect();
     let local_pages = Arc::new(handlers::local_pages::LocalPagesState::load(
         &settings.dashboard.local_pages,
         handlers::local_pages::LiveRules {
@@ -156,13 +142,13 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
         },
         Arc::new(route_policy::Grants::new(handlers::local_pages::GRANT_LIFETIME)?),
     ));
-    app = app.merge(handlers::local_pages::mounted(local_pages.clone(), operator_gate.clone()));
+    app = app.merge(handlers::local_pages::mounted(local_pages.clone()));
 
     // Diary router — per ADR-004, every bot writes to
     // memory/diaries/<agent>/<YYYY-MM-DD>.md.
     let diary_root = workspace_root.join(&settings.diary.root);
     let diary_state = Arc::new(handlers::diary::DiaryState { root: diary_root });
-    app = app.nest(handlers::diary::PREFIX, handlers::diary::router(diary_state, operator_gate.clone()));
+    app = app.nest(handlers::diary::PREFIX, handlers::diary::router(diary_state));
 
     // Documents library viewer (ADR-018) — READ-ONLY over the TS-owned
     // documents.db (db::open_read_only; never db::open, whose
@@ -183,7 +169,7 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
                         documents_state_for_files = Some(documents_state.clone());
                         app = app.nest(
                             handlers::documents::PREFIX,
-                            handlers::documents::router(documents_state, operator_gate.clone()),
+                            handlers::documents::router(documents_state),
                         );
                     }
                     Err(e) => {
@@ -205,19 +191,15 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
         tracing::warn!("nucleus-dashboard: documents.db absent — /documents disabled");
     }
 
-    let app = with_spa(app.nest(handlers::documents::FILES_PREFIX,
-        handlers::documents::files_router(documents_state_for_files, operator_gate.clone())), web_dist, Some(local_pages));
-    // The sign-in cookie names before 2026-12-07 are only expired (ADR-053).
-    Ok(app.layer(axum::middleware::from_fn_with_state(operator_gate, handlers::operator_gate::expire_old_cookies)))
+    Ok(with_spa(app.nest(handlers::documents::FILES_PREFIX,
+        handlers::documents::files_router(documents_state_for_files)), web_dist, Some(local_pages)))
 }
 
-/// `/api/health`: class open, no content. `/api/role` (ADR-049 S7): this
-/// node's role and the primary's address, for the page's banner; class read.
-fn infra_routes(gate: Arc<handlers::operator_gate::OperatorGate>) -> Router {
-    route_policy::Routes::new("/api", gate.clone())
+/// `/api/health`: class open, no content.
+fn infra_routes() -> Router {
+    route_policy::Routes::new("/api")
         .open(route_policy::Method::Get, "/health", "the process answers; no content", health)
         .finish()
-        .with_state(gate)
 }
 
 
@@ -427,15 +409,14 @@ mod frame_policy_tests {
             dir: Some(page.canonicalize().unwrap().display().to_string()),
             ..Default::default()
         };
-        let gate = Arc::new(handlers::operator_gate::OperatorGate::open_for_tests());
         let state = Arc::new(LocalPagesState::load(
             &[entry],
             LiveRules::default(),
             Arc::new(route_policy::Grants::new(handlers::local_pages::GRANT_LIFETIME).unwrap()),
         ));
         let routes = Router::new()
-            .nest("/api", infra_routes(gate.clone()))
-            .merge(handlers::local_pages::mounted(state.clone(), gate));
+            .nest("/api", infra_routes())
+            .merge(handlers::local_pages::mounted(state.clone()));
         let app = with_spa(routes, &web, Some(state));
 
         // The page and a deep link; an open API answer; a read API answer;

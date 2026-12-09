@@ -42,9 +42,6 @@ pub struct UsageState {
     /// the recurring jobs besides cron reminders.
     pub scheduled_agents: Vec<String>,
     pool: Mutex<Option<SqlitePool>>,
-    /// ADR-040 §6's operator gate (fail-closed until the dashboard sets the
-    /// shared gate): the refresh route needs this browser's unlock.
-    pub gate: Arc<super::operator_gate::OperatorGate>,
     /// Program and arguments of the refresh child. Default: this binary
     /// with `usage refresh`.
     refresh_cmd: (PathBuf, Vec<String>),
@@ -71,7 +68,6 @@ impl UsageState {
             workspace_root,
             scheduled_agents,
             pool: Mutex::new(None),
-            gate: Arc::new(super::operator_gate::OperatorGate::new(Default::default())),
             refresh_cmd: (program, args),
             spawn_gate: Mutex::new(()),
             child_running: Arc::new(AtomicBool::new(false)),
@@ -102,12 +98,15 @@ impl UsageState {
 /// Where this router is mounted.
 pub const PREFIX: &str = "/usage/api";
 
-/// The routes, each with its class (`crate::route_policy`).
+/// The routes, each with its class (`crate::route_policy`). The refresh is
+/// a read-class route since the browser unlock was removed (ADR-052, ninth
+/// round): the class refuses a cross-site request; the handler keeps its
+/// one-at-a-time rule.
 pub fn router(state: Arc<UsageState>) -> Router {
     use crate::route_policy::{Method::{Get, Post}, Routes};
-    Routes::new(PREFIX, state.gate.clone())
+    Routes::new(PREFIX)
         .read(Get, "/status", status)
-        .act(Post, "/refresh", refresh)
+        .read(Post, "/refresh", refresh)
         .read(Get, "/summary", summary)
         .read(Get, "/projects", projects)
         .read(Get, "/nucleus", nucleus)
@@ -266,16 +265,22 @@ async fn sessions(
 mod tests {
     use super::*;
 
-    /// The refresh route without this browser's unlock is refused (the
-    /// ruling on the dashboard's state-changing routes).
+    /// The refresh needs no unlock (ADR-052, ninth round): a same-origin
+    /// POST starts it (202); a cross-site one is refused by the route's
+    /// class (403) and starts nothing.
     #[tokio::test]
-    async fn refresh_without_the_unlock_is_refused() {
+    async fn refresh_runs_same_origin_and_is_refused_cross_site() {
         let dir = tempfile::tempdir().unwrap();
-        let mut st = UsageState::with_refresh_command(dir.path().to_path_buf(), vec![], PathBuf::from("/bin/sleep"), vec!["0".into()]);
-        st.gate = Arc::new(crate::handlers::operator_gate::locked_for_tests(dir.path()));
-        let req = axum::http::Request::post("/refresh").body(axum::body::Body::empty()).unwrap();
-        let res = tower::ServiceExt::oneshot(router(Arc::new(st)), req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+        let st = UsageState::with_refresh_command(dir.path().to_path_buf(), vec![], PathBuf::from("/bin/sleep"), vec!["0".into()]);
+        let state = Arc::new(st);
+        let app = router(state.clone());
+        let req = |site: &str| Request::post("/refresh").header("sec-fetch-site", site).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req("cross-site")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(!state.refreshing(), "a refused request starts no child");
+        let res = app.oneshot(req("same-origin")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
     }
     use axum::body::Body;
     use axum::http::Request;
@@ -289,8 +294,7 @@ mod tests {
     async fn simultaneous_refresh_posts_spawn_one_child() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("memory")).unwrap();
-        let mut st = UsageState::with_refresh_command(dir.path().to_path_buf(), vec![], PathBuf::from("/bin/sleep"), vec!["2".into()]);
-        st.gate = Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests());
+        let st = UsageState::with_refresh_command(dir.path().to_path_buf(), vec![], PathBuf::from("/bin/sleep"), vec!["2".into()]);
         let state = Arc::new(st);
         let app = router(state.clone());
         let calls = (0..16).map(|_| app.clone().oneshot(post()));
@@ -319,8 +323,7 @@ mod tests {
             usage::limits::write_reading(dir.path(), &r, now).unwrap();
             usage::limits::ingest(&pool, dir.path(), now).await.unwrap();
             pool.close().await;
-            let mut state = UsageState::new(dir.path().to_path_buf(), vec![]);
-            state.gate = Arc::new(crate::handlers::operator_gate::OperatorGate::device_for_tests());
+            let state = UsageState::new(dir.path().to_path_buf(), vec![]);
             let res = router(Arc::new(state))
                 .oneshot(Request::builder().uri("/limits?days=7").body(Body::empty()).unwrap())
                 .await
@@ -343,8 +346,7 @@ mod tests {
     async fn refresh_is_refused_while_another_process_holds_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let _lock = usage::RefreshLock::acquire(dir.path()).await.unwrap();
-        let mut st = UsageState::with_refresh_command(dir.path().to_path_buf(), vec![], PathBuf::from("/bin/sleep"), vec!["0".into()]);
-        st.gate = Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests());
+        let st = UsageState::with_refresh_command(dir.path().to_path_buf(), vec![], PathBuf::from("/bin/sleep"), vec!["0".into()]);
         let state = Arc::new(st);
         let res = router(state).oneshot(post()).await.unwrap();
         assert_eq!(res.status(), StatusCode::CONFLICT);

@@ -72,8 +72,8 @@ fn every_route_is_added_through_the_class_helper() {
 /// Review mutation MA4: every form that escaped the earlier source parser
 /// is found by this scan (a route through `any` or `on`, `route_service`, a
 /// constant path, a router merged from another file, which adds its routes
-/// with `.route(` in that file). A handler that calls the gate without
-/// refusing no longer matters: the class's layer decides, not the handler.
+/// with `.route(` in that file). The class's layer decides, not the
+/// handler.
 #[test]
 fn the_scan_finds_every_form_of_mutation_ma4() {
     for text in [
@@ -88,6 +88,6 @@ fn the_scan_finds_every_form_of_mutation_ma4() {
         assert_eq!(plain_forms(text).len(), 1, "not found: {text}");
     }
     // Routes added through the helper and test modules are not flagged.
-    let ok = "pub fn router() -> Router {\n    Routes::new(PREFIX, g).act(Post, \"/x\", h).finish()\n}\n#[cfg(test)]\nmod tests { fn t() { Router::new().route(\"/y\", get(h)); } }\n";
+    let ok = "pub fn router() -> Router {\n    Routes::new(PREFIX).read(Post, \"/x\", h).finish()\n}\n#[cfg(test)]\nmod tests { fn t() { Router::new().route(\"/y\", get(h)); } }\n";
     assert!(plain_forms(ok).is_empty());
 }

@@ -1,31 +1,27 @@
-//! Every route of the dashboard has one of three classes (dashboard access,
-//! ruled 2026-11-20), and the class decides the check that runs before the
-//! handler:
+//! Every route of the dashboard has one of three classes, and the class
+//! decides the check that runs before the handler. The dashboard is
+//! reachable only over the tailnet (ADR-015); the browser unlock that an
+//! `act` class needed was removed (ADR-052, ninth round).
 //!
-//! - [`Class::Act`]: the route changes state or returns secret material
-//!   (anything with a token, key or OTP secret). It needs this
-//!   browser's short unlock (ADR-040 §6: a one-time code or a passkey,
-//!   `[operator_auth] unlock_minutes`).
-//! - [`Class::Read`]: every other route that returns private or operational
-//!   content. Device mode needs the device cookie (`nucleus_core::operator_auth::device`,
-//!   given with every unlock, lasting `device_days`) or the short unlock. The
-//!   device cookie never allows an act.
-//! - [`Class::Open`]: the gate's own routes, the health route and the static
-//!   page. No check; each one states why.
+//! - [`Class::Read`]: every route that returns private or operational
+//!   content or changes state (the Home list's writes, the usage refresh).
+//!   A cross-site request is refused (403, [`require_same_site`]) before the
+//!   handler runs; that is the dashboard's defence against another site
+//!   using the operator's browser on the tailnet.
+//! - [`Class::Open`]: the health route and the static page. No check; each
+//!   one states why.
 //! - [`Class::Grant`]: a route whose path carries a grant ([`Grants`]) that a
-//!   read route gave to a browser that passed the read check. The local
-//!   pages' files (ADR-053) use it: a sandboxed frame has an opaque origin,
-//!   so the browser sends its requests as cross-site and without the
-//!   dashboard's cookies, and the read check cannot pass for them. Neither
-//!   cookie replaces the grant.
+//!   read route gave to a browser. The local pages' files (ADR-053) use it:
+//!   a sandboxed frame has an opaque origin, so the browser sends its
+//!   requests as cross-site and the read check cannot pass for them.
 //!
 //! Axum 0.8 has no public way to list the routes of a built router, so the
 //! list is not read from the router. Instead every route is added through
 //! [`Routes`], which adds the class's layer and records the route in one
 //! table ([`table`]). `tests/route_classes.rs` builds the whole app on a
-//! test workspace and requests every recorded route without a cookie and
-//! with only the device cookie; `tests/route_checks.rs` fails for a route
-//! added to a router in any other way.
+//! test workspace and requests every recorded route same-origin and
+//! cross-site; `tests/route_checks.rs` fails for a route added to a router
+//! in any other way.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -34,19 +30,27 @@ use axum::handler::Handler;
 use axum::routing::{on, MethodFilter, MethodRouter};
 use axum::Router;
 
-use crate::handlers::operator_gate::{require, require_device, OperatorGate};
-
 /// The check a route has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
-    /// The short unlock of this browser.
-    Act,
-    /// Tailnet access, optionally with a device cookie or short unlock.
+    /// Tailnet access; a cross-site request is refused.
     Read,
-    /// No check (the gate's own routes, health, the static page).
+    /// No check (health, the static page).
     Open,
     /// A grant in the path, given by a read route ([`Grants`]).
     Grant,
+}
+
+/// The layer of every [`Class::Read`] route: a cross-site request
+/// (`Sec-Fetch-Site` or `Origin`, `handlers::same_origin`) is refused with
+/// 403 before the handler runs. A request with neither header (curl on the
+/// tailnet) is not a browser request and passes.
+async fn require_same_site(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match crate::handlers::same_origin::cross_site_reason(req.headers()) {
+        None => next.run(req).await,
+        Some(why) => (axum::http::StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": why }))).into_response(),
+    }
 }
 
 /// Grants for [`Class::Grant`] routes: an expiry and an HMAC-SHA256 over the
@@ -111,8 +115,7 @@ impl Grants {
 
 /// The layer of a [`Class::Grant`] route: the path parameters `scope` and
 /// `grant` must hold a valid grant for this route's prefix. A refusal is 401
-/// without `needs_confirmation` (an unlock does not help; the page that
-/// opened the frame asks for a new grant).
+/// (the page that opened the frame asks for a new grant).
 async fn require_grant(
     axum::extract::State((grants, prefix)): axum::extract::State<(Arc<Grants>, &'static str)>,
     params: axum::extract::RawPathParams,
@@ -127,7 +130,6 @@ async fn require_grant(
             axum::http::StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
                 "error": "this link has no valid grant (expired, from before a restart, or for another page); open the page again from the dashboard",
-                "needs_confirmation": false,
             })),
         )
             .into_response(),
@@ -190,28 +192,17 @@ pub fn record_static(path: &str, reason: &'static str) {
 /// A router whose every route has a class.
 pub struct Routes<S> {
     prefix: &'static str,
-    gate: Arc<OperatorGate>,
     router: Router<S>,
 }
 
 impl<S: Clone + Send + Sync + 'static> Routes<S> {
-    /// Routes mounted at `prefix` (the path the caller nests them at),
-    /// checked by `gate`.
-    pub fn new(prefix: &'static str, gate: Arc<OperatorGate>) -> Routes<S> {
-        Routes { prefix, gate, router: Router::new() }
+    /// Routes mounted at `prefix` (the path the caller nests them at).
+    pub fn new(prefix: &'static str) -> Routes<S> {
+        Routes { prefix, router: Router::new() }
     }
 
-    /// A route that changes state or returns secret material.
-    pub fn act<H, T>(self, method: Method, path: &str, h: H) -> Self
-    where
-        H: Handler<T, S>,
-        T: 'static,
-    {
-        self.add(method, path, Class::Act, "", on(method.filter(), h))
-    }
-
-
-    /// A route that returns private or operational content.
+    /// A route that returns private or operational content or changes
+    /// state: the same-site check runs first.
     pub fn read<H, T>(self, method: Method, path: &str, h: H) -> Self
     where
         H: Handler<T, S>,
@@ -242,27 +233,9 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.add(method, path, Class::Grant, "", on(method.filter(), h).route_layer(layer))
     }
 
-    /// A service under `path` (every path below it, GET) that returns secret
-    /// material: the documents' files.
-    pub fn act_service<T>(mut self, path: &str, svc: T) -> Self
-    where
-        T: tower::Service<axum::extract::Request, Error = std::convert::Infallible> + Clone + Send + Sync + 'static,
-        T::Response: axum::response::IntoResponse,
-        T::Future: Send + 'static,
-    {
-        let layer = axum::middleware::from_fn_with_state(self.gate.clone(), require);
-        record(Entry { path: format!("{}{path}/{{file}}", self.prefix), method: Method::Get, class: Class::Act, reason: "" });
-        self.router = self.router.nest_service(path, tower::ServiceBuilder::new().layer(layer).service(svc));
-        self
-    }
-
     fn add(mut self, method: Method, path: &str, class: Class, reason: &'static str, mr: MethodRouter<S>) -> Self {
         let mr = match class {
-            // ADR-049 S7: on a worker an act is refused (inner layer); the
-            // class's unlock check runs first (the outer layer).
-            Class::Act => mr
-                .route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), require)),
-            Class::Read => mr.route_layer(axum::middleware::from_fn_with_state(self.gate.clone(), require_device)),
+            Class::Read => mr.route_layer(axum::middleware::from_fn(require_same_site)),
             // `Routes::grant` added the grant layer.
             Class::Open | Class::Grant => mr,
         };
@@ -289,23 +262,33 @@ mod tests {
     use super::*;
     use tower::ServiceExt;
 
-    /// One path with an act method and a read method: each method keeps its
-    /// own class's layer.
+    /// Every read route, whatever its method, refuses a cross-site request
+    /// before its handler and serves a same-origin one; an open route has
+    /// no check.
     #[tokio::test]
-    async fn each_method_keeps_its_class() {
-        let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(crate::handlers::operator_gate::locked_for_tests(dir.path()));
-        let app: Router = Routes::new("/t", gate)
-            .act(Method::Post, "/x", || async { "posted" })
+    async fn a_read_route_refuses_a_cross_site_request() {
+        let app: Router = Routes::new("/t")
+            .read(Method::Post, "/x", || async { "posted" })
             .read(Method::Get, "/x", || async { "read" })
             .open(Method::Get, "/o", "test", || async { "open" })
             .finish();
-        let req = |m: &str, p: &str| axum::http::Request::builder().method(m).uri(p).body(axum::body::Body::empty()).unwrap();
-        assert_eq!(app.clone().oneshot(req("POST", "/x")).await.unwrap().status(), 401);
-        assert_eq!(app.clone().oneshot(req("GET", "/x")).await.unwrap().status(), 200);
-        assert_eq!(app.oneshot(req("GET", "/o")).await.unwrap().status(), 200);
+        let req = |m: &str, p: &str, site: &str| {
+            axum::http::Request::builder().method(m).uri(p).header("sec-fetch-site", site).body(axum::body::Body::empty()).unwrap()
+        };
+        for m in ["POST", "GET"] {
+            assert_eq!(app.clone().oneshot(req(m, "/x", "cross-site")).await.unwrap().status(), 403, "{m}");
+            assert_eq!(app.clone().oneshot(req(m, "/x", "same-site")).await.unwrap().status(), 403, "{m}");
+            assert_eq!(app.clone().oneshot(req(m, "/x", "same-origin")).await.unwrap().status(), 200, "{m}");
+        }
+        let foreign = axum::http::Request::post("/x")
+            .header("origin", "https://other.example.test")
+            .header("host", "localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(foreign).await.unwrap().status(), 403);
+        assert_eq!(app.oneshot(req("GET", "/o", "cross-site")).await.unwrap().status(), 200);
         let t = table();
-        assert!(t.iter().any(|e| e.path == "/t/x" && e.method == Method::Post && e.class == Class::Act));
+        assert!(t.iter().any(|e| e.path == "/t/x" && e.method == Method::Post && e.class == Class::Read));
         assert!(t.iter().any(|e| e.path == "/t/x" && e.method == Method::Get && e.class == Class::Read));
     }
 
@@ -332,16 +315,14 @@ mod tests {
         }
     }
 
-    /// A grant route refuses a request without a valid grant (401, no
-    /// unlock asked) and serves one with it.
+    /// A grant route refuses a request without a valid grant (401) and
+    /// serves one with it.
     #[tokio::test]
     async fn a_grant_route_needs_its_grant() {
-        let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(crate::handlers::operator_gate::locked_for_tests(dir.path()));
         let grants = Arc::new(Grants::new(std::time::Duration::from_secs(60)).unwrap());
         let app: Router = Router::new().nest(
             "/g",
-            Routes::new("/g", gate).grant(Method::Get, "/{scope}/{grant}/{*path}", grants.clone(), || async { "file" }).finish(),
+            Routes::new("/g").grant(Method::Get, "/{scope}/{grant}/{*path}", grants.clone(), || async { "file" }).finish(),
         );
         let get = |p: String| app.clone().oneshot(axum::http::Request::get(p).body(axum::body::Body::empty()).unwrap());
         let ok = grants.issue("/g", "a");
@@ -349,7 +330,7 @@ mod tests {
         let refused = get(format!("/g/b/{ok}/index.html")).await.unwrap();
         assert_eq!(refused.status(), 401);
         let body = axum::body::to_bytes(refused.into_body(), 1 << 16).await.unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("\"needs_confirmation\":false"));
+        assert!(String::from_utf8_lossy(&body).contains("no valid grant"));
         assert_eq!(get("/g/a/1-00/index.html".into()).await.unwrap().status(), 401);
         assert!(table().iter().any(|e| e.path == "/g/{scope}/{grant}/{*path}" && e.class == Class::Grant));
     }

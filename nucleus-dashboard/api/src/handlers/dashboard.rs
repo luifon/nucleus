@@ -29,9 +29,9 @@ pub struct DashboardState {
 pub const PREFIX: &str = "/api/dashboard";
 
 /// The routes, each with its class (`crate::route_policy`).
-pub fn router(state: Arc<DashboardState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+pub fn router(state: Arc<DashboardState>) -> Router {
     use crate::route_policy::{Method::Get, Routes};
-    Routes::new(PREFIX, gate)
+    Routes::new(PREFIX)
         .read(Get, "/health", health)
         .read(Get, "/glances", glances)
         .read(Get, "/docker", docker)

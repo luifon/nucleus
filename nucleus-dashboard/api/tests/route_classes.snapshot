@@ -1,18 +1,7 @@
-act POST /api/home/attention
-act POST /api/home/attention/{id}
-act POST /operator/api/lock-devices
-act POST /usage/api/refresh
 grant GET /local-pages/{scope}/{grant}/{*path}
 open GET /api/health
 open GET /assets/{file}
-open GET /operator/api/unlock
 open GET /{page}
-open POST /operator/api/lock
-open POST /operator/api/passkey/options
-open POST /operator/api/passkey/register
-open POST /operator/api/passkey/register/options
-open POST /operator/api/passkey/unlock
-open POST /operator/api/unlock
 read GET /api/dashboard/docker
 read GET /api/dashboard/glances
 read GET /api/dashboard/health
@@ -36,3 +25,6 @@ read GET /usage/api/projects
 read GET /usage/api/sessions
 read GET /usage/api/status
 read GET /usage/api/summary
+read POST /api/home/attention
+read POST /api/home/attention/{id}
+read POST /usage/api/refresh

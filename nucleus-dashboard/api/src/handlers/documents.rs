@@ -39,9 +39,9 @@ pub struct DocumentsState {
 pub const PREFIX: &str = "/documents/api";
 
 /// The routes, each with its class (`crate::route_policy`).
-pub fn router(state: Arc<DocumentsState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+pub fn router(state: Arc<DocumentsState>) -> Router {
     use crate::route_policy::{Method::Get, Routes};
-    Routes::new(PREFIX, gate)
+    Routes::new(PREFIX)
         .read(Get, "/list", list)
         .read(Get, "/audit", audit)
         .finish()
@@ -50,12 +50,9 @@ pub fn router(state: Arc<DocumentsState>, gate: Arc<super::operator_gate::Operat
 
 pub const FILES_PREFIX: &str = "/documents/files";
 
-pub fn files_router(
-    state: Option<Arc<DocumentsState>>,
-    gate: Arc<super::operator_gate::OperatorGate>,
-) -> Router {
+pub fn files_router(state: Option<Arc<DocumentsState>>) -> Router {
     use crate::route_policy::{Method::Get, Routes};
-    Routes::new(FILES_PREFIX, gate)
+    Routes::new(FILES_PREFIX)
         .read(Get, "/{file}", file)
         .finish()
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store")))
@@ -209,7 +206,7 @@ mod tests {
             INSERT INTO documents VALUES ('aaac0f33-02b7-4533-ae50-c873c0f9a4de', 'pdf', 4, 'return transfer in progress');")
             .execute(&pool).await.unwrap();
         let state = Arc::new(DocumentsState { pool: pool.clone(), root: dir.path().into() });
-        let app = files_router(Some(state), Arc::new(super::super::operator_gate::OperatorGate::open_for_tests()));
+        let app = files_router(Some(state));
         let file = "aaac0f33-02b7-4533-ae50-c873c0f9a4de.pdf";
         let request = || axum::http::Request::get(format!("/{file}")).body(Body::empty()).unwrap();
         std::fs::write(dir.path().join(file), b"abcd").unwrap();

@@ -2,7 +2,7 @@ use axum::{
     extract::{rejection::JsonRejection, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    Extension, Json, Router,
+    Json, Router,
 };
 use chrono::{NaiveDate, Utc};
 use nucleus_core::{
@@ -19,7 +19,6 @@ use sqlx::SqlitePool;
 use std::{path::PathBuf, sync::Arc};
 use ts_rs::TS;
 
-use super::operator_gate::{ConfirmedRead, OperatorGate};
 use crate::route_policy::{Method, Routes};
 
 const PREFIX: &str = "/api/home";
@@ -148,10 +147,9 @@ impl HomeState {
         Remote::for_workspace(&self.workspace).map_err(unavailable)
     }
 
-    async fn read_ledger(&self, confirmed: bool) -> Result<Option<SqlitePool>, HomeError> {
-        if confirmed {
-            return self.ledger().await.map(Some);
-        }
+    /// The local ledger for a read: opened (and migrated) only when it
+    /// exists, so a read never creates it.
+    async fn read_ledger(&self) -> Result<Option<SqlitePool>, HomeError> {
         self.ensure_attention()?;
         attention::open_existing(&self.workspace).await.map_err(unavailable)
     }
@@ -184,16 +182,19 @@ impl HomeState {
     }
 }
 
-pub fn mounted(state: Arc<HomeState>, gate: Arc<OperatorGate>) -> Router {
-    Router::new().nest(PREFIX, router(state, gate))
+pub fn mounted(state: Arc<HomeState>) -> Router {
+    Router::new().nest(PREFIX, router(state))
 }
 
-pub fn router(state: Arc<HomeState>, gate: Arc<OperatorGate>) -> Router {
-    Routes::new(PREFIX, gate)
+/// The routes. The two writes are read-class routes since the browser
+/// unlock was removed (ADR-052, ninth round): the class refuses a
+/// cross-site request, and the handlers keep their own same-origin check.
+pub fn router(state: Arc<HomeState>) -> Router {
+    Routes::new(PREFIX)
         .read(Method::Get, "/layout", layout)
         .read(Method::Get, "/attention", queue)
-        .act(Method::Post, "/attention", file)
-        .act(Method::Post, "/attention/{id}", edit)
+        .read(Method::Post, "/attention", file)
+        .read(Method::Post, "/attention/{id}", edit)
         .read(Method::Get, "/attention/{id}/history", history)
         .read(Method::Get, "/calendar", calendar)
         .read(Method::Get, "/study", study)
@@ -228,15 +229,12 @@ async fn layout(State(state): State<Arc<HomeState>>) -> Json<HomeLayout> {
     })
 }
 
-async fn queue(
-    State(state): State<Arc<HomeState>>,
-    confirmed: Option<Extension<ConfirmedRead>>,
-) -> ApiResult<home::AttentionHome> {
+async fn queue(State(state): State<Arc<HomeState>>) -> ApiResult<home::AttentionHome> {
     if let Some(remote) = state.remote()? {
         let (listing, origin, notes) = remote.listing(true).await.map_err(remote_error)?;
         return Ok(Json(home::attention_home_from(listing, origin, notes, Utc::now(), nucleus_tz())));
     }
-    let listing = match state.read_ledger(confirmed.is_some()).await? {
+    let listing = match state.read_ledger().await? {
         Some(pool) => attention::listing(&pool, true).await.map_err(unavailable)?,
         None => attention::Listing { categories: Vec::new(), items: Vec::new() },
     };
@@ -308,14 +306,13 @@ async fn edit(
 async fn history(
     State(state): State<Arc<HomeState>>,
     Path(id): Path<String>,
-    confirmed: Option<Extension<ConfirmedRead>>,
 ) -> ApiResult<attention::AttentionHistory> {
     if let Some(remote) = state.remote()? {
         // The history keeps its origin, so the page can say it is the copy.
         let (history, _) = remote.history(&id).await.map_err(remote_error)?;
         return Ok(Json(home::project_history(history, nucleus_tz())));
     }
-    let pool = state.read_ledger(confirmed.is_some()).await?
+    let pool = state.read_ledger().await?
         .ok_or_else(|| HomeError(StatusCode::NOT_FOUND, "Attention item not found.".into()))?;
     let history = attention::history(&pool, &id)
         .await
@@ -371,10 +368,6 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    fn open_gate() -> Arc<OperatorGate> {
-        Arc::new(OperatorGate::open_for_tests())
-    }
-
     async fn request(app: &Router, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         let request = Request::builder()
             .uri(path)
@@ -401,7 +394,6 @@ mod tests {
                 workspace: root.path().to_owned(),
                 vault: root.path().to_owned(),
             }),
-            open_gate(),
         );
         for (path, status) in [
             ("/api/home/layout", StatusCode::OK),
@@ -431,7 +423,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_attention_reads_leave_an_absent_database_absent() {
+    async fn attention_reads_leave_an_absent_database_absent() {
         let root = tempfile::tempdir().unwrap();
         let state = Arc::new(HomeState {
             config: home::HomeConfig::default(),
@@ -439,11 +431,7 @@ mod tests {
             workspace: root.path().to_owned(),
             vault: root.path().to_owned(),
         });
-        let gate = Arc::new(OperatorGate::new(nucleus_core::config::OperatorAuthConfig {
-            reads: nucleus_core::config::DashboardReads::Open,
-            ..Default::default()
-        }));
-        let app = router(state, gate);
+        let app = router(state);
         let (status, _) = request(&app, "/attention", None).await;
         assert_eq!(status, StatusCode::OK);
         let (status, _) = request(&app, "/attention/scratch/history", None).await;
@@ -472,7 +460,6 @@ mod tests {
                 workspace: root.path().to_owned(),
                 vault: root.path().to_owned(),
             }),
-            open_gate(),
         );
         let (first, second) = tokio::join!(
             request(&app, "/attention", None),
@@ -503,7 +490,6 @@ mod tests {
                 workspace: root.path().to_owned(),
                 vault: root.path().to_owned(),
             }),
-            open_gate(),
         );
         let (_, layout) = request(&app, "/layout", None).await;
         assert_eq!(layout["widgets"][0]["id"], "attention");
@@ -612,7 +598,6 @@ mod tests {
                 workspace: root.path().to_owned(),
                 vault: root.path().to_owned(),
             }),
-            open_gate(),
         );
         let (_, layout) = request(&app, "/layout", None).await;
         assert_eq!(layout["study_title"], "Course tracker");
@@ -661,7 +646,7 @@ mod tests {
             vault: root.path().to_owned(),
         });
         state.prepare_ledger().await;
-        let app = router(state, open_gate());
+        let app = router(state);
         let file_body = json!({
             "request_id": uuid::Uuid::new_v4(), "title": "Filed offline",
             "category": "Example", "urgent": false

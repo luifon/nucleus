@@ -1,11 +1,13 @@
-//! Dashboard access (ruled 2026-11-20): the whole app, built on a test
+//! The dashboard's routes by class: the whole app, built on a test
 //! workspace exactly as `nucleus dashboard` builds it, answers every route
-//! in `route_policy::table()` by its class. Without a cookie an act or read
-//! route is refused (401) before its handler runs; with only the device
-//! cookie a read route is served and an act route is refused (401); the
-//! open routes are exactly the gate's own, `/api/health` and the static
-//! page. This file is its own test binary because it sets the working
-//! folder and the environment `Settings::load` reads.
+//! in `route_policy::table()` by its class. A read route (whatever its
+//! method) is served to a same-origin request and refuses a cross-site one
+//! (403) before its handler runs; a grant route is refused without its
+//! grant; the open routes are exactly `/api/health` and the static page.
+//! The browser unlock and its `/operator/api` routes were removed (ADR-052,
+//! ninth round): those paths reach no handler, and `/operator` is an
+//! unknown page. This file is its own test binary because it sets the
+//! working folder and the environment `Settings::load` reads.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -31,16 +33,10 @@ fn concrete(path: &str) -> String {
         .replace("{*path}", "index.html")
 }
 
-async fn request(app: &axum::Router, e: &Entry, cookie: Option<&str>) -> (StatusCode, String) {
-    let mut r = Request::builder()
-        .method(e.method.as_str())
-        .uri(concrete(&e.path))
-        .header("sec-fetch-site", "same-origin")
-        .header("host", "localhost");
-    if let Some(c) = cookie {
-        r = r.header("cookie", c);
-    }
-    let body = if e.method == Method::Get {
+/// `method path` with `Sec-Fetch-Site: site`, no cookie.
+async fn send(app: &axum::Router, method: &str, path: &str, site: &str) -> (StatusCode, String) {
+    let mut r = Request::builder().method(method).uri(path).header("sec-fetch-site", site).header("host", "localhost");
+    let body = if method == "GET" {
         Body::empty()
     } else {
         r = r.header("content-type", "application/json");
@@ -52,42 +48,41 @@ async fn request(app: &axum::Router, e: &Entry, cookie: Option<&str>) -> (Status
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn class_refusal(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::UNAUTHORIZED && body.contains("\"needs_confirmation\":true")
+async fn request(app: &axum::Router, e: &Entry, site: &str) -> (StatusCode, String) {
+    send(app, e.method.as_str(), &concrete(&e.path), site).await
 }
 
-/// The refusal of a grant route without a valid grant (ADR-053): 401, and no
-/// unlock asked, since an unlock does not give a grant.
+/// The refusal of a grant route without a valid grant (ADR-053): 401.
 fn grant_refusal(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::UNAUTHORIZED && body.contains("\"needs_confirmation\":false")
+    status == StatusCode::UNAUTHORIZED && body.contains("no valid grant")
 }
 
+/// The routes of the removed browser unlock (ADR-052, ninth round).
+const REMOVED_GATE_ROUTES: [(&str, &str); 9] = [
+    ("GET", "/operator/api/unlock"),
+    ("POST", "/operator/api/unlock"),
+    ("POST", "/operator/api/lock"),
+    ("POST", "/operator/api/lock-devices"),
+    ("POST", "/operator/api/passkey/options"),
+    ("POST", "/operator/api/passkey/unlock"),
+    ("POST", "/operator/api/passkey/register/options"),
+    ("POST", "/operator/api/passkey/register"),
+    ("GET", "/operator/api"),
+];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_route_answers_by_its_class() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
     let ws = root.join("ws");
-    let secret = root.join("secret/operator-totp");
     write(
         &ws.join("agents.toml"),
         "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"in-process\"\npersona_venue = \"whatsapp\"\n",
     );
-    // The committed template, with the vault and the dashboard confirmation
-    // pointed into the test folder.
+    // The committed template, with the vault pointed into the test folder.
     let example = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nucleus.toml.example")).unwrap();
-    let toml = example
-        .replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", root.join("vault").display()), 1)
-        .replacen(
-            "[operator_auth]\n",
-            &format!(
-                "[operator_auth]\nconfirmation = \"totp\"\ntotp_secret_file = \"{}\"\npasskey_file = \"{}\"\n",
-                secret.display(),
-                root.join("secret/operator-passkeys").display()
-            ),
-            1,
-        );
-    assert!(toml.contains("confirmation = \"totp\"") && toml.contains(&root.join("vault").display().to_string()));
+    let toml = example.replacen("vault_path = \"~/Documents/Obsidian\"", &format!("vault_path = \"{}\"", root.join("vault").display()), 1);
+    assert!(toml.contains(&root.join("vault").display().to_string()));
     // One local page (ADR-053) in a made-up folder.
     write(&root.join("pages/example/index.html"), "<!doctype html>example");
     let toml = format!(
@@ -102,7 +97,6 @@ async fn every_route_answers_by_its_class() {
         sqlx::query("CREATE TABLE documents (id INTEGER PRIMARY KEY)").execute(&pool).await.unwrap();
         pool.close().await;
     }
-    nucleus_core::operator_auth::totp::write_new_secret(&secret, false).unwrap();
     std::fs::create_dir_all(root.join("web/assets")).unwrap();
     write(&root.join("web/index.html"), "<html></html>");
     // SAFETY: this test binary has one test; nothing else reads the
@@ -118,96 +112,77 @@ async fn every_route_answers_by_its_class() {
     }
     std::fs::create_dir_all(root.join("tmux")).unwrap();
     std::env::set_current_dir(&ws).unwrap();
-    let mut settings = nucleus_core::config::Settings::load().unwrap();
-    use nucleus_core::config::DashboardReads;
-    settings.operator_auth.reads = DashboardReads::Device;
+    let settings = nucleus_core::config::Settings::load().unwrap();
     let app = nucleus_dashboard::build_app(&settings, &root.join("web")).await.unwrap();
 
     let routes = table();
     // Every surface is mounted: each prefix appears.
     for prefix in [
         "/api/health", "/usage/api", "/api/dashboard", "/api/home",
-        "/operator/api", "/diary/api", "/documents/api",
+        "/diary/api", "/documents/api",
         "/documents/files", "/api/local-pages", "/local-pages",
     ] {
         assert!(routes.iter().any(|e| e.path.starts_with(prefix)), "no route under {prefix}");
     }
+    assert!(!routes.iter().any(|e| e.path.starts_with("/operator")), "the unlock routes are gone");
     // The open routes are exactly these.
     let open: BTreeSet<(String, &str)> =
         routes.iter().filter(|e| e.class == Class::Open).map(|e| (e.path.clone(), e.method.as_str())).collect();
-    let want: BTreeSet<(String, &str)> = [
-        ("/api/health", "GET"),
-        ("/operator/api/unlock", "GET"),
-        ("/operator/api/unlock", "POST"),
-        ("/operator/api/lock", "POST"),
-        ("/operator/api/passkey/options", "POST"),
-        ("/operator/api/passkey/unlock", "POST"),
-        ("/operator/api/passkey/register/options", "POST"),
-        ("/operator/api/passkey/register", "POST"),
-        ("/assets/{file}", "GET"),
-        ("/{page}", "GET"),
-    ]
-    .into_iter()
-    .map(|(p, m)| (p.to_string(), m))
-    .collect();
+    let want: BTreeSet<(String, &str)> = [("/api/health", "GET"), ("/assets/{file}", "GET"), ("/{page}", "GET")]
+        .into_iter()
+        .map(|(p, m)| (p.to_string(), m))
+        .collect();
     assert_eq!(open, want);
     for e in &routes {
         assert!(!e.reason.is_empty() || e.class != Class::Open, "{}: an open route states why", e.path);
     }
 
-    // The device cookie from an unlock (and the unlock cookie, not used
-    // below), over loopback http for development (`Host: localhost`, no
-    // forwarding header): the development cookie names (ADR-053).
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let code = format!("{:06}", nucleus_core::operator_auth::totp::code_at(&nucleus_core::operator_auth::totp::read_secret(&secret).unwrap(), now / 30, 6));
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::post("/operator/api/unlock")
-                .header("sec-fetch-site", "same-origin")
-                .header("host", "localhost")
-                .header("content-type", "application/json")
-                .body(Body::from(format!("{{\"code\":\"{code}\"}}")))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let device = resp
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
-        .find(|c| c.starts_with("nucleus_dev_device="))
-        .expect("an unlock gives the device cookie");
-
-    let mut counts = [0usize; 4];
+    let mut counts = [0usize; 3];
     for e in &routes {
         counts[e.class as usize] += 1;
-        let (status, body) = request(&app, e, None).await;
+        // Cross-site: every read route is refused before its handler (the
+        // former act routes included); a grant route still needs its grant.
+        let (status, body) = request(&app, e, "cross-site").await;
         match e.class {
-            Class::Act => assert!(class_refusal(status, &body), "{} {} without a cookie: {status} {body}", e.method.as_str(), e.path),
-            Class::Read => assert!(class_refusal(status, &body), "{} {} without a cookie: {status} {body}", e.method.as_str(), e.path),
+            Class::Read => assert_eq!(status, StatusCode::FORBIDDEN, "{} {} cross-site: {body}", e.method.as_str(), e.path),
             Class::Open => assert!(!body.contains("no such API route"), "{}: {status} {body}", e.path),
             Class::Grant => assert!(grant_refusal(status, &body), "{} without a grant: {status} {body}", e.path),
         }
-        // `/vault/api/search` starts the current executable to reindex: its
-        // handler is not run here.
-        if e.path == "/vault/api/search" {
+        // `/usage/api/refresh` starts the current executable (here the test
+        // binary) as its child: its handler is not run here. Its same-origin
+        // answer (202) is checked in `handlers::usage`'s tests.
+        if e.path == "/usage/api/refresh" {
             continue;
         }
-        let (status, body) = request(&app, e, Some(&device)).await;
+        // Same-origin, no cookie: every read route reaches its handler.
+        let (status, body) = request(&app, e, "same-origin").await;
         match e.class {
-            Class::Act => assert!(class_refusal(status, &body), "{} {} with only the device cookie: {status} {body}", e.method.as_str(), e.path),
             Class::Read => {
-                assert!(!class_refusal(status, &body) && status != StatusCode::FORBIDDEN, "{} {} with the device cookie: {status} {body}", e.method.as_str(), e.path);
+                assert!(
+                    status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+                    "{} {} same-origin without a cookie: {status} {body}",
+                    e.method.as_str(),
+                    e.path
+                );
                 assert!(!body.contains("no such API route"), "{} is mounted at its prefix: {body}", e.path);
             }
             Class::Open => {}
-            // The device cookie does not replace the grant.
-            Class::Grant => assert!(grant_refusal(status, &body), "{} with only the device cookie: {status} {body}", e.path),
+            Class::Grant => assert!(grant_refusal(status, &body), "{} without a grant: {status} {body}", e.path),
         }
     }
+
+    // The removed unlock routes reach no handler: the JSON 404 of an unknown
+    // API path.
+    for (method, path) in REMOVED_GATE_ROUTES {
+        let (status, body) = send(&app, method, path, "same-origin").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+        assert!(body.contains("no such API route"), "{method} {path}: {body}");
+    }
+    // `/operator` is an unknown page: the same answer as any other.
+    let page = send(&app, "GET", "/operator", "same-origin").await;
+    assert_eq!(page.0, StatusCode::OK);
+    assert_eq!(page, send(&app, "GET", "/no-such-page", "same-origin").await);
+
     // The list (class read) gives a grant in the frame URL; the file route
     // serves that page with it, and only that page.
     let r = app
@@ -216,13 +191,13 @@ async fn every_route_answers_by_its_class() {
             Request::get("/api/local-pages")
                 .header("sec-fetch-site", "same-origin")
                 .header("host", "localhost")
-                .header("cookie", &device)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    assert!(!r.headers().contains_key("access-control-allow-origin"));
     let list: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
     assert_eq!((list[0]["slug"].as_str(), list[0]["available"].as_bool()), (Some("example"), Some(true)), "{list}");
     let frame = list[0]["frame_url"].as_str().unwrap().to_string();
@@ -235,41 +210,6 @@ async fn every_route_answers_by_its_class() {
     assert_eq!(r.headers()["content-security-policy"], nucleus_dashboard::LOCAL_PAGE_CSP);
     assert_eq!(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()[..], b"<!doctype html>example");
     assert_eq!(frame_get(frame.replace("/example/", "/other/")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    let grant = frame.split('/').nth(3).unwrap();
-    let r = app
-        .clone()
-        .oneshot(
-            Request::get("/api/local-pages")
-                .header("authorization", format!("Bearer {grant}"))
-                .header("sec-fetch-site", "same-origin")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-    assert!(!r.headers().contains_key("access-control-allow-origin"));
-    for mode in [DashboardReads::Open, DashboardReads::Device] {
-        settings.operator_auth.reads = mode;
-        settings.operator_auth.confirmation = "none".into();
-        let app = nucleus_dashboard::build_app(&settings, &root.join("web")).await.unwrap();
-        for e in &routes {
-            let (status, body) = request(&app, e, None).await;
-            match e.class {
-                Class::Read if mode == DashboardReads::Open => {
-                    assert_ne!(status, StatusCode::FORBIDDEN, "{}: {body}", e.path);
-                    assert!(!class_refusal(status, &body) && !body.contains("no such API route"), "{}: {status} {body}", e.path);
-                }
-                Class::Read => assert_eq!(status, StatusCode::FORBIDDEN, "{}: {body}", e.path),
-                Class::Act => {
-                    assert_eq!(status, StatusCode::FORBIDDEN, "{} {}: {body}", e.method.as_str(), e.path);
-                    assert!(body.contains("\"needs_confirmation\":true") || body.contains("not_through_proxy"), "{}: {body}", e.path);
-                }
-                Class::Open => {}
-                Class::Grant => assert!(grant_refusal(status, &body), "{}: {status} {body}", e.path),
-            }
-        }
-    }
 
     // ADR-053: every answer of every route outside the static local-page
     // route, refusals included, forbids every frame; the local-page route
@@ -292,14 +232,13 @@ async fn every_route_answers_by_its_class() {
         }
     }
 
-    eprintln!("routes by class: act {}, read {}, open {}, grant {}", counts[0], counts[1], counts[2], counts[3]);
+    eprintln!("routes by class: read {}, open {}, grant {}", counts[0], counts[1], counts[2]);
     for e in &routes {
         eprintln!("{:5} {:6} {}", format!("{:?}", e.class).to_lowercase(), e.method.as_str(), e.path);
     }
     // S3 fix round, DG-11: the class of every route is fixed by a committed
-    // list (`route_classes.snapshot`), written by hand from the notes'
-    // table; a route that changes class, appears or goes fails here. A
-    // route that is not a GET is an act unless it is one of the open routes.
+    // list (`route_classes.snapshot`); a route that changes class, appears
+    // or goes fails here.
     let mut lines: Vec<String> =
         routes.iter().map(|e| format!("{} {} {}", format!("{:?}", e.class).to_lowercase(), e.method.as_str(), e.path)).collect();
     lines.sort();
@@ -312,9 +251,11 @@ async fn every_route_answers_by_its_class() {
     let want: Vec<&str> = snap.lines().filter(|l| !l.is_empty()).collect();
     let got: Vec<&str> = lines.iter().map(String::as_str).collect();
     assert_eq!(got, want, "a route's class differs from tests/route_classes.snapshot");
+    // A route that is not a GET changes state: it is a read route, so its
+    // cross-site request is refused; it is never open or granted.
     for e in &routes {
-        if e.method.as_str() != "GET" {
-            assert!(e.class != Class::Read, "{} {}: a route that is not a GET is not a read", e.method.as_str(), e.path);
+        if e.method != Method::Get {
+            assert_eq!(e.class, Class::Read, "{} {}: a route that is not a GET has the same-site check", e.method.as_str(), e.path);
         }
     }
 }

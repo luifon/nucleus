@@ -36,9 +36,9 @@ pub struct DiaryState {
 pub const PREFIX: &str = "/diary/api";
 
 /// The routes, each with its class (`crate::route_policy`).
-pub fn router(state: Arc<DiaryState>, gate: Arc<super::operator_gate::OperatorGate>) -> Router {
+pub fn router(state: Arc<DiaryState>) -> Router {
     use crate::route_policy::{Method::Get, Routes};
-    Routes::new(PREFIX, gate)
+    Routes::new(PREFIX)
         .read(Get, "/agents", list_agents)
         .read(Get, "/recent", list_recent)
         .read(Get, "/entry", get_entry)
