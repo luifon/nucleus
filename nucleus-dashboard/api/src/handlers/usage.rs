@@ -282,6 +282,33 @@ mod tests {
         let res = app.oneshot(req("same-origin")).await.unwrap();
         assert_eq!(res.status(), StatusCode::ACCEPTED);
     }
+
+    /// ADR-053: the accepted refresh (202) forbids every frame, as every
+    /// other answer outside the local pages does. The refresh router is
+    /// mounted as `build_app` mounts it and wrapped in the same
+    /// `crate::with_spa`, whose layer adds the frame headers; the stub
+    /// command (`/bin/sleep 0`) stands in for `nucleus usage refresh`.
+    /// `tests/route_classes.rs` checks the refused (403) refresh.
+    #[tokio::test]
+    async fn the_accepted_refresh_forbids_every_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        let st = UsageState::with_refresh_command(dir.path().to_path_buf(), vec![], PathBuf::from("/bin/sleep"), vec!["0".into()]);
+        let app = crate::with_spa(Router::new().nest(PREFIX, router(Arc::new(st))), &web, None);
+        let req = Request::post(format!("{PREFIX}/refresh"))
+            .header("sec-fetch-site", "same-origin")
+            .header("host", "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let h = res.headers();
+        assert_eq!(h.get("x-frame-options").map(|v| v.to_str().unwrap()), Some("DENY"));
+        let policies: Vec<&str> = h.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap()).collect();
+        assert!(!policies.is_empty() && policies.iter().all(|p| p.ends_with("frame-ancestors 'none'")), "{policies:?}");
+    }
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;

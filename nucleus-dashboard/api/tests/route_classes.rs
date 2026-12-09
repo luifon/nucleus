@@ -233,7 +233,9 @@ async fn every_route_answers_by_its_class() {
         // handler, and the usage refresh's handler starts the current
         // executable (here the test binary) and writes
         // `memory/usage-refresh.log`. Sent cross-site, it is refused before
-        // the handler, and the refusal's frame headers are checked.
+        // the handler, and the refusal's frame headers are checked. The
+        // accepted refresh's (202) are checked with a stub refresh command
+        // in `handlers::usage`'s test `the_accepted_refresh_forbids_every_frame`.
         let refresh = e.path == "/usage/api/refresh";
         if refresh {
             req = req.header("sec-fetch-site", "cross-site");
