@@ -249,6 +249,26 @@ no alert is sent. Either way the open item is recorded in
 The WhatsApp alert in the note under decision 7 below is the default
 channel.
 
+2026-12-09 (correction): the note above promises more than the code
+does. As read in `chores/backup/src/lib.rs` (`notify`, `Alerts`),
+`chores/backup/src/offsite.rs` (`report`) and `core/src/backup_offsite.rs`
+(`observe`): with `notify = true` and an empty `alert_channels`, no alert
+is sent and nothing is logged about it; the item is still recorded.
+`whatsapp-dm` without an operator direct-message target (the first entry
+of `WHATSAPP_ALLOWED_DM_JIDS` empty or unset) sends nothing on that
+channel and logs a warning; the other listed channels still run, and the
+run's own result does not change. The report runs on every wake of the
+scheduled backup job when `[backup] offsite_status` is set (and on
+`nucleus backup offsite report`), and each time it lists the alert of
+every item that is still open. An alert that did not go out (no channel
+worked, or `notify` was false and is now true) therefore goes out on a
+later wake while its item stays open, at most once per alert key on each
+channel: on WhatsApp once the queue has accepted it, on ntfy once it was
+published. A failed item's key holds its count of failed runs, so each
+further failed run gives a new alert. Once the item is closed, its alert
+is no longer listed; the recovery message is listed only on the wake that
+closes the item, and is not tried again if it did not go out then.
+
 ### Context
 
 A check on 2026-11-11 found that both restic repositories, the homelab's
