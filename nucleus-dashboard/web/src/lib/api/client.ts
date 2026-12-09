@@ -1,5 +1,3 @@
-import { isLocked, requestUnlock } from "../gate";
-
 // Shared HTTP client primitives. One pair (`jsonGet` / `jsonPost`) used
 // by every per-domain api file under this directory.
 //
@@ -38,22 +36,12 @@ async function readErrorMessage(res: Response, path: string): Promise<string> {
 /** Options of a request. */
 export type WriteOptions = {
   signal?: AbortSignal;
-  /** A refusal gives the error at once instead of the unlock step: the
-   *  gate's own routes (a wrong code is shown and sent once, review DG-6),
-   *  and the "page viewed" stamp, which the page sends
-   *  without the operator asking for them. */
-  quietWhenLocked?: boolean;
 };
 
-/** Every request of the page goes through this function (dashboard access,
- *  ruled 2026-11-20). A 401 (a read route without this device's device
- *  cookie, an act route without the short unlock) opens the unlock step
- *  (`lib/gate.ts`) and, after the unlock, the request is sent once more.
- *  Returns the last response, ok or not; the caller reads it. */
+/** Every request of the page goes through this function. It is sent once;
+ *  the response, ok or not, goes to the caller, which shows a refusal as
+ *  any other error (the unlock step was removed, ADR-052 ninth round). */
 export async function send(path: string, init: RequestInit, opts: WriteOptions = {}): Promise<Response> {
-  const res = await fetch(path, { ...init, signal: opts.signal });
-  if (res.ok || opts.quietWhenLocked || !isLocked(res.status)) return res;
-  if (!(await requestUnlock())) return res;
   return fetch(path, { ...init, signal: opts.signal });
 }
 
@@ -77,7 +65,7 @@ export async function textGet(path: string, signal?: AbortSignal): Promise<strin
   return res.text();
 }
 
-/** A state-changing request (class act): through `send`. */
+/** A state-changing request: through `send`. */
 async function write<T>(path: string, init: RequestInit, opts: WriteOptions): Promise<T> {
   const res = await send(path, init, opts);
   if (res.ok) return res.json() as Promise<T>;

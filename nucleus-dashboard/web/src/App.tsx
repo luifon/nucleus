@@ -6,7 +6,6 @@ import {
   FolderLock,
   Activity,
   Gauge,
-  ShieldCheck,
   AppWindow,
   Menu,
   X,
@@ -17,12 +16,10 @@ import HomePage from "./pages/HomePage";
 import DiaryPage from "./pages/DiaryPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
-import OperatorPage from "./pages/OperatorPage";
 import LocalPage from "./pages/LocalPage";
 import { useFetch } from "./lib/hooks";
 import { getLocalPages, localPagePath, type LocalPageView } from "./lib/api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import UnlockPanel from "./components/UnlockPanel";
 
 type RouteEntry = {
   path: string;
@@ -44,7 +41,6 @@ const STATUS_PATH = "/status";
 
 export const ROUTES: RouteEntry[] = [
   { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
-  { path: "/operator", label: "operator access", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
@@ -100,7 +96,6 @@ export default function App() {
               <Route path={HOME_PATH} element={<HomePage />} />
               <Route path={STATUS_PATH} element={<StatusPage />} />
               <Route path="/diary" element={<DiaryPage />} />
-              <Route path="/operator" element={<OperatorPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
               <Route path="/usage" element={<UsagePage />} />
               <Route path={localPagePath(":slug")} element={<LocalPage />} />
@@ -111,7 +106,6 @@ export default function App() {
           </ErrorBoundary>
         </div>
       </main>
-      <UnlockPanel />
     </div>
   );
 }

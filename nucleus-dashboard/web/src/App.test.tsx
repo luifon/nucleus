@@ -11,7 +11,7 @@ describe("sidebar", () => {
   test("two groups in order: daily, observability", () => {
     expect(SIDEBAR_GROUPS).toEqual(["daily", "observability"]);
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
-    expect(labels("daily")).toEqual(["home", "operator access", "documents"]);
+    expect(labels("daily")).toEqual(["home", "documents"]);
     expect(labels("observability")).toEqual(["status", "diary", "usage"]);
   });
 
@@ -82,6 +82,14 @@ describe("registered screens", () => {
   test.each([["/", "Loading home"], ["/status", ">status</h1>"]])("%s renders its own surface", (path, marker) => {
     const rendered = renderToStaticMarkup(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
     expect(rendered).toContain(marker);
+  });
+
+  // ADR-052 ninth round: the operator access page is gone; its path is an
+  // unknown page like any other.
+  test("/operator renders as any other unknown page", () => {
+    const render = (path: string) => renderToStaticMarkup(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
+    expect(render("/operator")).toBe(render("/no-such-page"));
+    expect(render("/operator")).not.toContain("operator access");
   });
 });
 
