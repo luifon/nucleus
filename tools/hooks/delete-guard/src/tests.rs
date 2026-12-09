@@ -186,19 +186,29 @@ fn formerly_escalated_deletions_use_tokens() {
 }
 
 #[test]
-fn reminder_commands_are_walked_as_shell_code() {
+fn nucleus_is_judged_like_any_other_command() {
+    // `nucleus reminders add` is gone (ADR-052): its arguments are no longer
+    // walked as shell code; a quoted argument is text, as for any program.
     let s = scratch();
     s.file("old-output", "contents");
-    for cmd in [
-        "nucleus reminders add --condition 'rm old-output'",
-        "./target/release/nucleus reminders add --fallback-cmd='rm old-output'",
+    for (cmd, other) in [
+        ("nucleus reminders add --condition 'rm old-output'", "sometool reminders add --condition 'rm old-output'"),
+        (
+            "./target/release/nucleus reminders add --fallback-cmd='rm old-output'",
+            "./target/release/sometool reminders add --fallback-cmd='rm old-output'",
+        ),
     ] {
-        let (targets, token) = listed(&s.decide(cmd));
-        assert_eq!(targets.len(), 1);
-        assert!(targets[0].contains("old-output"));
-        assert_eq!(s.decide(&with_token(cmd, &token)), Decision::Pass);
+        assert_eq!(s.decide(cmd), Decision::Pass, "{cmd}");
+        assert_eq!(s.decide(cmd), s.decide(other), "{cmd}");
     }
-    assert_eq!(s.decide("nucleus reminders add --condition 'test -f old-output'"), Decision::Pass);
+    // A delete after it in the same command is refused, as after any other
+    // program that may write.
+    let (Decision::Deny(after), Decision::Deny(other)) =
+        (s.decide("nucleus models show; rm old-output"), s.decide("sometool models show; rm old-output"))
+    else {
+        panic!("a delete after a program that may write is refused");
+    };
+    assert_eq!(after, other.replace("sometool", "nucleus"));
 }
 
 #[test]

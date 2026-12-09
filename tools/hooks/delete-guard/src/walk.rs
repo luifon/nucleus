@@ -1085,10 +1085,6 @@ impl<'e> Walker<'e> {
                     }
                 }
             }
-            "nucleus" => {
-                self.nucleus(rest, scope, what);
-                self.writer_step(what);
-            }
             "rm" => self.rm(rest, scope, what),
             "rmdir" => self.rmdir(rest, scope, what),
             "unlink" => self.unlink(rest, scope, what),
@@ -1138,30 +1134,6 @@ impl<'e> Walker<'e> {
                     }
                 }
                 self.writer_step(what);
-            }
-        }
-    }
-
-    fn nucleus(&mut self, args: &[Arg], scope: &Scope, what: &str) {
-        let [command, subcommand, rest @ ..] = args else { return };
-        if self.lit(command).as_deref() != Ok("reminders") || self.lit(subcommand).as_deref() != Ok("add") {
-            return;
-        }
-        let mut args = rest.iter();
-        while let Some(arg) = args.next() {
-            if let Ok(flag) = self.lit(arg) {
-                let code = match flag.as_str() {
-                    "--" => break,
-                    "--condition" | "--fallback-cmd" => args.next().map(|arg| self.lit(arg)),
-                    _ => flag.strip_prefix("--condition=").or_else(|| flag.strip_prefix("--fallback-cmd=")).map(|code| Ok(code.to_owned())),
-                };
-                match code {
-                    Some(Ok(code)) => self.nested(&code, scope, what),
-                    Some(Err(why)) => self.refuse(what, format!("reminder command is not literal ({why})")),
-                    None => {}
-                }
-            } else if arg.raw.starts_with("--condition=") || arg.raw.starts_with("--fallback-cmd=") {
-                self.refuse(what, "reminder command is not literal");
             }
         }
     }
