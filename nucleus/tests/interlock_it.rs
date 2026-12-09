@@ -2,7 +2,14 @@ use std::path::Path;
 use std::process::Command;
 
 fn run(ws: &Path, args: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_nucleus"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nucleus"));
+    // The retired chat persona key is read from the workspace's `.env` only.
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|k| k.starts_with("NUCLEUS_PERSONA_CHAT")) {
+            cmd.env_remove(key);
+        }
+    }
+    let out = cmd
         .args(args)
         .current_dir(ws)
         .env("NUCLEUS_WORKSPACE_ROOT", ws)
@@ -45,6 +52,36 @@ fn retired_settings_are_ignored_with_one_warning_each() {
         "warning: ignoring the removed [gmail] classifier_model",
     ] {
         assert_eq!(out.matches(warning).count(), 1, "{out}");
+    }
+}
+
+/// ADR-052 seventh round: the dashboard chat persona key (and its scoped
+/// form) left in `.env` loads with exactly one warning, and the command
+/// otherwise runs as it does without the key.
+#[test]
+fn the_retired_chat_persona_key_is_ignored_with_one_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    std::fs::write(ws.join("nucleus.toml"), include_str!("../../nucleus.toml.example")).unwrap();
+    let tier2 = format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display());
+    std::fs::write(ws.join(".env"), &tier2).unwrap();
+    let (code, without) = run(&ws, &["models", "show"]);
+    assert_eq!(code, 0, "{without}");
+
+    let warning = "warning: ignoring the removed dashboard chat persona setting";
+    for (env, keys) in [
+        ("NUCLEUS_PERSONA_CHAT=example\n", "NUCLEUS_PERSONA_CHAT"),
+        ("NUCLEUS_PERSONA_CHAT=example\nNUCLEUS_PERSONA_CHAT_DM=example\n", "NUCLEUS_PERSONA_CHAT, NUCLEUS_PERSONA_CHAT_DM"),
+        ("NUCLEUS_PERSONA_CHAT_DM=example\n", "NUCLEUS_PERSONA_CHAT_DM"),
+    ] {
+        std::fs::write(ws.join(".env"), format!("{tier2}{env}")).unwrap();
+        let (code, out) = run(&ws, &["models", "show"]);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(out.matches("warning:").count(), 1, "{out}");
+        let line = format!("{warning} {keys} in .env\n");
+        assert_eq!(out.matches(&line).count(), 1, "{out}");
+        assert_eq!(out.replacen(&line, "", 1), without, "{out}");
     }
 }
 

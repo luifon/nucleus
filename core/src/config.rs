@@ -1091,10 +1091,44 @@ fn warn_retired_settings(text: &str) {
 
 }
 
+/// The `.env` key of the dashboard chat persona, removed with the chat
+/// (ADR-052 seventh round). Its scoped form `<KEY>_<CONTEXT>` (ADR-005b)
+/// is retired with it.
+const RETIRED_CHAT_PERSONA_KEY: &str = "NUCLEUS_PERSONA_CHAT";
+
+/// The set forms of `RETIRED_CHAT_PERSONA_KEY`, sorted. A key is set when
+/// it is in the process environment, which `dotenvy::dotenv()` fills from
+/// `.env`.
+fn retired_env_keys_set() -> Vec<String> {
+    let mut keys: Vec<String> = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| {
+            key == RETIRED_CHAT_PERSONA_KEY
+                || key.strip_prefix(RETIRED_CHAT_PERSONA_KEY).is_some_and(|rest| rest.starts_with('_'))
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// One warning line per process when the retired chat persona key is
+/// still set. The key is ignored; the load does not fail.
+fn warn_retired_env() {
+    let keys = retired_env_keys_set();
+    if keys.is_empty() {
+        return;
+    }
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| {
+        eprintln!("warning: ignoring the removed dashboard chat persona setting {} in .env", keys.join(", "))
+    });
+}
+
 impl Settings {
     pub fn load() -> Result<Self> {
         use figment::providers::Format;
         let _ = dotenvy::dotenv();
+        warn_retired_env();
         crate::legacy_state::refuse_legacy_machine_role(None)?;
         if let Ok(text) = std::fs::read_to_string("nucleus.toml") {
             warn_retired_settings(&text);
