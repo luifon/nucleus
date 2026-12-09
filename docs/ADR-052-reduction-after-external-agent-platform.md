@@ -399,6 +399,7 @@ distiller, the diary, the bot restart job, the operator's list, local
 pages, documents, usage, status, operator access, Blocked, vault search and
 the vault check, backup. `tools/syncthing/setup.sh` belongs to vault sync
 and still creates the news feed folder.
+2026-12-09, tenth round: it no longer does; it shares only the vault.
 
 **What the operator loses.** A failed install is no longer returned to the
 previous build automatically or by one command; he runs the printed
@@ -625,6 +626,7 @@ status health overview, and the generated wire types `Agent`, `Entry` and
 `DiaryGlance`. `/diary` is an unknown page and `/diary/api/...` an unknown
 API path. The status page's glances route stays and answers an empty
 object; the diary glance was its only one.
+2026-12-09, tenth round: the route and its tile were removed.
 
 **What stays, and why.**
 
@@ -666,7 +668,83 @@ documents' files, as it could already read every other route. The device
 read mode, the terminal command and its notices are gone. The diary page
 and the latest-diary glance are gone; the diaries are read as files.
 
+## Tenth round (2026-12-09)
+
+A read-only inventory of the tree at commit `2585c830` (the end of the
+ninth round) found parts that no code calls and nothing reads: leftovers
+of the earlier rounds. Each was checked again with `git grep` before its
+removal. Each removal is its own commit.
+
+**Removed.**
+
+- `core::prompt_data`, the fence for external text in a code-owned
+  prompt block. Nothing used it.
+- The status page's glances: the route `GET /api/dashboard/glances`
+  (it answered an empty object since the ninth round), its generated
+  wire type `Glances`, the status page's "recent" tile and its polling.
+  The route now gets the JSON 404 of an unknown API path.
+- `Settings.public_urls.containers`. No Rust code read it. The `.env` key
+  `NUCLEUS_CONTAINERS_PUBLIC_URL` stays: `tools/cloudflared/` uses it.
+- The `nucleus.toml` key `[distiller] cron`. No code read it; the
+  distiller's schedule is its job in `tools/jobs.toml`. It is removed from
+  `nucleus.toml.example` with its comment. A file that still has it loads
+  with one warning line: `warning: ignoring the removed [distiller] cron
+  in nucleus.toml`.
+- The reserved Home widget id `system-lines` and the dashboard's branch
+  that skipped it. A `[home] widgets` entry that names it was refused
+  as reserved; it is now refused as an unknown widget id, so the settings
+  still do not load.
+- `NUCLEUS_PERSONA_DASHBOARD` in the persona tests of Rust and of the
+  bot; those tests use the mail sweep's venue instead. No code read the
+  key since the dashboard chat went (seventh round).
+- The `reminders` queue source in the bot's target policy. The reminders
+  went in the fourth round; a row with that source is judged like any
+  other reply source. `vault-check` and the work pipeline's sources stay
+  operator-only.
+- The delete guard's walk of `nucleus reminders add --condition` and
+  `--fallback-cmd` (ADR-041 §7). A `nucleus` command is judged like any
+  other command: a quoted argument is text, so
+  `nucleus reminders add --condition 'rm old-output'` and
+  `./target/release/nucleus reminders add --fallback-cmd='rm old-output'`
+  now pass without a list, as they would for any other program.
+- The news feed folder (`nucleus-news-feed`) and the `--feed-dir` option
+  of `tools/syncthing/setup.sh`. The news fetcher went in the sixth
+  round. The vault share and the check of the `vault-sync stignore` block
+  stay.
+- Stale lines of `nucleus --help`: `sandbox` lists only `doctor`, the one
+  subcommand it has; `vault-sync stignore` is described as what it does
+  (it writes the credential-exclusion block into the vault's
+  `.stignore`); the "(ADR-049)" labels are dropped.
+
+**Kept, though named in the inventory.**
+
+- `[gmail] metabolism_cron` and `[gmail] killlist_auto_promote_threshold`.
+  The inbox sweep reads both (`messaging/gmail/src/metabolize.rs`: the
+  run window and the kill-list threshold), so they are in use.
+- `tools/newsyslog/nucleus.conf.example` has no entry of its own for
+  `memory/needs-you.log`. The file is matched only by the rule
+  `memory/*.log`, which rotates every Nucleus log; it is unchanged. The
+  eighth round's note stands: the file and its archives can be moved to
+  the Trash, and then nothing matches.
+
+**Not part of this round.** The parts whose live use is still being asked
+of the operator stay as they are: the `nucleus home` commands, the
+`alfred` and `jarvis` personas, the bot's `work_inbound` table,
+`needs-me reminder-fired` and `reminder-fired-batch`,
+`tools/hooks/uninstall-approvals.sh`, `nucleus sandbox doctor`, the usage
+code's label reads of the frozen stores, `tools/launchd/check.sh
+--start`, `tools/cloudflared`, `tools/caddy/dns-point.sh`,
+`tools/netwatch`, and every page and job.
+
+**What the operator loses.** Nothing in use. The status page no longer
+shows the "recent" tile, which had nothing to show. An operator who ran
+`tools/syncthing/setup.sh` before keeps the `nucleus-news-feed` share
+until he removes it; nothing writes it.
+
 ## Consequences
+
+**At install after round 10.** The README section "Remove round 10
+settings" lists the setting to delete. No job or unit changes.
 
 **At install after round 9.** The README section "Remove round 9 settings
 and files" lists the setting to delete and the files the unlock wrote. No
@@ -743,7 +821,8 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
 | ADR-012 | Withdrawn 2026-12-08 (seventh round). The canvas was removed with the dashboard chat. |
-| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. Amended 2026-12-09 (ninth round): the operator access page and the browser unlock were removed (every read route refuses a cross-site request; no route needs an unlock), and the diary page with its API and the status page's diary glance. |
+| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. Amended 2026-12-09 (ninth round): the operator access page and the browser unlock were removed (every read route refuses a cross-site request; no route needs an unlock), and the diary page with its API and the status page's diary glance. Amended 2026-12-09 (tenth round): the status page's empty glances route and its tile were removed. |
+| ADR-016 | Amended 2026-12-09 (tenth round): the unread `[distiller] cron` setting was removed; it loads with one warning. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
 | ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. |
 | ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. |
@@ -755,7 +834,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. Amended 2026-12-08 (eighth round): off-site problems are no longer on a standing list; the alerts and `nucleus backup offsite report` stay. |
 | ADR-038 | Withdrawn 2026-12-07. Skill suggestions and the transcript sweep were removed in the fourth round. |
 | ADR-040 | Withdrawn 2026-12-05. Its §6, the dashboard confirmation kept after the withdrawal under `[operator_auth]`, was removed 2026-12-09 (ninth round). |
-| ADR-041 | Delete guard active. Write sandbox and reminder command authorization removed 2026-12-05. |
+| ADR-041 | Delete guard active. Write sandbox and reminder command authorization removed 2026-12-05. The guard's walk of `nucleus reminders add` commands (§7) removed 2026-12-09 (tenth round). |
 | ADR-042 | Withdrawn 2026-12-06. |
 | ADR-043 | Withdrawn 2026-12-07 (sixth round). Revised 2026-12-05: no automatic rollback. |
 | ADR-044 | Withdrawn 2026-12-05. |
@@ -764,6 +843,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-047 | Replaced 2026-12-06. Node placement and the vault sync service were removed in round 2. |
 | ADR-048 | Withdrawn 2026-12-06. The earlier majority-election prototype had already been rolled back. |
 | ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. |
+| ADR-051 | Amended 2026-12-09 (tenth round): the reserved Home widget id `system-lines` was removed; a settings file that names it is refused as an unknown id. |
 | ADR-053 | Amended 2026-12-09 (ninth round): the dashboard sets and reads no sign-in cookie any more (the `__Host-` names, the development names and the expiry of the old names were removed with the unlock); the local pages, their grants and their frame rules are unchanged. |
 
 2026-12-09, ninth round: ADR-036, ADR-043, ADR-045, ADR-046, ADR-047 and

@@ -1278,6 +1278,8 @@ folders `nucleus-vault` and `nucleus-news-feed` (send-receive, trash-can
 versions for 30 days). It refuses addresses outside 100.64.0.0/10 and a
 non-loopback API URL. Installing Syncthing and its service stays the
 operator's (the commands are in the header).
+2026-12-09 (ADR-052, tenth round): the script shares only `nucleus-vault`;
+the news feed folder and its `--feed-dir` option were removed.
 
 ### Heartbeat and backups of the homelab
 

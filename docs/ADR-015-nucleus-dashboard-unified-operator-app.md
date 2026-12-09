@@ -12,6 +12,8 @@ stays reachable only over the tailnet, every read route refuses a
 cross-site request, and no route needs an unlock. The diary page
 (`/diary`), its API and the status page's diary glance were removed too.
 The dashboard serves Home, documents, status, usage and the local pages.
+Amended 2026-12-09 (ADR-052, tenth round): the status page's empty glances
+route (`/api/dashboard/glances`) and its "recent" tile were removed.
 
 > **Updated by [[ADR-016]] (2026-05-24).** Two surfaces below were built then
 > **deleted**, so read the surface + route tables with these substitutions:

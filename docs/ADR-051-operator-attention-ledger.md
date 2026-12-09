@@ -717,6 +717,8 @@ offers scheduling, snooze and urgency controls. Home responses set `Cache-Contro
 The ordered `[home].widgets` array belongs in the untracked `nucleus.toml`.
 Missing configuration shows Attention. An explicit empty array hides all
 widgets. Widget IDs are validated at startup. `system-lines` is reserved.
+(2026-12-09, ADR-052 tenth round: the reserved `system-lines` id was
+removed; a settings file that names it is refused as an unknown widget id.)
 A widget's optional `filters` array matches category names for Attention
 (initial selection), calendar names for Calendars, class names for Study
 (overall progress is always shown), folder names for Projects and Areas,

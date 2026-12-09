@@ -109,6 +109,8 @@ for scheduled agents the launchd exit code carries it; for fires the diary +
   archive-to-vault → prune). Two plists become one (`dev.nucleus.distiller`,
   04:00). `[distiller]` config simplified to `{cron, model}` with serde
   defaults so a pre-ADR-016 `nucleus.toml` still loads.
+  (2026-12-09, ADR-052 tenth round: no code read `[distiller] cron`; it was
+  removed and loads with one warning line. The schedule is the job's.)
 - **preference-learner sunset.** Crate, plist, and workspace member removed.
   Its remit is superseded by the future skill-gap learner, whose slot is
   reserved in the registry (`enabled = false`).

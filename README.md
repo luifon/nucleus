@@ -318,9 +318,6 @@ disallowed_tools = ["Bash(rm *)", "Bash(sudo *)", ...]
 [obsidian]
 vault_path = "~/Documents/Obsidian"
 
-[distiller]
-cron = "0 4 * * *"          # one consolidated daily pass (ADR-016)
-
 [whatsapp.turns]
 # ADR-033: code-sent acknowledgement, progress rate, safety ceiling.
 ack_after_secs = 30
@@ -824,7 +821,8 @@ were removed (ADR-052, sixth round).
   (`session_index.db` is still read for usage labels).
 - The notch widget's news feed folder is no longer written.
   `tools/syncthing/setup.sh` (vault sync) still creates the news feed
-  folder.
+  folder (2026-12-09, round 10: it no longer does; see "Remove round 10
+  settings").
 
 ### Remove round 7 settings (2026-12-08)
 
@@ -1036,6 +1034,27 @@ Also:
   cookies until they expire; the dashboard ignores them.
 - The dashboard is reachable without a sign-in by any browser that can
   reach it, so keep it on the tailnet only (ADR-015).
+
+### Remove round 10 settings (2026-12-09)
+
+Parts that no code used were removed (ADR-052, tenth round). No job or
+unit changes.
+
+- In `nucleus.toml`, delete `cron` under `[distiller]`, and the
+  `[distiller]` header when nothing else is under it. No code read it;
+  the distiller runs on its job's schedule. It loads with one warning
+  line (`warning: ignoring the removed [distiller] cron in nucleus.toml`)
+  until it is removed. `[gmail] metabolism_cron` and
+  `killlist_auto_promote_threshold` stay: the inbox sweep reads them.
+- A `[home] widgets` entry with `id = "system-lines"` is refused as an
+  unknown widget id, as it was refused before as reserved; nothing
+  changes for a file that loads today.
+- `tools/syncthing/setup.sh` no longer shares the news feed folder and
+  has no `--feed-dir` option. A `nucleus-news-feed` share it made before
+  stays until you remove it in the Syncthing GUI; nothing writes it, and
+  removing the share keeps the files.
+- The status page has no "recent" tile. Until the web app is rebuilt (as
+  in step 2 of round 9), an old bundle shows that tile without data.
 
 ### Remove installed ADR-040 hooks
 

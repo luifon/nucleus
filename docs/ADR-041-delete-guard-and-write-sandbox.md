@@ -77,6 +77,9 @@ formed command.
 7. **Reminder commands.** The parser reads the shell command supplied to
    `nucleus reminders add --condition` or `--fallback-cmd`. A deletion it can
    list uses the same single-use token flow when the reminder is scheduled.
+   2026-12-09 (ADR-052, tenth round): removed. `nucleus reminders add` no
+   longer exists, and the guard judges a `nucleus` command like any other:
+   a quoted argument is text, not shell code.
 
 ## Consequences
 
