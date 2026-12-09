@@ -127,6 +127,17 @@ check_unit_fragment() {
     job_selection_error "loaded unit ${path##*/} uses a different file: $fragment"
 }
 
+# For a unit whose file is absent: the manager may still report that file's
+# own path as FragmentPath (the file was deleted without a reload). That
+# stale path counts as absent; any other path is refused as above.
+check_absent_unit_fragment() {
+  local path="$1" fragment
+  fragment="$("$SYSTEMCTL" --user show "${path##*/}" -p FragmentPath --value)" ||
+    job_selection_error "could not inspect the unit ${path##*/}"
+  [ -z "$fragment" ] || [ "$fragment" = "$path" ] ||
+    job_selection_error "loaded unit ${path##*/} uses a different file: $fragment"
+}
+
 remove_unit_file() {
   local path="$1" active unit="${1##*/}"
   check_unit_fragment "$path"
@@ -154,11 +165,11 @@ for job in $REMOVE_JOBS; do
   # Both files absent (a repeated cleanup, or a machine that never had the
   # job): nothing to remove, unless the manager still has a unit of that
   # name loaded from another file, or still running after its file was
-  # deleted. Such a unit is not stopped: without a file its owner cannot
-  # be checked.
+  # deleted (with or without a reload since). Such a unit is not stopped:
+  # without a file its owner cannot be checked.
   if ! { [ -e "$service" ] || [ -L "$service" ] || [ -e "$timer" ] || [ -L "$timer" ]; }; then
-    check_unit_fragment "$service"
-    check_unit_fragment "$timer"
+    check_absent_unit_fragment "$service"
+    check_absent_unit_fragment "$timer"
     for unit in "${service##*/}" "${timer##*/}"; do
       active="$("$SYSTEMCTL" --user show "$unit" -p ActiveState --value)" ||
         job_selection_error "could not inspect the unit $unit"

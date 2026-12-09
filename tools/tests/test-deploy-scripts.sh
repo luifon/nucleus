@@ -609,6 +609,43 @@ for state in inactive failed ""; do
 done
 assert_not_contains "$(logf systemctl)" "disable"
 
+test_case "systemd --remove-job treats the deleted file's own path as absent"
+new_box
+mkdir -p "$H/$UNITS"
+# The files were deleted without a reload: the manager still reports each
+# deleted file's own path as FragmentPath. That counts as absent, and the
+# state check decides.
+for kind in service timer; do
+  printf '%s\n' "$H/$UNITS/nucleus-needs-you-tick.$kind" > "$S/nucleus-needs-you-tick.$kind.FragmentPath"
+done
+printf '%s\n' inactive > "$S/nucleus-needs-you-tick.service.ActiveState"
+printf '%s\n' failed > "$S/nucleus-needs-you-tick.timer.ActiveState"
+for flag in --dry-run ""; do
+  run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+  assert_eq "$RC" 0 "$OUT"
+  assert_eq "$(printf '%s\n' "$OUT" | grep -c '^already removed: nucleus-needs-you-tick$')" 1 "$OUT"
+  assert_not_contains "$OUT" "uses a different file"
+done
+# The same stale path with a timer still activating: refused with its state.
+printf '%s\n' activating > "$S/nucleus-needs-you-tick.timer.ActiveState"
+for flag in --dry-run ""; do
+  run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+  assert_eq "$RC" 2 "$OUT"
+  assert_eq "$(printf '%s\n' "$OUT" | grep -c "^error: unit nucleus-needs-you-tick.timer is still activating but has no unit file; stop it by hand; nothing changed$")" 1 "$OUT"
+  assert_not_contains "$OUT" "already removed"
+done
+printf '%s\n' failed > "$S/nucleus-needs-you-tick.timer.ActiveState"
+# A FragmentPath that names another file keeps the refusal, whatever the state.
+printf '%s\n' /elsewhere/nucleus-needs-you-tick.service > "$S/nucleus-needs-you-tick.service.FragmentPath"
+for flag in --dry-run ""; do
+  run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+  assert_eq "$RC" 2 "$OUT"
+  assert_eq "$(printf '%s\n' "$OUT" | grep -c "^error: loaded unit nucleus-needs-you-tick.service uses a different file: /elsewhere/nucleus-needs-you-tick.service; nothing changed$")" 1 "$OUT"
+  assert_not_contains "$OUT" "already removed"
+done
+assert_not_contains "$(logf systemctl)" "disable"
+assert_not_contains "$(logf systemctl)" "stop"
+
 for installer in launchd systemd; do
   test_case "$installer accepts one exact job list and rejects a partial name"
   new_box
