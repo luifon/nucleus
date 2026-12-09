@@ -334,7 +334,7 @@ fn warn_removed_dashboard_auth(approvals: Option<&toml::Value>) {
         .is_some_and(|dashboard| !dashboard.is_empty())
     {
         static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| eprintln!("warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth] in nucleus.toml"));
+        WARN.call_once(|| warn_line(format_args!("warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth] in nucleus.toml")));
     }
 }
 
@@ -902,7 +902,7 @@ pub fn windowless_runners_on_macos(workspace_root: &Path) -> bool {
 pub(crate) fn ignore_legacy_services<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<(), D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer)?;
     static WARN: std::sync::Once = std::sync::Once::new();
-    WARN.call_once(|| eprintln!("warning: ignoring legacy [[service]] entries because the service watch was removed"));
+    WARN.call_once(|| warn_line(format_args!("warning: ignoring legacy [[service]] entries because the service watch was removed")));
     Ok(())
 }
 
@@ -1050,7 +1050,7 @@ fn warn_retired_settings(text: &str) {
     ];
     for (section, warn) in &REMOVED_SECTIONS {
         if value.get(*section).is_some() {
-            warn.call_once(|| eprintln!("warning: ignoring the removed [{section}] section in nucleus.toml"));
+            warn.call_once(|| warn_line(format_args!("warning: ignoring the removed [{section}] section in nucleus.toml")));
         }
     }
     warn_removed_dashboard_auth(value.get("approvals"));
@@ -1062,7 +1062,7 @@ fn warn_retired_settings(text: &str) {
         ].iter().any(|key| agents.contains_key(*key))
     }) {
         static WARN: Once = Once::new();
-        WARN.call_once(|| eprintln!("warning: ignoring the removed agent profile settings in nucleus.toml"));
+        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed agent profile settings in nucleus.toml")));
     }
     if value.get("agents").and_then(toml::Value::as_table).is_some_and(|agents| {
         ["auto_apply_private_skills", "auto_daily_limit", "auto_max_diff_chars", "codex_bin", "reviewer_timeout_secs"]
@@ -1070,25 +1070,32 @@ fn warn_retired_settings(text: &str) {
             .any(|key| agents.contains_key(*key))
     }) {
         static WARN: Once = Once::new();
-        WARN.call_once(|| eprintln!("warning: ignoring the removed skill learner settings in [agents] in nucleus.toml"));
+        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed skill learner settings in [agents] in nucleus.toml")));
     }
     if value.get("vault_search").is_some_and(|search| {
         search.get("dashboard_reindex_fresh_secs").is_some() || search.get("dashboard_reindex_wait_secs").is_some()
     }) {
         static WARN: Once = Once::new();
-        WARN.call_once(|| eprintln!("warning: ignoring the removed dashboard search settings in [vault_search] in nucleus.toml"));
+        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed dashboard search settings in [vault_search] in nucleus.toml")));
     }
     if value.get("gmail").and_then(|gmail| gmail.get("calendar_default_duration_min")).is_some() {
         static WARN: Once = Once::new();
-        WARN.call_once(|| eprintln!("warning: ignoring the removed [gmail] calendar_default_duration_min in nucleus.toml"));
+        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed [gmail] calendar_default_duration_min in nucleus.toml")));
     }
     // ADR-052 fifth round: a key no code read; the inbox sweep resolves its
     // model through the model policy.
     if value.get("gmail").and_then(|gmail| gmail.get("classifier_model")).is_some() {
         static WARN: Once = Once::new();
-        WARN.call_once(|| eprintln!("warning: ignoring the removed [gmail] classifier_model in nucleus.toml"));
+        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed [gmail] classifier_model in nucleus.toml")));
     }
 
+}
+
+/// Write one warning line to stderr. A failed write (stderr is a closed
+/// pipe) is ignored, so the load goes on; `eprintln!` would panic.
+fn warn_line(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// The `.env` key of the dashboard chat persona, removed with the chat
@@ -1096,16 +1103,29 @@ fn warn_retired_settings(text: &str) {
 /// is retired with it.
 const RETIRED_CHAT_PERSONA_KEY: &str = "NUCLEUS_PERSONA_CHAT";
 
+/// True for `RETIRED_CHAT_PERSONA_KEY` and for its scoped form
+/// `<KEY>_<CONTEXT>` as `resolve_persona` built it: the context passed
+/// through `to_ascii_uppercase`. Every context a caller passed was a word
+/// of ASCII letters, so `<CONTEXT>` is one or more uppercase ASCII
+/// letters, digits or `_`; any other key was never read.
+fn is_retired_chat_persona_key(key: &str) -> bool {
+    match key.strip_prefix(RETIRED_CHAT_PERSONA_KEY) {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix('_').is_some_and(|context| {
+            !context.is_empty()
+                && context.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        }),
+        None => false,
+    }
+}
+
 /// The set forms of `RETIRED_CHAT_PERSONA_KEY`, sorted. A key is set when
 /// it is in the process environment, which `dotenvy::dotenv()` fills from
 /// `.env`.
 fn retired_env_keys_set() -> Vec<String> {
     let mut keys: Vec<String> = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
-        .filter(|key| {
-            key == RETIRED_CHAT_PERSONA_KEY
-                || key.strip_prefix(RETIRED_CHAT_PERSONA_KEY).is_some_and(|rest| rest.starts_with('_'))
-        })
+        .filter(|key| is_retired_chat_persona_key(key))
         .collect();
     keys.sort();
     keys
@@ -1120,7 +1140,10 @@ fn warn_retired_env() {
     }
     static WARN: std::sync::Once = std::sync::Once::new();
     WARN.call_once(|| {
-        eprintln!("warning: ignoring the removed dashboard chat persona setting {} in .env", keys.join(", "))
+        warn_line(format_args!(
+            "warning: ignoring the removed dashboard chat persona setting {} in .env",
+            keys.join(", ")
+        ))
     });
 }
 
@@ -1774,4 +1797,44 @@ mod legacy_settings_tests {
         warn_retired_settings(&text);
     }
 
+}
+
+#[cfg(test)]
+mod retired_env_key_tests {
+    use super::is_retired_chat_persona_key;
+
+    /// The key and the scoped keys `resolve_persona` could build for it.
+    #[test]
+    fn the_retired_key_and_its_scoped_forms_match() {
+        for key in [
+            "NUCLEUS_PERSONA_CHAT",
+            "NUCLEUS_PERSONA_CHAT_DM",
+            "NUCLEUS_PERSONA_CHAT_GROUP",
+            "NUCLEUS_PERSONA_CHAT_BRAINDUMP",
+            "NUCLEUS_PERSONA_CHAT_CONTEXT_2",
+        ] {
+            assert!(is_retired_chat_persona_key(key), "{key}");
+        }
+    }
+
+    /// Keys the resolver never read: an empty or lowercase scope, other
+    /// characters in the scope, a longer venue name, other venues.
+    #[test]
+    fn other_keys_do_not_match() {
+        for key in [
+            "NUCLEUS_PERSONA_CHAT_",
+            "NUCLEUS_PERSONA_CHAT_dm",
+            "NUCLEUS_PERSONA_CHAT_Dm",
+            "NUCLEUS_PERSONA_CHAT_D-M",
+            "NUCLEUS_PERSONA_CHAT_D M",
+            "NUCLEUS_PERSONA_CHATX",
+            "NUCLEUS_PERSONA_CHATS_DM",
+            "NUCLEUS_PERSONA_CHA",
+            "NUCLEUS_PERSONA_WHATSAPP_DM",
+            "nucleus_persona_chat",
+            "",
+        ] {
+            assert!(!is_retired_chat_persona_key(key), "{key}");
+        }
+    }
 }

@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-fn run(ws: &Path, args: &[&str]) -> (i32, String) {
+fn command(ws: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nucleus"));
     // The retired chat persona key is read from the workspace's `.env` only.
     for (key, _) in std::env::vars_os() {
@@ -9,16 +9,18 @@ fn run(ws: &Path, args: &[&str]) -> (i32, String) {
             cmd.env_remove(key);
         }
     }
-    let out = cmd
-        .args(args)
+    cmd.args(args)
         .current_dir(ws)
         .env("NUCLEUS_WORKSPACE_ROOT", ws)
         .env("NUCLEUS_USER_NAME", "Test Operator")
         .env("WHATSAPP_ALLOWED_DM_JIDS", "5511999999999")
         .env_remove("NUCLEUS_LAUNCHD_PREFIX")
-        .env_remove("NUCLEUS_TIER2_DIR")
-        .output()
-        .unwrap();
+        .env_remove("NUCLEUS_TIER2_DIR");
+    cmd
+}
+
+fn run(ws: &Path, args: &[&str]) -> (i32, String) {
+    let out = command(ws, args).output().unwrap();
     (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
@@ -83,6 +85,22 @@ fn the_retired_chat_persona_key_is_ignored_with_one_warning() {
         assert_eq!(out.matches(&line).count(), 1, "{out}");
         assert_eq!(out.replacen(&line, "", 1), without, "{out}");
     }
+
+    // Keys the old persona resolver never read: no warning.
+    for env in ["NUCLEUS_PERSONA_CHAT_dm=example\n", "NUCLEUS_PERSONA_CHAT_=example\n", "NUCLEUS_PERSONA_CHATX=example\n"] {
+        std::fs::write(ws.join(".env"), format!("{tier2}{env}")).unwrap();
+        let (code, out) = run(&ws, &["models", "show"]);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(out, without, "{env}");
+    }
+
+    // A closed stderr: the warning cannot be written, and the load goes on.
+    std::fs::write(ws.join(".env"), format!("{tier2}NUCLEUS_PERSONA_CHAT=example\n")).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = command(&ws, &["models", "show"]).stderr(writer).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), without, "{out:?}");
 }
 
 /// The example settings, and the same with only the sections the binary
