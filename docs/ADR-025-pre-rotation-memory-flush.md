@@ -4,7 +4,11 @@ Date: 2026-07-18
 Status: accepted + built (2026-07-18); the rotation became a compaction in
 place on 2026-10-15 (next section). Amended 2026-12-08 (ADR-052, seventh
 round): the dashboard chat and its daily compaction were removed; the
-WhatsApp bot compacts its sessions as before.
+WhatsApp bot compacts its sessions as before. Amended 2026-12-08 (ADR-052,
+eighth round): the Rust compaction lock (`core/src/compaction_lock.rs`)
+and `duration_until_next_compaction`, which no Rust code used any more,
+were removed; the bot's `compaction_lock.ts` and the lock handling in
+`tools/restart-bots.sh` are unchanged.
 
 ## As built since 2026-10-15: daily compaction in place
 

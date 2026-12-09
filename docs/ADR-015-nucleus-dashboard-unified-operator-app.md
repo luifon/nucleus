@@ -4,7 +4,9 @@
 2026-12-08 (ADR-052, seventh round): the chat page, its API, its daily
 compaction and its status page check and glance were removed. The dashboard
 serves Home, Blocked, operator access, documents, status, diary, usage and
-the local pages.
+the local pages. Amended 2026-12-08 (ADR-052, eighth round): the Blocked
+page, its sidebar entry and badge and its API were removed with the list
+(ADR-046).
 
 > **Updated by [[ADR-016]] (2026-05-24).** Two surfaces below were built then
 > **deleted**, so read the surface + route tables with these substitutions:

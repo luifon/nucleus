@@ -1,5 +1,7 @@
 # ADR-046 — "Blocked" view
 
+**2026-12-08 update (eighth round): withdrawn.** ADR-052's eighth round removed the Blocked list: `core::needs_you`, the `nucleus needs-you` command, the daily WhatsApp message, the `needs-you-tick` job, the `[needs_you]` settings and the dashboard page with its API. Its last two sources stay without it: an off-site backup problem is reported by its WhatsApp alert (ADR-039) and printed by `nucleus backup offsite report`, and a session start problem by its one notice at the first failure. Neither is repeated or shown as a standing list any more.
+
 **2026-12-07 update (fifth round).** ADR-052's fifth round removed the login kind (a locked broker, a login step that needs the operator) with the ADR-045 broker. The tick sends only the daily message.
 
 **2026-12-07 update.** ADR-052's fourth round removed the skill suggestion, learned change and failed reminder kinds and the source text of a line. `nucleus needs-you tick` (the `needs-you-tick` job, every minute) sends the daily message; the reminders tick that sent it was removed.

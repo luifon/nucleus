@@ -14091,6 +14091,9 @@ predict a screen. A start that fails with `not-logged-in`, `login-picker`,
   "sessions do not start (<cause>; <n> failed starts)") with the cause's
   operator text; the dashboard's kind list and the generated
   `NeedsYouKind` are updated.
+  2026-12-08 (ADR-052, eighth round): the needs-you list and this line
+  were removed. The record file and the one notice at the first failure
+  stay; nothing repeats the notice.
 - L5: the operator text of `added-folder-confirmation` (Rust and
   TypeScript) now says to answer "Continue without using this MCP server"
   if the one-time trust session asks about a new MCP server, then `/exit`.

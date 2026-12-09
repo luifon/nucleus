@@ -139,7 +139,6 @@ Before sending to a destination that isn't:
 - A DM from the user / a message in the user's self-group
 - A WhatsApp DM from the operator's JID (per `WHATSAPP_ALLOWED_DM_JIDS`,
   ADR-005b) — replying in the same DM thread is pre-authorized
-- A pre-authorized scheduled output (the daily Blocked message)
 
 …ask. Don't infer "the user probably wants this." For WhatsApp specifically,
 remember messages appear from the user's own identity, not a separate bot

@@ -13,9 +13,8 @@ brain is your existing Claude subscription — no separate API billing.
 | Surface | What you get |
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (Blocked, documents, diary, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (documents, diary, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
-| **Blocked list** | One code-built list of what waits on the operator (off-site backup problems, session start problems; ADR-046), on the dashboard and as one daily WhatsApp message when it is not empty. Reminders were removed (ADR-052, fourth round). |
 
 ## Architecture at a glance
 
@@ -35,7 +34,6 @@ brain is your existing Claude subscription — no separate API billing.
               │  ┌───────────────────▼──────┐
               │  │ distiller (daily)        │ ← claude session
               │  │ gmail-metabolism         │
-              │  │ needs-you-tick (60s)     │
               │  └──────────────────────────┘
               │   (all agents declared in agents.toml — ADR-016)
               │
@@ -142,7 +140,7 @@ echo "source $PWD/tools/claude-wrapper.zsh" >> ~/.zshenv
 ### 2. Build
 
 Everything ships as one signed binary, `target/release/nucleus`, which
-dispatches to every service (`nucleus distiller`, `nucleus needs-you tick`, …).
+dispatches to every service (`nucleus distiller`, `nucleus dashboard`, …).
 It holds a macOS Full Disk Access grant, and that grant is pinned to the signing
 identity — so build through `tools/build.sh`, never bare `cargo build
 --release`, or the grant stops applying and vault reads fail (ADR-030).
@@ -494,7 +492,7 @@ nucleus/
 - `docs/ADR-043-update-generations-and-rollback.md` — update generations, snapshots, check window and rollback (removed, ADR-052 sixth round; `tools/build.sh` copies the databases a build changes instead)
 - `docs/ADR-044-checked-session-output.md` — withdrawn checked session output
 - `docs/ADR-045-browser-logins-through-the-secret-store.md` — browser logins through a memory-only broker and its dashboard page (removed in ADR-052's fifth round); the credential cleanup scan (`nucleus secrets`) stays
-- `docs/ADR-046-what-needs-you.md` — one code-built list of everything waiting on the operator, on the dashboard (`/needs-you`) and in a daily WhatsApp message sent only when the list has items (`nucleus needs-you`)
+- `docs/ADR-046-what-needs-you.md` — the withdrawn Blocked list of what waited on the operator (removed in ADR-052's eighth round)
 - `docs/ADR-047-multi-machine-nodes.md` records the replaced node and placement design.
 - `docs/ADR-052-reduction-after-external-agent-platform.md` — what was removed on 2026-12-05 and 2026-12-06 and why, what stays in Nucleus, and the plan for moving agent functions to a self-hosted multi-agent platform
 - `agents.toml` — the agent registry (single source of truth); add/remove an agent by editing it
@@ -531,10 +529,6 @@ launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.gmail
 # but with --resume so prior turns are still there)
 tmux kill-window -t nucleus-whatsapp:<window-prefix>
 
-# What waits on you (ADR-046): the Blocked list and the daily message
-./target/release/nucleus needs-you list
-./target/release/nucleus needs-you preview
-
 # Background tasks (ADR-033). The WhatsApp DM session starts and inspects
 # them for you when you ask in plain language; the CLI is the same.
 ./target/release/nucleus tasks start --title "Weekly report" --brief - <<'EOF'
@@ -570,8 +564,7 @@ tmux attach -t nucleus-tasks                        # watch the workers
 ./target/release/nucleus backup offsite status          # the homelab's off-site copy (ADR-039 amendment)
 tail -f memory/backup.log
 
-# What waits on you (ADR-046) and the delete guard (ADR-041)
-./target/release/nucleus needs-you list
+# The delete guard (ADR-041)
 ./target/release/nucleus delete-guard check --cwd . --session test -- rm -r build
 
 # Check scheduled job templates and the databases a build changes
@@ -650,6 +643,8 @@ lists them, because their templates are gone), and install the new
 `needs-you-tick` job (`./tools/launchd/install.sh --jobs needs-you-tick`
 on the Mac, the systemd installer on Linux). The new job sends the daily
 Blocked message that the reminders tick sent before.
+(2026-12-08: the eighth round removed this job again; on an install after
+it, skip it and follow "Remove round 8 jobs and settings" below.)
 
 In `nucleus.toml`, delete `[reminders]`, `[skill_learner]`,
 `calendar_default_duration_min` under `[gmail]`,
@@ -739,6 +734,29 @@ the `nucleus-dashboard` job stays and keeps its unit.
   shows it. `memory/compaction/chat.lock` exists only if the dashboard
   stopped during a compaction; `tools/restart-bots.sh` ignores it once
   its process is gone, and it can be moved to the Trash.
+
+### Remove round 8 jobs and settings (2026-12-08)
+
+The Blocked list (ADR-046), its daily message and its dashboard page were
+removed (ADR-052, eighth round). Off-site backup problems and session
+start problems are now reported once, when they happen.
+
+- Unload and remove the `needs-you-tick` job. On the Mac, preview with
+  `./tools/launchd/install.sh --dry-run --remove-job needs-you-tick`, then
+  run it without `--dry-run` (launchd label `dev.nucleus.needs-you-tick`,
+  or your `NUCLEUS_LAUNCHD_PREFIX`); a full `install.sh` run also lists it,
+  because its template is gone. On Linux, `systemctl --user disable --now
+  nucleus-needs-you-tick.timer nucleus-needs-you-tick.service`, then delete
+  both unit files and run `systemctl --user daemon-reload`.
+- In `nucleus.toml`, delete `[needs_you]` and `[needs_you.texts]`; the
+  section loads with one warning until it is removed.
+- `nucleus needs-you` is gone; a script of yours that runs it must drop
+  it. `nucleus backup offsite report` still prints the open off-site
+  items.
+- Files that stay: `memory/needs-you.log` stays on disk; nothing writes it,
+  and it can be moved to the Trash. The messages the list already queued
+  stay in the WhatsApp outbound queue, and its watermark rows stay in the
+  chore state store.
 
 ### Remove installed ADR-040 hooks
 

@@ -1,8 +1,8 @@
 # ADR-052 — Reduction of Nucleus after the move to an external agent platform
 
-Date: 2026-12-06 (third to sixth rounds added 2026-12-07, seventh round
-2026-12-08)
-Status: accepted. Decision 1, round 2 and the third to seventh rounds are
+Date: 2026-12-06 (third to sixth rounds added 2026-12-07, seventh and
+eighth rounds 2026-12-08)
+Status: accepted. Decision 1, round 2 and the third to eighth rounds are
 done on the branch that contains this ADR. Decision 3 is a plan
 for later rounds.
 
@@ -466,7 +466,76 @@ viewer. The chat's daily summary and memory flush entries in its diary
 stop. The status page no longer checks `chat.db` or shows the last chat.
 He talks with his agents on the external platform.
 
+## Eighth round (2026-12-08)
+
+On 2026-12-08 the operator accepted that off-site backup problems and
+Nucleus session start problems are reported only once, when they happen.
+That leaves nothing for the Blocked list (ADR-046) to do: after the fourth
+and fifth rounds those two were its only sources. Before the removal
+every caller was checked with `rg`. Each removal is its own commit.
+
+**The Rust compaction lock.** `core::compaction_lock`,
+`claude_session::duration_until_next_compaction` and
+`duration_until_next_4am` (with its test) had no Rust caller after the
+seventh round. The seventh round kept them as "the Rust side" of the lock
+protocol, but the WhatsApp bot uses its own TypeScript copy, not the Rust
+module, so they are removed. The comments that pointed at the Rust module
+(in `tools/restart-bots.sh` and the bot) were corrected.
+
+**The Blocked list (ADR-046).** Removed: `core::needs_you` (the list, its
+sources, the code-written lines, the daily WhatsApp message and the
+placeholder job applications kind, `Kind::JobApplication`), the
+`nucleus needs-you` command (`list`, `preview`, `tick`) and its help
+line, the `[needs_you]` and `[needs_you.texts]` settings, the
+`needs-you-tick` job (in `tools/jobs.toml`, `agents.toml` and its three
+generated templates, removed by `nucleus deploy units write`), the list
+check of `tools/healthcheck.sh`, the dashboard's `/needs-you/api` with
+its route class entry, the Blocked page with its sidebar entry, its badge,
+its top bar link and the minute polling of its count, the deep-link
+helpers of `lib/focus.ts` that only the page used, the generated wire types
+`NeedsYouKind`, `NeedsYouLine` and `NeedsYouList`,
+`runner::start_problems::cause_of` and `whatsapp_queue::enqueue_texts_once`
+(each used only by the list). The binary answers `nucleus needs-you` as an
+unknown command and writes nothing. A `nucleus.toml` that still has
+`[needs_you]`, with or without `[needs_you.texts]`, loads with one warning.
+
+**What stays, and why.**
+
+- `core::backup_offsite`: the store `memory/backup_offsite.db`,
+  `open_items`, the observe step and its WhatsApp alerts. `nucleus backup
+  offsite report` still updates the store and prints the open items. The
+  backup chore's test now checks the items through `open_items`.
+- `core::runner::start_problems` (`memory/start-problems.json`) and the one
+  notice the first failure of a standing start problem sends. A start is
+  still not retried on such a problem.
+- The needs-me list (ADR-051, `nucleus needs-me`, `memory/attention.db`)
+  is a different list and is unchanged.
+- The rows the list already queued stay in the outbound queue, and its
+  watermark rows stay in the chore state store. `memory/needs-you.log`
+  stays on disk. Nothing writes them any more.
+- `needs-you` stays a reserved local page slug, as the names of the other
+  removed pages do, so an old link never opens an operator's page.
+- `tools/launchd/check.sh --start` stays: it starts jobs whose interval is
+  at most 60 seconds, and no job in `tools/jobs.toml` has one any more.
+  The deploy and build script tests use `vault-check` as their sample job.
+- The interlock tests that load the settings run `nucleus models show`
+  instead of `nucleus needs-you list`.
+
+**What the operator loses.** A standing view and a daily repeat of open
+off-site backup problems and Nucleus session start problems. Each is now
+reported once, when it happens: an off-site problem by its WhatsApp alert
+(once per failed run, warning or overdue period), a session start problem
+by its one notice at the first failure. To see what is still open, the
+operator runs `nucleus backup offsite report`, or reads
+`memory/start-problems.json`.
+The dashboard no longer has the Blocked page or the count in its sidebar
+and top bar.
+
 ## Consequences
+
+**At install after round 8.** The README section "Remove round 8 jobs and
+settings" lists the job to unload, the settings to delete and the file
+that stays on disk.
 
 **At install after round 7.** The README section "Remove round 7
 settings" lists the `.env` key to delete, the `nucleus-chat` tmux session
@@ -531,16 +600,16 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
 | ADR-012 | Withdrawn 2026-12-08 (seventh round). The canvas was removed with the dashboard chat. |
-| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. |
+| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
 | ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. |
 | ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. |
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
-| ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. |
+| ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. Amended 2026-12-08 (eighth round): the unused Rust compaction lock was removed; the bot's lock and `tools/restart-bots.sh` are unchanged. |
 | ADR-031 | Withdrawn 2026-12-07 (sixth round). The news fetcher and page were removed. |
 | ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
-| ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. |
+| ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. Amended 2026-12-08 (eighth round): off-site problems are no longer on a standing list; the alerts and `nucleus backup offsite report` stay. |
 | ADR-038 | Withdrawn 2026-12-07. Skill suggestions and the transcript sweep were removed in the fourth round. |
 | ADR-040 | Withdrawn 2026-12-05. |
 | ADR-041 | Delete guard active. Write sandbox and reminder command authorization removed 2026-12-05. |
@@ -548,7 +617,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-043 | Withdrawn 2026-12-07 (sixth round). Revised 2026-12-05: no automatic rollback. |
 | ADR-044 | Withdrawn 2026-12-05. |
 | ADR-045 | Withdrawn 2026-12-07 except §5 (`nucleus secrets`). The broker, the logins dashboard and page were removed in the fifth round. |
-| ADR-046 | Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. Revised 2026-12-07: the skill suggestion, learned change and failed reminder kinds were removed; `nucleus needs-you tick` sends the digest. Revised 2026-12-07 (fifth round): the login kind was removed. |
+| ADR-046 | Withdrawn 2026-12-08 (eighth round). The list, its daily message, its job, its settings and its page were removed. Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. Revised 2026-12-07: the skill suggestion, learned change and failed reminder kinds were removed; `nucleus needs-you tick` sends the digest. Revised 2026-12-07 (fifth round): the login kind was removed. |
 | ADR-047 | Replaced 2026-12-06. Node placement and the vault sync service were removed in round 2. |
 | ADR-048 | Withdrawn 2026-12-06. The earlier majority-election prototype had already been rolled back. |
 | ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. |

@@ -326,6 +326,10 @@ repositories.
    needs you" item (ADR-046) and a WhatsApp alert through the ADR-039 alert
    path (once per failed run, once per warning or overdue period; a
    recovery note after a failure).
+   2026-12-08 (ADR-052, eighth round): the "what needs you" view (the
+   Blocked list) was removed. The open items stay in
+   `memory/backup_offsite.db` and `nucleus backup offsite report` prints
+   them; the operator sees a problem through its WhatsApp alert, once.
 8. **Configuration.** The job reads a configuration file owned by root (or
    by the consumer user) that no other user can write: the bucket's
    repository URL, the source repositories and their password files, the

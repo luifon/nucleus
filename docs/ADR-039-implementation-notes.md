@@ -210,6 +210,11 @@ route is `/needs-you?backup=<id>` (no page of its own). The dashboard's kind
 list (`web/src/lib/needsYou.ts`) has the new `backup` kind; the generated
 `NeedsYouKind.ts` was regenerated with `npm run generate:api`.
 
+2026-12-08 (ADR-052, eighth round): the ADR-046 list was removed with its
+source and line, its page, its kind list and the generated types. The
+store, `open_items`, the report and the alerts above stay; the backup
+chore's test checks the open items through `open_items` directly.
+
 ## Setup (operator, on the homelab; nothing here is installed by Nucleus)
 
 1. Create the bucket (private) with a lifecycle rule that keeps only the
