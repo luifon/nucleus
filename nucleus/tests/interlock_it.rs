@@ -101,6 +101,30 @@ fn the_retired_chat_persona_key_is_ignored_with_one_warning() {
     let out = command(&ws, &["models", "show"]).stderr(writer).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), without, "{out:?}");
+
+    // The retired [models] settings warn while nucleus.toml is read; with a
+    // closed stderr the load goes on the same way.
+    std::fs::write(ws.join(".env"), &tier2).unwrap();
+    let example = include_str!("../../nucleus.toml.example");
+    let provider = "[[models.provider]]\nname = \"anthropic\"\n";
+    assert_eq!(example.matches(provider).count(), 1);
+    let retired = format!(
+        "{}\n[[models.level]]\nname = 'retired'\n",
+        example.replacen(provider, &format!("{provider}model_list = ['retired']\n"), 1)
+    );
+    std::fs::write(ws.join("nucleus.toml"), &retired).unwrap();
+    let (code, out) = run(&ws, &["models", "show"]);
+    assert_eq!(code, 0, "{out}");
+    let levels = "warning: ignoring removed [[models.level]] entries in nucleus.toml\n";
+    let model_list = "warning: ignoring the removed model_list of [[models.provider]] in nucleus.toml\n";
+    assert_eq!(out.matches("warning:").count(), 2, "{out}");
+    assert_eq!(out.matches(levels).count(), 1, "{out}");
+    assert_eq!(out.matches(model_list).count(), 1, "{out}");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = command(&ws, &["models", "show"]).stderr(writer).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), without, "{out:?}");
 }
 
 /// The example settings, and the same with only the sections the binary

@@ -1093,7 +1093,8 @@ fn warn_retired_settings(text: &str) {
 
 /// Write one warning line to stderr. A failed write (stderr is a closed
 /// pipe) is ignored, so the load goes on; `eprintln!` would panic.
-fn warn_line(line: std::fmt::Arguments<'_>) {
+/// The retired-setting warnings of `crate::models` use it too.
+pub(crate) fn warn_line(line: std::fmt::Arguments<'_>) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{line}");
 }

@@ -195,14 +195,18 @@ pub struct NoTraining {
 fn ignore_legacy_levels<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer)?;
     static WARN: std::sync::Once = std::sync::Once::new();
-    WARN.call_once(|| eprintln!("warning: ignoring removed [[models.level]] entries in nucleus.toml"));
+    WARN.call_once(|| crate::config::warn_line(format_args!("warning: ignoring removed [[models.level]] entries in nucleus.toml")));
     Ok(())
 }
 
 fn ignore_legacy_model_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer)?;
     static WARN: std::sync::Once = std::sync::Once::new();
-    WARN.call_once(|| eprintln!("warning: ignoring the removed model_list of [[models.provider]] in nucleus.toml"));
+    WARN.call_once(|| {
+        crate::config::warn_line(format_args!(
+            "warning: ignoring the removed model_list of [[models.provider]] in nucleus.toml"
+        ))
+    });
     Ok(())
 }
 
