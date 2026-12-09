@@ -645,12 +645,16 @@ object; the diary glance was its only one.
   the other removed pages do.
 - The local pages' check of a live page's address keeps the public URL and
   the loopback address as the dashboard's own origins; the passkey origin
-  is no longer one of them. Known limit, with no new setting: if the old
-  `passkey_origin` named a dashboard address other than the public URL and
-  a proxy rewrites `Host` (ADR-053, "Behind a reverse proxy"), a live page
-  at that address is listed as available and allowed in `frame-src`, so
-  no `[[dashboard.local_pages]]` live page may use that address (README
-  "Remove round 9 settings and files").
+  is no longer one of them. A live address on the host of the public URL,
+  of a loopback address or of the request's `Host` is still refused at
+  any port or scheme. Known limit, with no new setting: it applies only to
+  a dashboard alias that none of these checks recognizes. If the old
+  `passkey_origin` named such an alias (a host other than the public
+  URL's and not loopback), a request that does not arrive with that alias
+  in `Host` (another address, or a proxy that rewrites `Host`; ADR-053,
+  "Behind a reverse proxy") lists a live page there as available and
+  allows it in `frame-src`, so no `[[dashboard.local_pages]]` live page
+  may use that address (README "Remove round 9 settings and files").
 - The files the unlock wrote stay on disk until the operator deletes them
   (README "Remove round 9 settings and files").
 

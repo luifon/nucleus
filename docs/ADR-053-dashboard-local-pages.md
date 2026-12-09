@@ -287,9 +287,10 @@ its own sandbox through the parent, and call the dashboard's API with the
 dashboard's cookies. The settings check therefore refuses an address whose
 origin is one of the dashboard's origins (`handlers::local_pages::conflict`):
 
-- the configured ones: `NUCLEUS_PUBLIC_URL` and `[operator_auth]
-  passkey_origin` when set, and the loopback address the dashboard listens
-  on (`http://127.0.0.1:<port>` and `http://localhost:<port>`,
+- the configured ones: `NUCLEUS_PUBLIC_URL` (until 2026-12-09 also
+  `[operator_auth] passkey_origin` when set), and the loopback address
+  the dashboard listens on (`http://127.0.0.1:<port>` and
+  `http://localhost:<port>`,
   `[ports] nucleus_dashboard`), `handlers::local_pages::dashboard_origins`;
 - the one a request used, and the configured ones again: at every list
   request, and for the page's `Content-Security-Policy` below, the
@@ -341,15 +342,19 @@ listening program, so both name the same test app.
 #### Behind a reverse proxy
 
 2026-12-09 (ADR-052, ninth round): `[operator_auth] passkey_origin` is
-gone, so the configured origins are `NUCLEUS_PUBLIC_URL` alone; known
-limit: a dashboard address that only `passkey_origin` named is now such
-an unknown alias, and no live page may use it (README "Remove round 9
-settings and files").
+gone, so the configured origins are `NUCLEUS_PUBLIC_URL` alone (with the
+loopback addresses). Known limit: a dashboard alias that only
+`passkey_origin` named, on a host that is neither the public URL's nor
+loopback, is now such an unknown alias on every request that does not
+carry it in `Host`, and no live page may use it (README "Remove round 9
+settings and files"). An address on the public URL's host at another port
+or scheme is still refused.
 
 The check knows the dashboard's addresses from two places: the configured
-origins (`NUCLEUS_PUBLIC_URL`, `[operator_auth] passkey_origin`) and the
-request's `Host` header. A proxy that passes the browser's `Host` (Caddy's
-`reverse_proxy` does by default) needs nothing more. A proxy that rewrites
+origins (`NUCLEUS_PUBLIC_URL`; until 2026-12-09 also `[operator_auth]
+passkey_origin`) and the request's `Host` header. A proxy that passes the
+browser's `Host` (Caddy's `reverse_proxy` does by default) needs nothing
+more. A proxy that rewrites
 `Host` to the upstream address (`127.0.0.1:<port>`) hides the address the
 browser used; the operator must then set `NUCLEUS_PUBLIC_URL` to that
 address, and to the only address the proxy serves the dashboard at. An
