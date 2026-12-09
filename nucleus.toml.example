@@ -48,8 +48,8 @@ widgets = [
 # and the frame cannot navigate to another site). slug: 1-32 of a-z, 0-9 and -;
 # title: 1-40 characters; dir: an absolute path to a folder with index.html.
 # A wrong entry is skipped and shown as not available, with the reason.
-# The pages are under the dashboard's read policy ([operator_auth] reads):
-# anyone who can read the dashboard can read them.
+# Anyone who can read the dashboard (over the tailnet, ADR-015) can read
+# them.
 # [[dashboard.local_pages]]
 # slug = "example"
 # title = "Example"
@@ -377,27 +377,3 @@ max_runtime_hours = 12
 # [[usage.guard.point]]
 # hours_left = 12
 # share = 100
-
-[operator_auth]
-# How the operator confirms on the dashboard: "totp",
-# "passkey", "totp,passkey" or "none" (every covered route refused).
-# confirmation = "none"
-# unlock_minutes = 15
-# totp_secret_file = "~/.config/nucleus/operator-totp"
-# The sign-in cookies use __Host- names with Secure when the proxy sends
-# X-Forwarded-Proto: https (Caddy does), and development names without
-# Secure over plain http on localhost with no forwarding header; any other
-# request gets no sign-in cookie (ADR-053). true: always the https names.
-# secure_cookie = false
-# Passkeys (WebAuthn): registered with a code from
-# `nucleus operator-auth passkey-enroll`, which needs a TOTP code, so run
-# `nucleus operator-auth totp-setup` first (also for "passkey" alone). The origin and relying-party id default
-# to NUCLEUS_PUBLIC_URL (from .env); set them here only to override it.
-# passkey_file = "~/.config/nucleus/operator-passkeys"
-# passkey_origin = ""
-# passkey_rp_id = ""
-# Dashboard reads are open to the tailnet by default. Set reads = "device"
-# to require an unlocked device for private routes. Acting requires the fresh
-# unlock above in either mode. `nucleus operator-auth lock-devices` revokes device cookies.
-# reads = "open"
-# device_days = 30

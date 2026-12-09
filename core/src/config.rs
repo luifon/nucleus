@@ -24,7 +24,6 @@ pub struct Settings {
     pub vault_check: VaultCheckConfig,
     pub backup: BackupConfig,
     pub tasks: TasksConfig,
-    pub operator_auth: OperatorAuthConfig,
     pub agents: AgentsConfig,
     pub home: crate::home::HomeConfig,
     /// `[dashboard]`: the operator's local pages (ADR-053).
@@ -306,36 +305,6 @@ pub fn parse_duration(text: &str) -> Result<std::time::Duration> {
 fn default_alert_channels() -> Vec<String> {
     vec!["whatsapp-dm".to_string()]
 }
-/// Read dashboard operator authentication without loading unrelated settings.
-pub fn load_operator_auth(workspace_root: &Path) -> Result<OperatorAuthConfig> {
-    #[derive(Deserialize)]
-    struct Partial {
-        #[serde(default)]
-        operator_auth: OperatorAuthConfig,
-        approvals: Option<toml::Value>,
-    }
-    let path = workspace_root.join("nucleus.toml");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let settings: Partial = toml::from_str(&text)
-                .with_context(|| format!("reading {}", path.display()))?;
-            warn_removed_dashboard_auth(settings.approvals.as_ref());
-            Ok(settings.operator_auth)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OperatorAuthConfig::default()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
-}
-
-fn warn_removed_dashboard_auth(approvals: Option<&toml::Value>) {
-    if approvals.and_then(|v| v.get("dashboard")).and_then(toml::Value::as_table)
-        .is_some_and(|dashboard| !dashboard.is_empty())
-    {
-        static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| warn_line(format_args!("warning: values in [approvals.dashboard] are no longer read; move dashboard authentication settings to [operator_auth] in nucleus.toml")));
-    }
-}
-
 fn default_vault_exclude() -> Vec<String> {
     vec![
         "**/attachments/**".to_string(),
@@ -806,67 +775,6 @@ impl ApprovalHookScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum DashboardReads {
-    #[default]
-    Open,
-    Device,
-}
-
-/// The operator confirmation of ADR-040 §6 on the dashboard routes that
-/// approve, accept or unlock.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct OperatorAuthConfig {
-    pub reads: DashboardReads,
-    /// The methods the operator may confirm with: `totp`, `passkey`, both
-    /// (`totp,passkey`), or `none`. A method that is not set up (no TOTP
-    /// secret, no registered passkey, no valid relying party) does not
-    /// count; with none left every covered route is refused: the
-    /// confirmation fails closed.
-    pub confirmation: String,
-    /// One confirmation unlocks that browser for this many minutes.
-    pub unlock_minutes: u32,
-    /// The TOTP secret, written by `nucleus operator-auth totp-setup` (mode
-    /// 0600). Outside the workspace by default; `~/` is expanded.
-    pub totp_secret_file: String,
-    /// Treat every request as https: the `__Host-` cookie names with
-    /// `Secure` (ADR-053). Needed only behind a proxy that serves the
-    /// dashboard over https without sending `X-Forwarded-Proto: https`.
-    pub secure_cookie: bool,
-    /// The registered passkeys (WebAuthn public keys and counters) and the
-    /// open enrollment, mode 0600, outside the workspace; `~/` is expanded.
-    pub passkey_file: String,
-    /// The page origin the browser reports for the dashboard
-    /// (`https://host[:port]`). Empty: taken from `NUCLEUS_PUBLIC_URL`.
-    pub passkey_origin: String,
-    /// The WebAuthn relying-party id (the origin's host or a parent domain
-    /// of it). Empty: the origin's host.
-    pub passkey_rp_id: String,
-    /// The dashboard's READ level (ruled 2026-11-20): a device that
-    /// completed an unlock reads the private and operational routes for
-    /// this many days (`operator_auth::device`); acting still needs the short
-    /// unlock.
-    pub device_days: u32,
-}
-
-impl Default for OperatorAuthConfig {
-    fn default() -> Self {
-        Self {
-            reads: DashboardReads::Open,
-            confirmation: "none".into(),
-            unlock_minutes: 15,
-            totp_secret_file: "~/.config/nucleus/operator-totp".into(),
-            secure_cookie: false,
-            passkey_file: "~/.config/nucleus/operator-passkeys".into(),
-            passkey_origin: String::new(),
-            passkey_rp_id: String::new(),
-            device_days: 30,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PortsConfig {
     pub nucleus_dashboard: u16,
@@ -998,8 +906,6 @@ struct TomlConfig {
     #[serde(default)]
     tasks: TasksConfig,
     #[serde(default)]
-    operator_auth: OperatorAuthConfig,
-    #[serde(default)]
     agents: AgentsConfig,
     #[serde(default)]
     home: crate::home::HomeConfig,
@@ -1017,7 +923,7 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 17] = [
+    static REMOVED_SECTIONS: [(&str, Once); 18] = [
         ("discord", Once::new()),
         ("approvals", Once::new()),
         ("sandbox", Once::new()),
@@ -1040,13 +946,15 @@ fn warn_retired_settings(text: &str) {
         // ADR-052 eighth round: the Blocked list and its daily message; the
         // warning also covers its [needs_you.texts] subtable.
         ("needs_you", Once::new()),
+        // ADR-052 ninth round: the dashboard's operator unlock (code,
+        // passkeys, device cookie and read mode).
+        ("operator_auth", Once::new()),
     ];
     for (section, warn) in &REMOVED_SECTIONS {
         if value.get(*section).is_some() {
             warn.call_once(|| warn_line(format_args!("warning: ignoring the removed [{section}] section in nucleus.toml")));
         }
     }
-    warn_removed_dashboard_auth(value.get("approvals"));
     if value.get("agents").and_then(toml::Value::as_table).is_some_and(|agents| {
         [
             "knowledge_max_chars", "size_review_percent", "auto_apply_operator_session_knowledge",
@@ -1182,7 +1090,6 @@ impl Settings {
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
         backup.hdd_uuid = env_optional("NUCLEUS_BACKUP_HDD_UUID");
 
-        let operator_auth = toml.operator_auth;
         Ok(Settings {
             identity,
             public_urls,
@@ -1198,7 +1105,6 @@ impl Settings {
             vault_check: toml.vault_check,
             backup,
             tasks: toml.tasks,
-            operator_auth,
             agents: toml.agents,
             home: toml.home,
             dashboard: toml.dashboard,
@@ -1788,6 +1694,22 @@ mod legacy_settings_tests {
         let cfg: TomlConfig = toml::from_str(&text).unwrap();
         assert!(!cfg.claude.binary.is_empty());
         warn_retired_settings(&text);
+    }
+
+    /// ADR-052 ninth round: an existing file with a full old
+    /// `[operator_auth]` table (the device read mode included) still loads.
+    #[test]
+    fn a_removed_operator_auth_table_still_loads() {
+        let text = format!(
+            "{EXAMPLE}\n[operator_auth]\nreads = \"device\"\nconfirmation = \"totp,passkey\"\nunlock_minutes = 15\n\
+             totp_secret_file = \"~/.config/nucleus/operator-totp\"\nsecure_cookie = true\n\
+             passkey_file = \"~/.config/nucleus/operator-passkeys\"\npasskey_origin = \"https://dash.example.test\"\n\
+             passkey_rp_id = \"dash.example.test\"\ndevice_days = 30\n"
+        );
+        let cfg: TomlConfig = toml::from_str(&text).unwrap();
+        assert!(!cfg.claude.binary.is_empty());
+        warn_retired_settings(&text);
+        assert!(!EXAMPLE.contains("[operator_auth]"));
     }
 
 }
