@@ -27,10 +27,10 @@ Services (run by launchd):
   vault-check           weekly structural check of the Obsidian vault
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
   dashboard             web dashboard + API
-  vault-sync <sub>      regenerate credential exclusions (stignore)
+  vault-sync stignore   write the credential-exclusion block into the vault's .stignore
   deploy <sub>          job templates from tools/jobs.toml (units)
-  instance check        outward actions of this instance; refuses a wrong test instance (ADR-049)
-  models show           the table of models per level and the latest choice per level (ADR-049)
+  instance check        outward actions of this instance; refuses a wrong test instance
+  models show           the table of models per level and the latest choice per level
 
 Operator tools:
   vault-search          FTS5 search over the Obsidian vault
@@ -41,7 +41,7 @@ Operator tools:
   needs-me <sub>        actions that need the operator (list|add|edit|…)
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
-  sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
+  sandbox doctor        whether the command sandbox can be set up on this machine
 
 Install (tools/build.sh):
   stores <sub>          the workspace databases (migrate|pending|copy)
