@@ -1,26 +1,22 @@
 import { RefreshCw } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import HealthTile from "@/components/dashboard/HealthTile";
-import GlancesTile from "@/components/dashboard/GlancesTile";
 import DockerTile from "@/components/dashboard/DockerTile";
 import TunnelTile from "@/components/dashboard/TunnelTile";
 import { usePolling } from "@/lib/hooks";
 import {
   getDashboardHealth,
-  getDashboardGlances,
   getDashboardDocker,
   getDashboardTunnel,
 } from "@/lib/api";
 
 export default function StatusPage() {
   const health = usePolling(getDashboardHealth, 30_000);
-  const glances = usePolling(getDashboardGlances, 30_000);
   const docker = usePolling(getDashboardDocker, 15_000);
   const tunnel = usePolling(getDashboardTunnel, 30_000);
 
   const refresh = () => {
     health.refetch();
-    glances.refetch();
     docker.refetch();
     tunnel.refetch();
   };
@@ -42,9 +38,6 @@ export default function StatusPage() {
         <HealthTile data={health.data} />
         <DockerTile data={docker.data} />
         <TunnelTile data={tunnel.data} />
-        <div className="md:col-span-2 xl:col-span-3">
-          <GlancesTile data={glances.data} />
-        </div>
       </div>
     </PageShell>
   );

@@ -1,5 +1,5 @@
-//! Dashboard widgets for the `/status` page. Glance-and-route hub: small
-//! health overview + activity glances + docker + tunnel probe.
+//! Dashboard widgets for the `/status` page: small health overview +
+//! docker + tunnel probe.
 //!
 //! It has no agents-health surface (the `/agents` page was removed,
 //! ADR-052). This hub reads only paths, files and tmux.
@@ -32,7 +32,6 @@ pub fn router(state: Arc<DashboardState>) -> Router {
     use crate::route_policy::{Method::Get, Routes};
     Routes::new(PREFIX)
         .read(Get, "/health", health)
-        .read(Get, "/glances", glances)
         .read(Get, "/docker", docker)
         .read(Get, "/tunnel", tunnel)
         .finish()
@@ -116,19 +115,6 @@ async fn check_tmux() -> HealthCheck {
             detail: format!("spawn tmux: {}", e),
         },
     }
-}
-
-// ─── glances ────────────────────────────────────────────────────────────────
-
-/// The activity glances. The one glance it had, the latest diary entry,
-/// was removed with the diary page (ADR-052, ninth round); the route stays
-/// and answers an empty object.
-#[derive(Serialize, ts_rs::TS)]
-#[ts(export)]
-struct Glances {}
-
-async fn glances() -> Json<Glances> {
-    Json(Glances {})
 }
 
 // ─── docker ─────────────────────────────────────────────────────────────────

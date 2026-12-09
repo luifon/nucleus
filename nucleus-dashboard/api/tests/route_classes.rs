@@ -179,8 +179,9 @@ async fn every_route_answers_by_its_class() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
         assert!(body.contains("no such API route"), "{method} {path}: {body}");
     }
-    // So do the removed diary API routes (ADR-052, ninth round).
-    for path in ["/diary/api/agents", "/diary/api/recent", "/diary/api/entry?path=x.md"] {
+    // So do the removed diary API routes (ADR-052, ninth round) and the
+    // status page's glances (tenth round).
+    for path in ["/diary/api/agents", "/diary/api/recent", "/diary/api/entry?path=x.md", "/api/dashboard/glances"] {
         let (status, body) = send(&app, "GET", path, "same-origin").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
         assert!(body.contains("no such API route"), "{path}: {body}");
@@ -192,9 +193,6 @@ async fn every_route_answers_by_its_class() {
     for page in ["/operator", "/diary"] {
         assert_eq!(send(&app, "GET", page, "same-origin").await, unknown, "{page}");
     }
-    // The status page's glances still answer, with no diary glance.
-    assert_eq!(send(&app, "GET", "/api/dashboard/glances", "same-origin").await, (StatusCode::OK, "{}".to_string()));
-
     // The list (class read) gives a grant in the frame URL; the file route
     // serves that page with it, and only that page.
     let r = app

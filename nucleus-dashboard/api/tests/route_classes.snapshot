@@ -3,7 +3,6 @@ open GET /api/health
 open GET /assets/{file}
 open GET /{page}
 read GET /api/dashboard/docker
-read GET /api/dashboard/glances
 read GET /api/dashboard/health
 read GET /api/dashboard/tunnel
 read GET /api/home/attention
