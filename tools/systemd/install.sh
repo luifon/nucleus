@@ -41,6 +41,10 @@ SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 LOGINCTL="${LOGINCTL:-loginctl}"
 NUCLEUS_BIN="${NUCLEUS_BIN:-$WORKSPACE_ROOT/target/release/nucleus}"
 DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+# One spelling of the unit directory for every comparison and destination
+# path: repeated slashes (a trailing slash in XDG_CONFIG_HOME or HOME) are
+# collapsed into one. Symbolic links are not resolved.
+DEST="$(printf '%s\n' "$DEST" | tr -s /)"
 GENERATED_TAG="GENERATED from tools/jobs.toml"
 
 refuse_legacy_role() {

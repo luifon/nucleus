@@ -646,6 +646,43 @@ done
 assert_not_contains "$(logf systemctl)" "disable"
 assert_not_contains "$(logf systemctl)" "stop"
 
+test_case "systemd --remove-job with a trailing slash in XDG_CONFIG_HOME matches the stale own path"
+new_box
+mkdir -p "$H/$UNITS"
+# Both files absent; the manager reports each deleted file's own path, with
+# single slashes. The configured directory ends with a slash, so the unit
+# directory is spelled with a repeated slash until it is normalized.
+for kind in service timer; do
+  printf '%s\n' "$H/$UNITS/nucleus-needs-you-tick.$kind" > "$S/nucleus-needs-you-tick.$kind.FragmentPath"
+  printf '%s\n' inactive > "$S/nucleus-needs-you-tick.$kind.ActiveState"
+done
+for flag in --dry-run ""; do
+  EXTRA_ENV="XDG_CONFIG_HOME=$H/.config/" run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+  assert_eq "$RC" 0 "$OUT"
+  assert_eq "$(printf '%s\n' "$OUT" | grep -c '^already removed: nucleus-needs-you-tick$')" 1 "$OUT"
+  assert_not_contains "$OUT" "uses a different file"
+done
+assert_not_contains "$(logf systemctl)" "disable"
+assert_not_contains "$(logf systemctl)" "stop"
+
+test_case "systemd --remove-job with a trailing slash in XDG_CONFIG_HOME refuses an activating timer with its state"
+new_box
+mkdir -p "$H/$UNITS"
+# The same stale own paths, with the timer still activating.
+for kind in service timer; do
+  printf '%s\n' "$H/$UNITS/nucleus-needs-you-tick.$kind" > "$S/nucleus-needs-you-tick.$kind.FragmentPath"
+done
+printf '%s\n' inactive > "$S/nucleus-needs-you-tick.service.ActiveState"
+printf '%s\n' activating > "$S/nucleus-needs-you-tick.timer.ActiveState"
+for flag in --dry-run ""; do
+  EXTRA_ENV="XDG_CONFIG_HOME=$H/.config/" run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+  assert_eq "$RC" 2 "$OUT"
+  assert_eq "$(printf '%s\n' "$OUT" | grep -c "^error: unit nucleus-needs-you-tick.timer is still activating but has no unit file; stop it by hand; nothing changed$")" 1 "$OUT"
+  assert_not_contains "$OUT" "already removed"
+done
+assert_not_contains "$(logf systemctl)" "disable"
+assert_not_contains "$(logf systemctl)" "stop"
+
 for installer in launchd systemd; do
   test_case "$installer accepts one exact job list and rejects a partial name"
   new_box
