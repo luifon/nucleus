@@ -292,6 +292,13 @@ for service in $JOBS $ADOPT_JOBS; do
 done
 for service in $REMOVE_JOBS; do
   dest="$DEST/${PREFIX}.${service}.plist"
+  # No plist and no loaded job (a repeated cleanup, or a machine that never
+  # had the job): nothing to remove. A job still loaded without its plist
+  # is refused below.
+  if [ ! -e "$dest" ] && [ ! -L "$dest" ] && job_unloaded "$DOMAIN/${PREFIX}.${service}"; then
+    echo "already removed: ${PREFIX}.${service}"
+    continue
+  fi
   owned_job_file "$dest" || job_selection_error "cannot remove unowned or missing job: $dest"
   check_loaded_job "$DOMAIN/${PREFIX}.${service}" "$dest"
 done

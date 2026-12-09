@@ -151,8 +151,14 @@ done
 for job in $REMOVE_JOBS; do
   service="$DEST/$UNIT_PREFIX-$job.service"
   timer="$DEST/$UNIT_PREFIX-$job.timer"
-  if ! owned_job_file "$service" && ! owned_job_file "$timer"; then
-    job_selection_error "cannot remove unowned or missing job: $job"
+  # Both files absent (a repeated cleanup, or a machine that never had the
+  # job): nothing to remove, unless the manager still has a unit of that
+  # name loaded from another file.
+  if ! { [ -e "$service" ] || [ -L "$service" ] || [ -e "$timer" ] || [ -L "$timer" ]; }; then
+    check_unit_fragment "$service"
+    check_unit_fragment "$timer"
+    echo "already removed: $UNIT_PREFIX-$job"
+    continue
   fi
   for path in "$service" "$timer"; do
     [ -e "$path" ] || [ -L "$path" ] || continue

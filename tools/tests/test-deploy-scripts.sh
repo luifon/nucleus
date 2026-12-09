@@ -507,6 +507,23 @@ run tools/launchd/install.sh --remove-job custom-one
 assert_eq "$RC" 0 "$OUT"
 [ ! -e "$agents/dev.nucleus.custom-one.plist" ] || fail_test "explicit removal failed"
 
+test_case "launchd --remove-job of a job already removed succeeds; an unowned plist is still refused"
+new_box
+agents="$H/Library/LaunchAgents"
+mkdir -p "$agents"
+for flag in --dry-run ""; do
+  run tools/launchd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+  assert_eq "$RC" 0 "$OUT"
+  assert_eq "$(printf '%s\n' "$OUT" | grep -c '^already removed: dev.nucleus.needs-you-tick$')" 1 "$OUT"
+  assert_not_contains "$(logf launchctl)" "bootout"
+done
+echo '<plist/>' > "$agents/dev.nucleus.needs-you-tick.plist"
+run tools/launchd/install.sh --remove-job needs-you-tick
+assert_eq "$RC" 2 "$OUT"
+assert_contains "$OUT" "cannot remove unowned or missing job: $agents/dev.nucleus.needs-you-tick.plist"
+assert_not_contains "$OUT" "already removed"
+assert_eq "$(cat "$agents/dev.nucleus.needs-you-tick.plist")" "<plist/>"
+
 test_case "systemd keeps unowned units and selects only enabled job families"
 new_box
 printf '[swarm]\nenabled = false\n[nodes]\nenabled = false\n' > "$R/nucleus.toml"
@@ -524,6 +541,30 @@ run tools/systemd/install.sh
 assert_eq "$RC" 0 "$OUT"
 [ -f "$H/$UNITS/nucleus-custom.service" ] || fail_test "custom unit was removed"
 [ ! -f "$H/$UNITS/nucleus-retired.service" ] || fail_test "owned retired unit was kept"
+
+test_case "systemd --remove-job of a job already removed succeeds; an unowned unit is still refused"
+new_box
+mkdir -p "$H/$UNITS"
+for flag in --dry-run ""; do
+  run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+  assert_eq "$RC" 0 "$OUT"
+  assert_eq "$(printf '%s\n' "$OUT" | grep -c '^already removed: nucleus-needs-you-tick$')" 1 "$OUT"
+  assert_not_contains "$(logf systemctl)" "disable"
+done
+# The manager still has the unit loaded from another file: not removed.
+printf '%s\n' /elsewhere/nucleus-needs-you-tick.timer > "$S/nucleus-needs-you-tick.timer.FragmentPath"
+run tools/systemd/install.sh --dry-run --remove-job needs-you-tick
+assert_eq "$RC" 2 "$OUT"
+assert_not_contains "$OUT" "already removed"
+rm -f "$S/nucleus-needs-you-tick.timer.FragmentPath"
+# A unit an older installer wrote without the marker is refused, with its path.
+printf '[Unit]\n' > "$H/$UNITS/nucleus-needs-you-tick.timer"
+run tools/systemd/install.sh --remove-job needs-you-tick
+assert_eq "$RC" 2 "$OUT"
+assert_contains "$OUT" "cannot remove unowned unit: $H/$UNITS/nucleus-needs-you-tick.timer"
+assert_not_contains "$OUT" "already removed"
+assert_eq "$(cat "$H/$UNITS/nucleus-needs-you-tick.timer")" "[Unit]"
+assert_not_contains "$(logf systemctl)" "disable"
 
 for installer in launchd systemd; do
   test_case "$installer accepts one exact job list and rejects a partial name"
