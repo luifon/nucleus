@@ -601,6 +601,26 @@ Trash. On Linux, preview with
 run it without `--dry-run`; it removes the job's timer and service under
 this instance's unit prefix.
 
+With a custom `NUCLEUS_LAUNCHD_PREFIX`, the installer reads the unit names
+from the checkout's `nucleus` binary and stops when there is none: build
+first (`cargo build --release -p nucleus`) or set `NUCLEUS_BIN` to the
+installed binary, then run the cleanup.
+
+If the installer refuses a unit as unowned (`cannot remove unowned unit:
+<path>`), an older installer wrote it without this instance's ownership
+marker. Check that the file at that path is a Nucleus job of this machine
+(for the default prefix `nucleus-services-check.timer` and
+`nucleus-services-check.service` in `~/.config/systemd/user/`), then stop
+and disable it by hand:
+
+```sh
+systemctl --user disable --now <unit>.timer <unit>.service
+```
+
+`<unit>` is the file name from the error line without `.timer` or
+`.service`. Then delete the two unit files and run
+`systemctl --user daemon-reload`.
+
 Remove the profile session-start hook: in the Claude Code settings file,
 delete only the `hooks.SessionStart` entries that run
 `nucleus-engineer-session-start.sh`.
@@ -699,7 +719,17 @@ were removed (ADR-052, sixth round).
   first, then without `--dry-run`; on Linux the same with
   `./tools/systemd/install.sh`, which removes the job's timer and service
   under this instance's unit prefix) and the `news-fetcher` job the same
-  way.
+  way. With a custom `NUCLEUS_LAUNCHD_PREFIX`, either installer reads the
+  names from the checkout's `nucleus` binary and stops when there is none:
+  build first (`cargo build --release -p nucleus`) or set `NUCLEUS_BIN` to
+  the installed binary, then run the cleanup. If the Linux installer
+  refuses a unit as unowned (an older installer wrote it without the
+  ownership marker; the path is in the error line), check that the file is
+  a Nucleus job of this machine, then run
+  `systemctl --user disable --now <unit>.timer <unit>.service` (`<unit>`
+  is the file name without `.timer` or `.service`, for example
+  `nucleus-generations-supervisor`), delete the two unit files and run
+  `systemctl --user daemon-reload`.
 - Install with the new `./tools/build.sh` (`--dry-run` first shows the
   databases it copies, the jobs it restarts and the generations files it
   no longer uses). It refuses only while a generations restore or
@@ -758,7 +788,16 @@ start problems are now reported once, when they happen.
   run it without `--dry-run`: it disables and stops the job's timer and
   service under this instance's unit prefix (`nucleus-needs-you-tick` for
   the default prefix), deletes both unit files and reloads the user
-  manager.
+  manager. With a custom `NUCLEUS_LAUNCHD_PREFIX`, either installer reads
+  the names from the checkout's `nucleus` binary and stops when there is
+  none: build first (`cargo build --release -p nucleus`) or set
+  `NUCLEUS_BIN` to the installed binary, then run the cleanup. If the
+  Linux installer refuses a unit as unowned (an older installer wrote it
+  without the ownership marker; the path is in the error line), check that
+  the file is a Nucleus job of this machine, then run
+  `systemctl --user disable --now <unit>.timer <unit>.service` (for the
+  default prefix `<unit>` is `nucleus-needs-you-tick`), delete the two
+  unit files and run `systemctl --user daemon-reload`.
 - In `nucleus.toml`, delete `[needs_you]` and `[needs_you.texts]`; the
   section loads with one warning until it is removed.
 - `nucleus needs-you` is gone; a script of yours that runs it must drop

@@ -241,8 +241,13 @@ failed or overdue off-site copy is listed in the "what needs you" view),
 [[ADR-047]] (the control plane moves to the homelab).
 
 2026-12-09: the "what needs you" view named above was removed in ADR-052's
-eighth round; a failed or overdue off-site copy now reaches the operator
-once, through its WhatsApp alert. See the note under decision 7 below.
+eighth round. A failed or overdue off-site copy now reaches the operator
+once, as an alert on each channel in `[backup] alert_channels`
+(`whatsapp-dm`, the default, and `ntfy`); with `[backup] notify = false`
+no alert is sent. Either way the open item is recorded in
+`memory/backup_offsite.db`, and `nucleus backup offsite report` prints it.
+The WhatsApp alert in the note under decision 7 below is the default
+channel.
 
 ### Context
 
