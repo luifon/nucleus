@@ -153,10 +153,20 @@ for job in $REMOVE_JOBS; do
   timer="$DEST/$UNIT_PREFIX-$job.timer"
   # Both files absent (a repeated cleanup, or a machine that never had the
   # job): nothing to remove, unless the manager still has a unit of that
-  # name loaded from another file.
+  # name loaded from another file, or still running after its file was
+  # deleted. Such a unit is not stopped: without a file its owner cannot
+  # be checked.
   if ! { [ -e "$service" ] || [ -L "$service" ] || [ -e "$timer" ] || [ -L "$timer" ]; }; then
     check_unit_fragment "$service"
     check_unit_fragment "$timer"
+    for unit in "${service##*/}" "${timer##*/}"; do
+      active="$("$SYSTEMCTL" --user show "$unit" -p ActiveState --value)" ||
+        job_selection_error "could not inspect the unit $unit"
+      case "$active" in
+        ""|inactive|failed) ;;
+        *) job_selection_error "unit $unit is still $active but has no unit file; stop it by hand" ;;
+      esac
+    done
     echo "already removed: $UNIT_PREFIX-$job"
     continue
   fi

@@ -545,6 +545,11 @@ assert_eq "$RC" 0 "$OUT"
 test_case "systemd --remove-job of a job already removed succeeds; an unowned unit is still refused"
 new_box
 mkdir -p "$H/$UNITS"
+# The fake manager answers active by default; a unit without a file is not
+# running here.
+for kind in service timer; do
+  printf '%s\n' inactive > "$S/nucleus-needs-you-tick.$kind.ActiveState"
+done
 for flag in --dry-run ""; do
   run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
   assert_eq "$RC" 0 "$OUT"
@@ -564,6 +569,44 @@ assert_eq "$RC" 2 "$OUT"
 assert_contains "$OUT" "cannot remove unowned unit: $H/$UNITS/nucleus-needs-you-tick.timer"
 assert_not_contains "$OUT" "already removed"
 assert_eq "$(cat "$H/$UNITS/nucleus-needs-you-tick.timer")" "[Unit]"
+assert_not_contains "$(logf systemctl)" "disable"
+
+test_case "systemd --remove-job refuses a unit that still runs without its file"
+new_box
+mkdir -p "$H/$UNITS"
+# The files were deleted and the manager reloaded: the unit is not-found,
+# with no fragment, but still runs. It is neither stopped nor reported as
+# removed.
+for kind in service timer; do
+  printf '%s\n' not-found > "$S/nucleus-needs-you-tick.$kind.LoadState"
+  printf '\n' > "$S/nucleus-needs-you-tick.$kind.FragmentPath"
+  printf '%s\n' inactive > "$S/nucleus-needs-you-tick.$kind.ActiveState"
+done
+for kind in service timer; do
+  for state in active deactivating; do
+    printf '%s\n' "$state" > "$S/nucleus-needs-you-tick.$kind.ActiveState"
+    for flag in --dry-run ""; do
+      run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+      assert_eq "$RC" 2 "$OUT"
+      assert_eq "$(printf '%s\n' "$OUT" | grep -c "^error: unit nucleus-needs-you-tick.$kind is still $state but has no unit file; stop it by hand; nothing changed$")" 1 "$OUT"
+      assert_not_contains "$OUT" "already removed"
+    done
+  done
+  printf '%s\n' inactive > "$S/nucleus-needs-you-tick.$kind.ActiveState"
+done
+assert_not_contains "$(logf systemctl)" "disable"
+assert_not_contains "$(logf systemctl)" "stop"
+# Inactive, failed or no state at all: already removed.
+for state in inactive failed ""; do
+  for kind in service timer; do
+    printf '%s\n' "$state" > "$S/nucleus-needs-you-tick.$kind.ActiveState"
+  done
+  for flag in --dry-run ""; do
+    run tools/systemd/install.sh ${flag:+"$flag"} --remove-job needs-you-tick
+    assert_eq "$RC" 0 "$OUT"
+    assert_eq "$(printf '%s\n' "$OUT" | grep -c '^already removed: nucleus-needs-you-tick$')" 1 "$OUT"
+  done
+done
 assert_not_contains "$(logf systemctl)" "disable"
 
 for installer in launchd systemd; do
