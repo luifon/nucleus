@@ -7,11 +7,11 @@
 //! record, keyed by (configuration folder, cause, folder), in
 //! `memory/start-problems.json` of the instance. The first failure records
 //! it ([`Observed::first`]: the caller sends its one notice); later ones
-//! only count. The needs-you list shows one line per record
-//! (`needs_you::sources::StartProblems`). The next start in that
-//! configuration folder that passes the start screens for the same folder
-//! (or any folder, for a login cause) clears it: observed behaviour, not a
-//! read of Claude Code's own files.
+//! only count, and nothing repeats the notice (the Blocked list that showed
+//! the records was removed in ADR-052's eighth round). The next start in
+//! that configuration folder that passes the start screens for the same
+//! folder (or any folder, for a login cause) clears it: observed behaviour,
+//! not a read of Claude Code's own files.
 
 use super::StartError;
 use anyhow::Result;
@@ -31,19 +31,6 @@ pub fn standing(e: &StartError) -> bool {
             | StartError::FolderTrustNotAllowed
             | StartError::TrustFolderMismatch
     )
-}
-
-/// The standing start error named `name` (a record's `cause`).
-pub fn cause_of(name: &str) -> Option<StartError> {
-    [
-        StartError::NotLoggedIn,
-        StartError::LoginPicker,
-        StartError::AddedFolderConfirmation,
-        StartError::FolderTrustNotAllowed,
-        StartError::TrustFolderMismatch,
-    ]
-    .into_iter()
-    .find(|e| e.name() == name)
 }
 
 /// True when `e`'s chain holds a standing start error.

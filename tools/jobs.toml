@@ -62,16 +62,6 @@ throttle = 15
 log = "nucleus-dashboard.log"
 
 [[job]]
-name = "needs-you-tick"
-description = "Nucleus Blocked list tick (ADR-046)"
-command = ["{bin}", "needs-you", "tick"]
-notes = """
-Every minute: the daily Blocked message when [needs_you] time is due. No
-claude session. Replaced the reminders tick, which ran this step (ADR-052)."""
-interval = 60
-log = "needs-you.log"
-
-[[job]]
 name = "distiller"
 description = "Nucleus daily diary distillation"
 notes = """

@@ -2,7 +2,7 @@
 //!
 //! The WhatsApp bot filters every outbound row itself
 //! (`messaging/whatsapp/src/secret_filter.ts`). Text that Rust sends
-//! directly — the daily "what needs you" message — passes through this module
+//! directly — an ntfy push, for example — passes through this module
 //! first. It applies the credential part of the same rules: `.env` values
 //! whose key names a credential, and credential-shaped tokens. Both
 //! implementations run the vectors in `core/testdata/credential_vectors.json`.

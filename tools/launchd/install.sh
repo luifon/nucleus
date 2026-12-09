@@ -24,7 +24,7 @@
 # Usage:
 #   ./tools/launchd/install.sh                   # install all (+ prune orphans, newsyslog, caddy)
 #   ./tools/launchd/install.sh --dry-run         # print what a full install would do
-#   ./tools/launchd/install.sh --jobs whatsapp,needs-you-tick # exact job names
+#   ./tools/launchd/install.sh --jobs whatsapp,vault-check # exact job names
 #   ./tools/launchd/install.sh --remove-job old-job # explicitly remove one job
 #   ./tools/launchd/install.sh caddy             # just the caddy perimeter daemon
 #   ./tools/launchd/install.sh newsyslog         # just the log-rotation config

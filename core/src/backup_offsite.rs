@@ -1,6 +1,7 @@
 //! The off-site copy of the backups (ADR-039 amendment, 2026-11-11): the
 //! status file the homelab job writes and the workspace store that turns it
-//! into "what needs you" items (ADR-046) and WhatsApp alerts.
+//! into open items (`nucleus backup offsite report` prints them) and WhatsApp
+//! alerts.
 //!
 //! The copy itself (`nucleus backup offsite run`, the `backup` crate) runs on
 //! the homelab as root or a dedicated OS user, not as the workspace user, so
@@ -14,12 +15,14 @@
 //! - `offsite_runs`: every run seen, once;
 //! - `offsite_items`: at most one open row per [`Problem`] (a failed run, a
 //!   size near the limit, no run for longer than the overdue window); the
-//!   row id is the item's number in the ADR-046 view ([`open_items`]).
+//!   row id is the item's number ([`open_items`]). Until ADR-052's eighth
+//!   round the Blocked list (ADR-046) showed these rows; now the alerts and
+//!   `nucleus backup offsite report` are what the operator sees.
 //!
 //! [`observe`] returns the WhatsApp alerts to queue, each with a source key
 //! that makes it go out once (one per failed run, one per warning or
 //! overdue period, one recovery note after a failure). Every word of an
-//! alert and of a line is code; only counts, sizes and times come from the
+//! alert is code; only counts, sizes and times come from the
 //! status file.
 
 use anyhow::{Context, Result};

@@ -277,7 +277,7 @@ printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/systemd/install.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "workspace: $R;"
-assert_contains "$(cat "$H/$UNITS/nucleus-needs-you-tick.service")" "WorkingDirectory=$R"
+assert_contains "$(cat "$H/$UNITS/nucleus-vault-check.service")" "WorkingDirectory=$R"
 assert_contains "$(cat "$H/$UNITS/nucleus-distiller.service")" "ExecStart=$R/target/release/nucleus distiller"
 assert_contains "$(cat "$H/$UNITS/nucleus-whatsapp.service")" "Environment=NUCLEUS_WORKSPACE_ROOT=$R"
 # Only PATH and the claude binary live under the home.
@@ -301,7 +301,7 @@ printf '' > "$R/.env"
 bus="$BOX/run-user/$(id -u)"; mkdir -p "$bus"; : > "$bus/bus"
 FAKE_BUS_DIR="$bus" run tools/systemd/install.sh
 assert_eq "$RC" 0
-assert_contains "$(logf systemctl)" "--user enable nucleus-needs-you-tick.timer"
+assert_contains "$(logf systemctl)" "--user enable nucleus-vault-check.timer"
 FAKE_BUS_DIR="$bus" run tools/systemd/check.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "PASS  nucleus-whatsapp — running"
@@ -344,19 +344,19 @@ run tools/systemd/install.sh
 run tools/systemd/check.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "PASS  nucleus-whatsapp — running"
-assert_contains "$OUT" "PASS  nucleus-needs-you-tick — timer active"
+assert_contains "$OUT" "PASS  nucleus-vault-check — timer active"
 run tools/systemd/check.sh --alert
 assert_eq "$RC" 1
 assert_eq "$OUT" ""
 
-test_case "systemd check: a stopped bot and a failed tick fail; --alert fires with the evidence"
+test_case "systemd check: a stopped bot and a failed timer job fail; --alert fires with the evidence"
 echo failed > "$S/nucleus-whatsapp.service.ActiveState"
-echo exit-code > "$S/nucleus-needs-you-tick.service.Result"
+echo exit-code > "$S/nucleus-vault-check.service.Result"
 echo inactive > "$S/caddy.service.ActiveState"
 run tools/systemd/check.sh --since 123
 assert_eq "$RC" 1
 assert_contains "$OUT" "FAIL  nucleus-whatsapp — failed"
-assert_contains "$OUT" "FAIL  nucleus-needs-you-tick — last run failed"
+assert_contains "$OUT" "FAIL  nucleus-vault-check — last run failed"
 assert_contains "$OUT" "FAIL  caddy.service — inactive"
 run tools/systemd/check.sh --alert
 assert_eq "$RC" 0
@@ -370,10 +370,10 @@ printf '[swarm]\nenabled = true\n[nodes]\nenabled = true\n' > "$R/nucleus.toml"
 run tools/systemd/install.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "every job"
-for u in test-copy-whatsapp.service test-copy-needs-you-tick.timer test-copy-backup.timer; do
+for u in test-copy-whatsapp.service test-copy-vault-check.timer test-copy-backup.timer; do
   [ -f "$H/$UNITS/$u" ] || fail_test "$u missing"
 done
-assert_contains "$(logf systemctl)" "--user enable test-copy-needs-you-tick.timer"
+assert_contains "$(logf systemctl)" "--user enable test-copy-vault-check.timer"
 assert_contains "$(logf systemctl)" "--user restart test-copy-whatsapp.service"
 assert_not_contains "$(logf nucleus)" "deploy move live"
 
@@ -533,7 +533,7 @@ for installer in launchd systemd; do
   assert_eq "$RC" 0 "$OUT"
   assert_contains "$OUT" whatsapp
   assert_contains "$OUT" distiller
-  assert_not_contains "$OUT" needs-you-tick
+  assert_not_contains "$OUT" vault-check
   run "tools/$installer/install.sh" --dry-run --jobs whats,distiller
   assert_eq "$RC" 2 "$OUT"
   assert_contains "$OUT" "unknown job: whats"
@@ -576,20 +576,20 @@ test_case "launchd install from ~/Development/nucleus: the plists are the old __
 new_box
 mkdir -p "$H/Development"; mv "$R" "$H/Development/nucleus"; R="$H/Development/nucleus"
 printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
-run tools/launchd/install.sh needs-you-tick
+run tools/launchd/install.sh vault-check
 assert_eq "$RC" 0
-want="$(sed -e "s|__WORKSPACE_ROOT__|__USER_HOME__/Development/nucleus|g" "$R/tools/launchd/needs-you-tick.plist.example" \
+want="$(sed -e "s|__WORKSPACE_ROOT__|__USER_HOME__/Development/nucleus|g" "$R/tools/launchd/vault-check.plist.example" \
   | sed -e "s|__USER_HOME__|$H|g" -e "s|__LAUNCHD_PREFIX__|dev.nucleus|g" -e "s|__TZ__|Etc/UTC|g")"
-assert_eq "$(sed '/<!-- nucleus-instance: dev.nucleus -->/d' "$H/Library/LaunchAgents/dev.nucleus.needs-you-tick.plist")" "$want"
+assert_eq "$(sed '/<!-- nucleus-instance: dev.nucleus -->/d' "$H/Library/LaunchAgents/dev.nucleus.vault-check.plist")" "$want"
 
 test_case "launchd install from a checkout at another path"
 new_box
 mv "$R" "$BOX/srv-nucleus"; R="$BOX/srv-nucleus"
 printf '[nodes]\nenabled = true\n' > "$R/nucleus.toml"
-run tools/launchd/install.sh needs-you-tick
+run tools/launchd/install.sh vault-check
 assert_eq "$RC" 0
-assert_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.needs-you-tick.plist")" "<string>$R/memory/"
-assert_not_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.needs-you-tick.plist")" "Development/nucleus"
+assert_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-check.plist")" "<string>$R/memory/"
+assert_not_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-check.plist")" "Development/nucleus"
 
 test_case "launchd --dry-run keeps Caddy when site settings are missing (F19)"
 new_box
@@ -745,10 +745,10 @@ printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
 FAKE_LIVE=0 run tools/systemd/install.sh
 assert_eq "$RC" 0
 [ -f "$H/$UNITS/test-copy-whatsapp.service" ] || fail_test "test whatsapp unit missing"
-[ -f "$H/$UNITS/test-copy-needs-you-tick.timer" ] || fail_test "test needs-you timer missing"
+[ -f "$H/$UNITS/test-copy-vault-check.timer" ] || fail_test "test vault-check timer missing"
 assert_eq "$(cat "$H/$UNITS"/nucleus-*)" "$live_before"
 assert_not_contains "$(logf systemctl)" " nucleus-"
-assert_contains "$(logf systemctl)" "--user enable test-copy-needs-you-tick.timer"
+assert_contains "$(logf systemctl)" "--user enable test-copy-vault-check.timer"
 EXTRA_ENV="NUCLEUS_FAKE_OS=Linux"
 : > "$L/systemctl.log"
 FAKE_LIVE=0 run tools/restart-bots.sh

@@ -180,15 +180,15 @@ setup_sandbox
 seed_installed
 stub_check
 add_job nucleus-dashboard "" 1
-add_job needs-you-tick 60
+add_job vault-check 60
 add_job distiller "" 1 /elsewhere/checkout
 run_script "$BUILD"
 assert_eq "$RC" 0
 assert_contains "$(log_of launchctl)" "kickstart -k gui/$(id -u)/dev.nucleus.nucleus-dashboard"
-assert_not_contains "$(log_of launchctl)" "kickstart -k gui/$(id -u)/dev.nucleus.needs-you-tick"
+assert_not_contains "$(log_of launchctl)" "kickstart -k gui/$(id -u)/dev.nucleus.vault-check"
 assert_not_contains "$(log_of launchctl)" "dev.nucleus.distiller"
 assert_contains "$OUT" "restarted dev.nucleus.nucleus-dashboard"
-assert_matches "$(log_of check)" "^check.sh --since [0-9]+ --repair --start --jobs (needs-you-tick,nucleus-dashboard|nucleus-dashboard,needs-you-tick)$"
+assert_matches "$(log_of check)" "^check.sh --since [0-9]+ --repair --start --jobs (vault-check,nucleus-dashboard|nucleus-dashboard,vault-check)$"
 
 test_case "a job not loaded is not restarted"
 setup_sandbox
@@ -205,7 +205,7 @@ test_case "-p nucleus-core only builds: no install, no cleanup, no check"
 setup_sandbox
 seed_installed
 stub_check
-add_job needs-you-tick 60
+add_job vault-check 60
 cp "$REPO/target/release/nucleus" "$SANDBOX/before"
 run_script "$BUILD" -p nucleus-core
 assert_eq "$RC" 0
@@ -232,7 +232,7 @@ assert_eq "$(log_of cargo)" ""
 test_case "--no-job-check does not run check.sh"
 setup_sandbox
 stub_check
-add_job needs-you-tick 60
+add_job vault-check 60
 run_script "$BUILD" --no-job-check
 assert_eq "$RC" 0
 assert_eq "$(log_of check)" ""
@@ -241,11 +241,11 @@ assert_not_contains "$(log_of cargo)" "--no-job-check"
 test_case "without --no-job-check, check.sh runs with --since, --repair, --start and this checkout's jobs"
 setup_sandbox
 stub_check
-add_job needs-you-tick 60
+add_job vault-check 60
 start="$(date +%s)"
 run_script "$BUILD" --features x
 assert_eq "$RC" 0
-assert_matches "$(log_of check)" "^check.sh --since [0-9]+ --repair --start --jobs needs-you-tick$"
+assert_matches "$(log_of check)" "^check.sh --since [0-9]+ --repair --start --jobs vault-check$"
 since="$(log_of check | awk '{print $3}')"
 [ "$since" -ge "$start" ] || fail_test "--since $since is before the build started ($start)"
 assert_contains "$(log_of cargo)" "--features x"
@@ -253,7 +253,7 @@ assert_contains "$(log_of cargo)" "--features x"
 test_case "no job installed from this checkout: job check skipped"
 setup_sandbox
 stub_check
-add_job needs-you-tick 60 "" /elsewhere/checkout
+add_job vault-check 60 "" /elsewhere/checkout
 run_script "$BUILD"
 assert_eq "$RC" 0
 assert_contains "$OUT" "job check skipped: no job is installed from this checkout"
@@ -262,11 +262,11 @@ assert_eq "$(log_of check)" ""
 test_case "failing job check: exit non-zero, new binary stays installed, commands to go back printed"
 setup_sandbox
 seed_installed
-add_job needs-you-tick 60
-job_set needs-you-tick loaded ""
+add_job vault-check 60
+job_set vault-check loaded ""
 run_script "$BUILD"
 [ "$RC" -ne 0 ] || fail_test "exit code 0"
-assert_contains "$OUT" "FAIL  dev.nucleus.needs-you-tick — not loaded"
+assert_contains "$OUT" "FAIL  dev.nucleus.vault-check — not loaded"
 assert_contains "$OUT" "is installed, and a check after the install failed"
 assert_contains "$OUT" "To go back to the previous build (unknown)"
 assert_contains "$OUT" "the previous commit is not recorded"
@@ -276,10 +276,10 @@ assert_eq "$(release_entries)" "nucleus"
 
 test_case "passing job check with the real check.sh: exit 0"
 setup_sandbox
-add_job needs-you-tick 60
+add_job vault-check 60
 run_script "$BUILD"
 assert_eq "$RC" 0
-assert_contains "$OUT" "PASS  dev.nucleus.needs-you-tick — started, exited 0"
+assert_contains "$OUT" "PASS  dev.nucleus.vault-check — started, exited 0"
 
 test_case "old generations files: listed, not used; the previous commit comes from the installed generation"
 setup_sandbox
@@ -327,7 +327,7 @@ for d in 20260101-000000 20260102-000000 20260103-000000 20260104-000000 2026010
   mkdir "$REPO/memory/backups/pre-install-$d"
 done
 add_job nucleus-dashboard "" 1
-add_job needs-you-tick 60
+add_job vault-check 60
 mkdir -p "$REPO/generations"
 cp "$REPO/target/release/nucleus" "$SANDBOX/before"
 FAKE_SECURITY_NO_IDENTITY=1 FAKE_PENDING="memory/tasks.db 7 -> 8" run_script "$BUILD" --dry-run

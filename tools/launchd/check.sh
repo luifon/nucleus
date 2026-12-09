@@ -23,9 +23,9 @@
 #   --start        for each job whose installed plist has StartInterval <= 60,
 #                  wait for a running run to end, start the job with
 #                  `launchctl kickstart` (no -k) and check that it ran and
-#                  exited 0, or is still running at the timeout. The
-#                  needs-you tick sends the daily message only when it is
-#                  due, so an early run has no other effect.
+#                  exited 0, or is still running at the timeout. Since
+#                  ADR-052's eighth round no job in tools/jobs.toml has
+#                  so short an interval, so the step starts nothing.
 #
 # Without flags the script only reads state.
 #
@@ -38,7 +38,7 @@
 #
 # Usage:
 #   ./tools/launchd/check.sh
-#   ./tools/launchd/check.sh --jobs whatsapp,needs-you-tick
+#   ./tools/launchd/check.sh --jobs whatsapp,vault-check
 #   ./tools/launchd/check.sh --since "$(date -v-1H +%s)" --repair --start
 
 set -uo pipefail

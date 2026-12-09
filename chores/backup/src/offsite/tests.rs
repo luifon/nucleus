@@ -1250,11 +1250,11 @@ async fn the_report_turns_a_failed_status_into_an_item_and_one_alert() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].1.contains("the storage key file is missing"), "{}", rows[0].1);
 
-    // The ADR-046 view lists it.
-    let src = nucleus_core::needs_you::sources::OffsiteBackup { workspace_root: ws.clone() };
-    let list = nucleus_core::needs_you::collect(&[Box::new(src) as Box<dyn nucleus_core::needs_you::Source>]).await;
-    assert_eq!(list.lines.len(), 1);
-    assert_eq!(list.lines[0].kind, nucleus_core::needs_you::Kind::Backup);
+    // `nucleus backup offsite report` prints the open items from the store.
+    let items = nucleus_core::backup_offsite::open_items(&ws).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].problem, nucleus_core::backup_offsite::Problem::Failed { runs: 1 });
+    assert_eq!(items[0].since, "2026-11-11T04:00:00+00:00", "opened when the report saw it");
 
     // A good run: closed, one recovery note.
     let ok = Status { run_id: "2026-11-12T03:30:00+00:00".into(), failures: vec![], copied: 2, ..st };

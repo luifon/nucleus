@@ -103,8 +103,7 @@ claude_code_fallback = "claude-opus-4-8"
 # required. main_vendor: may serve lead and hard. max_sessions: sessions at a
 # time (0 = no limit beyond [tasks]). allow_default: an entry may leave out
 # `model` and start the account's default model, whatever it is; the model
-# that answers is recorded, and one outside `allowed` gives a needs-you line
-# once per model id. Without allow_default every entry names its model.
+# that answers is recorded. Without allow_default every entry names its model.
 # usage_guard: whether the usage guard ([usage.guard]) protects this
 # provider's weekly limit; unset = on for a claude-code provider (the
 # subscription your own sessions use), off for others. `true` is refused on a
@@ -135,21 +134,6 @@ max_sessions = 0
 # replacing the old hourly-metabolism + weekly-contemplation split. The real
 # schedule lives in tools/launchd/distiller.plist.example; this is documentary.
 cron = "0 4 * * *"
-
-[needs_you]
-# ADR-046: one WhatsApp message to the operator's DM listing what waits on him
-# (off-site backup problems, session start problems),
-# sent only on a day whose list is not empty. Code-owned lines only; split at
-# 1 500 characters. The dashboard page /needs-you also shows source read
-# problems, which are logged as warnings.
-daily = true
-time = "09:00"   # local time in NUCLEUS_TZ; a later tick the same day still sends it
-days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-
-# {count} = number of items.
-[needs_you.texts]
-header = "📋 Blocked ({count}):"
-continued = "📋 Blocked (continued):"
 
 [gmail]
 # Daily inbox metabolism (ADR-007). 5am local; cron evaluated in NUCLEUS_TZ.

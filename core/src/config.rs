@@ -26,7 +26,6 @@ pub struct Settings {
     pub tasks: TasksConfig,
     pub operator_auth: OperatorAuthConfig,
     pub agents: AgentsConfig,
-    pub needs_you: NeedsYouConfig,
     pub home: crate::home::HomeConfig,
     /// `[dashboard]`: the operator's local pages (ADR-053).
     pub dashboard: DashboardConfig,
@@ -350,81 +349,6 @@ fn default_vault_exclude() -> Vec<String> {
         "**/_attachments/**".to_string(),
         "**/assets/**".to_string(),
     ]
-}
-
-/// ADR-046 "Blocked": when the daily WhatsApp message is due. All
-/// defaulted, so a nucleus.toml without a `[needs_you]` table loads.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NeedsYouConfig {
-    /// Queue the daily message (only on a day whose list is not empty).
-    pub daily: bool,
-    /// Local time (`HH:MM`, in `NUCLEUS_TZ`) from which the day's message
-    /// is due. A tick after it (the machine was asleep) still sends it the
-    /// same day; a day that passed is not sent late.
-    pub time: String,
-    /// The days the message is sent: `mon` … `sun`.
-    pub days: Vec<String>,
-    /// The code-owned texts (`[needs_you.texts]`).
-    pub texts: NeedsYouTexts,
-}
-
-impl Default for NeedsYouConfig {
-    fn default() -> Self {
-        Self {
-            daily: true,
-            time: "09:00".into(),
-            days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].into_iter().map(String::from).collect(),
-            texts: NeedsYouTexts::default(),
-        }
-    }
-}
-
-/// Longest `[needs_you.texts]` line, in characters: the daily message's
-/// 1 500-character bound counts on it.
-pub const NEEDS_YOU_TEXT_MAX: usize = 200;
-
-impl NeedsYouConfig {
-    /// Refuse settings that would only fail at the daily tick: a `time`
-    /// that is not `HH:MM`, a day that is not `mon` … `sun`, no day while
-    /// `daily` is on, or a text over [`NEEDS_YOU_TEXT_MAX`] characters.
-    pub fn validate(&self) -> Result<()> {
-        crate::needs_you::daily::parse_time(&self.time)?;
-        crate::needs_you::daily::parse_days(&self.days)?;
-        if self.daily && self.days.is_empty() {
-            bail!("[needs_you] days is empty while daily = true: list the days (mon … sun) or set daily = false");
-        }
-        for (name, text) in
-            [("header", &self.texts.header), ("continued", &self.texts.continued)]
-        {
-            let n = text.chars().count();
-            if n > NEEDS_YOU_TEXT_MAX {
-                bail!("[needs_you.texts] {name} is {n} characters; at most {NEEDS_YOU_TEXT_MAX}");
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The daily message's own lines. `{count}` is the number of items; code
-/// fills only that. The item lines are code-written per item kind and are
-/// not configurable.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NeedsYouTexts {
-    /// The first message's first line.
-    pub header: String,
-    /// The first line of each further message of a split list.
-    pub continued: String,
-}
-
-impl Default for NeedsYouTexts {
-    fn default() -> Self {
-        Self {
-            header: "📋 Blocked ({count}):".into(),
-            continued: "📋 Blocked (continued):".into(),
-        }
-    }
 }
 
 /// ADR-035 weekly vault check. All defaulted, so a nucleus.toml without a
@@ -1085,8 +1009,6 @@ struct TomlConfig {
     #[serde(default)]
     agents: AgentsConfig,
     #[serde(default)]
-    needs_you: NeedsYouConfig,
-    #[serde(default)]
     home: crate::home::HomeConfig,
     #[serde(default)]
     dashboard: DashboardConfig,
@@ -1102,7 +1024,7 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 16] = [
+    static REMOVED_SECTIONS: [(&str, Once); 17] = [
         ("discord", Once::new()),
         ("approvals", Once::new()),
         ("sandbox", Once::new()),
@@ -1122,6 +1044,9 @@ fn warn_retired_settings(text: &str) {
         ("news", Once::new()),
         // ADR-052 sixth round: the session index and its maintenance.
         ("session_search", Once::new()),
+        // ADR-052 eighth round: the Blocked list and its daily message; the
+        // warning also covers its [needs_you.texts] subtable.
+        ("needs_you", Once::new()),
     ];
     for (section, warn) in &REMOVED_SECTIONS {
         if value.get(*section).is_some() {
@@ -1175,18 +1100,10 @@ impl Settings {
             warn_retired_settings(&text);
         }
 
-        let mut toml: TomlConfig = figment::Figment::new()
+        let toml: TomlConfig = figment::Figment::new()
             .merge(figment::providers::Toml::file("nucleus.toml"))
             .extract()
             .context("loading nucleus.toml")?;
-        let texts = &mut toml.needs_you.texts;
-        let default_texts = NeedsYouTexts::default();
-        if texts.header == "📋 What needs you ({count}):" {
-            texts.header = default_texts.header;
-        }
-        if texts.continued == "📋 What needs you (continued):" {
-            texts.continued = default_texts.continued;
-        }
         toml.home.validate()?;
 
         let identity = Identity {
@@ -1209,7 +1126,6 @@ impl Settings {
         let mut gmail = toml.gmail;
         gmail.account = std::env::var("NUCLEUS_GMAIL_ACCOUNT").unwrap_or_default();
 
-        toml.needs_you.validate().context("loading nucleus.toml")?;
         toml.models.validate().context("loading nucleus.toml")?;
         let mut backup = toml.backup;
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
@@ -1234,7 +1150,6 @@ impl Settings {
             tasks: toml.tasks,
             operator_auth,
             agents: toml.agents,
-            needs_you: toml.needs_you,
             home: toml.home,
             dashboard: toml.dashboard,
             ports: toml.ports,
@@ -1589,49 +1504,6 @@ mod vault_config_tests {
         assert!(!check.scheduled_apply);
     }
 }
-
-#[cfg(test)]
-mod needs_you_config_tests {
-    use super::*;
-
-    /// The documented example and the code defaults must not drift.
-    #[test]
-    fn example_needs_you_table_matches_defaults() {
-        let example: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
-        let cfg: NeedsYouConfig = example["needs_you"].clone().try_into().unwrap();
-        assert_eq!(cfg, NeedsYouConfig::default());
-        let empty: NeedsYouConfig = toml::from_str("").unwrap();
-        assert_eq!(empty, NeedsYouConfig::default());
-        assert_eq!(empty.time, "09:00");
-        assert_eq!(empty.days.len(), 7, "every day, weekends included");
-    }
-
-    /// Review L1: a bad `[needs_you]` refuses to load instead of failing at
-    /// every tick; L3: the configured texts are capped.
-    #[test]
-    fn invalid_needs_you_settings_are_refused_at_load() {
-        assert!(NeedsYouConfig::default().validate().is_ok());
-        let ok = NeedsYouConfig { time: "18:30".into(), days: vec!["Mon".into(), "friday".into()], ..Default::default() };
-        assert!(ok.validate().is_ok());
-        let off = NeedsYouConfig { daily: false, days: vec![], ..Default::default() };
-        assert!(off.validate().is_ok(), "no days is fine while the message is off");
-        let bad = |cfg: NeedsYouConfig, want: &str| {
-            let e = format!("{:#}", cfg.validate().unwrap_err());
-            assert!(e.contains(want), "{e}");
-        };
-        bad(NeedsYouConfig { time: "9am".into(), ..Default::default() }, "not HH:MM");
-        bad(NeedsYouConfig { days: vec!["weekdays".into()], ..Default::default() }, "is not a day");
-        bad(NeedsYouConfig { days: vec!["monkey".into()], ..Default::default() }, "is not a day");
-        bad(NeedsYouConfig { days: vec![], ..Default::default() }, "days is empty");
-        let mut long = NeedsYouConfig::default();
-        long.texts.header = "x".repeat(NEEDS_YOU_TEXT_MAX + 1);
-        bad(long, "header is 201 characters");
-        let mut long = NeedsYouConfig::default();
-        long.texts.continued = "y".repeat(NEEDS_YOU_TEXT_MAX + 1);
-        bad(long, "continued is 201");
-    }
-}
-
 #[cfg(test)]
 mod distiller_config_tests {
     use super::*;

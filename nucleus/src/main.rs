@@ -37,7 +37,6 @@ Operator tools:
   session-send          send a message into another agent session
   usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
-  needs-you <sub>       what waits on you (list|preview|tick)
   home <sub>           shared Home widget feeds (attention|calendar|study|vault)
   needs-me <sub>        actions that need the operator (list|add|edit|…)
   operator-auth <sub>   dashboard operator authentication
@@ -163,7 +162,6 @@ async fn run_main() -> Result<()> {
             no_args(&name, &sub, "serve the web dashboard and its API")?;
             nucleus_dashboard::run(sub).await
         }
-        "needs-you" => nucleus_core::cmd::needs_you::run(sub).await,
         "gmail-metabolism" => gmail::run(sub).await,
         "vault-search" => nucleus_core::cmd::vault_search::run(sub).await,
         "vault-check" => vault_check::run(sub).await,

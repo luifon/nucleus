@@ -123,8 +123,6 @@ if [ -x ./target/release/nucleus ]; then
   else
     FAIL "nucleus binary is not signed by the Nucleus identity — run ./tools/build.sh"
   fi
-  if ./target/release/nucleus needs-you list >/dev/null 2>&1; then PASS "needs-you list OK"
-  else FAIL "needs-you list errored (settings or a store unreadable?)"; fi
 else WARN "nucleus binary not built (run ./tools/build.sh)"; fi
 
 # --- whatsapp reconnect (no fresh QR) -----------------------------------

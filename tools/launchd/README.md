@@ -51,7 +51,6 @@ changes; orphan templates are pruned within the instance's own prefix.
 |-----|---------|
 | `whatsapp` | KeepAlive |
 | `nucleus-dashboard` | KeepAlive |
-| `needs-you-tick` | StartInterval 60 |
 | `distiller` | 04:00 |
 | `gmail-metabolism` | StartInterval 3600 |
 | `vault-check` | StartInterval 3600 (runs when `[vault_check] cron` is due) |
@@ -80,7 +79,7 @@ The checks run in this order:
 | `--repair` | For each job with LWCR flags and no running process, run `install.sh <service>` (bootout + bootstrap). A flagged job with a running process (every KeepAlive bot, or a periodic job during a run) is not booted out, because that stops the run; the fix command is printed instead. The installer selects the exact job name. |
 | (always) | Each job is loaded, and `launchctl print` shows no `LWCR` line. |
 | `--since <epoch>` | FAIL for each `nucleus*.ips` in `~/Library/Logs/DiagnosticReports` newer than the epoch that contains `CODESIGNING` or `Code Signature Invalid`. |
-| `--start` | For each job whose installed plist has `StartInterval` ≤ 60 (currently `needs-you-tick`): wait for a running run to end, `launchctl kickstart` the job (no `-k`), and poll `launchctl print`. PASS when `runs` increased and the run exited 0, or is still running at the timeout. FAIL when `runs` did not increase, kickstart failed, or the run ended with a non-zero exit code or a signal. A job still running at the timeout before the kickstart gets a WARN and is not started. An early needs-you tick sends the daily message only when it is due. |
+| `--start` | For each job whose installed plist has `StartInterval` ≤ 60 (since ADR-052's eighth round no job in `tools/jobs.toml`): wait for a running run to end, `launchctl kickstart` the job (no `-k`), and poll `launchctl print`. PASS when `runs` increased and the run exited 0, or is still running at the timeout. FAIL when `runs` did not increase, kickstart failed, or the run ended with a non-zero exit code or a signal. A job still running at the timeout before the kickstart gets a WARN and is not started. |
 
 `NUCLEUS_JOB_START_TIMEOUT` (default 20 s) and `NUCLEUS_JOB_POLL_INTERVAL`
 (default 2 s) change the wait for `--start`.

@@ -40,7 +40,6 @@ pub mod memory_files;
 pub mod memdir;
 pub mod migrate;
 pub mod models;
-pub mod needs_you;
 /// Structural source scans for the invariant tests (S3-08).
 #[cfg(any(test, feature = "test-soft"))]
 pub mod source_scan;

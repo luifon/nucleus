@@ -154,8 +154,7 @@ pub struct Provider {
     /// An entry of this provider may leave out `model` and start the
     /// account's default model (review C2-05): the operator's statement
     /// that whatever model that account defaults to is allowed. The model
-    /// that answered is recorded; one outside `allowed` gives a needs-you
-    /// line once per model id.
+    /// that answered is recorded.
     #[serde(default)]
     pub allow_default: bool,
     /// Sessions of this provider at a time; 0 = no limit beyond `[tasks]`.

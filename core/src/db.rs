@@ -20,8 +20,9 @@ pub async fn admit(path: &Path) -> Result<()> {
 /// (`crate::migrate::fence_file`).
 ///
 /// `busy_timeout`: several independent processes share files under
-/// `memory/` (the needs-you tick writes into whatsapp.db's outbound_queue while
-/// the TS bot drains it; the dashboard reads everyone's DBs). SQLite's
+/// `memory/` (the task, backup and vault-check jobs write into whatsapp.db's
+/// outbound_queue while the TS bot drains it; the dashboard reads everyone's
+/// DBs). SQLite's
 /// default is fail-fast on a held write lock — 5s of retry absorbs any
 /// realistic cross-process contention at this scale (ADR-020).
 pub async fn open(path: &Path) -> Result<SqlitePool> {

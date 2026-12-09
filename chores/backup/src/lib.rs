@@ -130,8 +130,9 @@ enum OffsiteCmd {
         #[arg(long, default_value = offsite::DEFAULT_CONFIG)]
         config: PathBuf,
     },
-    /// Read the status file and update the "what needs you" items and
-    /// alerts (the scheduled `backup run` does this on every wake).
+    /// Read the status file, update the open items and queue the
+    /// alerts, then print the open items (the scheduled `backup run` does
+    /// the update on every wake).
     Report,
     /// Print the status file.
     Status,

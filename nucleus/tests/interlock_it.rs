@@ -24,13 +24,13 @@ fn retired_settings_are_ignored_with_one_warning_each() {
         .replacen("[gmail]\n", "[gmail]\ncalendar_default_duration_min = 30\nclassifier_model = 'retired'\n", 1)
         .replacen("[vault_search]\n", "[vault_search]\ndashboard_reindex_fresh_secs = 30\n", 1);
     std::fs::write(ws.join("nucleus.toml"), format!(
-        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\ncodex_bin = 'codex'\n[skill_learner]\nnotify = true\n[reminders]\ndefault_channels = ['whatsapp-dm']\n[work]\n[\"intake\"]\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n[generations]\ncheck_window = '30m'\ndir = 'generations'\n[install]\nwait_timeout = '5m'\n[news]\nfetch_cron = '0 9 * * *'\nmin_score = 0.35\n[session_search]\nprune_apply = false\n"
+        "{example}\n[approvals]\nenabled = 'obsolete'\n[approvals.dashboard]\nreads = 'device'\n[sandbox]\nenabled = 'obsolete'\n[instance]\ntest = true\n[checked_output]\nenabled = true\n\n[[service]]\nname = 'retired'\n\n[[models.level]]\nname = 'retired'\n\n[agents]\nknowledge_max_chars = 12000\ncodex_bin = 'codex'\n[skill_learner]\nnotify = true\n[reminders]\ndefault_channels = ['whatsapp-dm']\n[work]\n[\"intake\"]\n[swarm]\nenabled = true\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n[generations]\ncheck_window = '30m'\ndir = 'generations'\n[install]\nwait_timeout = '5m'\n[news]\nfetch_cron = '0 9 * * *'\nmin_score = 0.35\n[session_search]\nprune_apply = false\n[needs_you]\ndaily = true\ntime = '09:00'\n[needs_you.texts]\nheader = 'Blocked:'\n"
     )).unwrap();
     std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
 
-    let (code, out) = run(&ws, &["needs-you", "list"]);
+    let (code, out) = run(&ws, &["models", "show"]);
     assert_eq!(code, 0, "{out}");
-    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner", "reminders", "generations", "install", "news", "session_search"] {
+    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner", "reminders", "generations", "install", "news", "session_search", "needs_you"] {
         let warning = format!("warning: ignoring the removed [{section}] section in nucleus.toml");
         assert_eq!(out.matches(&warning).count(), 1, "{out}");
     }
@@ -58,13 +58,13 @@ fn the_example_settings_load_without_warnings() {
     std::fs::create_dir_all(ws.join("memory")).unwrap();
     std::fs::write(ws.join("nucleus.toml"), include_str!("../../nucleus.toml.example")).unwrap();
     std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
-    let (code, out) = run(&ws, &["needs-you", "list"]);
+    let (code, out) = run(&ws, &["models", "show"]);
     assert_eq!(code, 0, "{out}");
     assert!(!out.contains("warning:"), "{out}");
     // The operator authentication settings under their current name.
     let with_auth = include_str!("../../nucleus.toml.example").replacen("[operator_auth]\n", "[operator_auth]\nreads = 'device'\n", 1);
     std::fs::write(ws.join("nucleus.toml"), with_auth).unwrap();
-    let (code, out) = run(&ws, &["needs-you", "list"]);
+    let (code, out) = run(&ws, &["models", "show"]);
     assert_eq!(code, 0, "{out}");
     assert!(!out.contains("warning:"), "{out}");
 }
@@ -79,6 +79,20 @@ fn the_generations_commands_are_removed() {
         let (code, out) = run(&ws, &[cmd, "--help"]);
         assert_ne!(code, 0, "{cmd}: {out}");
         assert!(out.contains(&format!("unknown command: {cmd}")), "{cmd}: {out}");
+    }
+    assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
+}
+
+/// ADR-052 eighth round: the Blocked list command is gone; the binary
+/// answers it as an unknown command and writes nothing.
+#[test]
+fn the_needs_you_command_is_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    for sub in ["list", "preview", "tick", "--help"] {
+        let (code, out) = run(&ws, &["needs-you", sub]);
+        assert_ne!(code, 0, "{sub}: {out}");
+        assert!(out.contains("unknown command: needs-you"), "{sub}: {out}");
     }
     assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
 }

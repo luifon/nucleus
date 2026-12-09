@@ -263,8 +263,7 @@ impl Verdict {
         !matches!(self, Verdict::Open { .. })
     }
 
-    /// The code-owned words the run page, the needs-you line and the
-    /// pipeline's log show.
+    /// The code-owned words the run page and the pipeline's log show.
     pub fn text(&self) -> String {
         match self {
             Verdict::PeriodUnclear { minutes } => format!(
