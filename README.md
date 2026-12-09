@@ -41,7 +41,7 @@ brain is your existing Claude subscription — no separate API billing.
               │
               │  ┌──────────────────────────────────────────────┐
               │  │  nucleus-core (Rust lib)                     │
-   whatsapp ──┘  │  - claude_session::{Session, SessionPool}    │
+   whatsapp ──┘  │  - claude_session::Session                   │
    (TS,          │       (tmux-hosted long-lived claude — only  │
    Baileys,      │        path to the brain)                    │
    whisper.cpp)  │  - memory (Tier 2 promote/read)              │
@@ -50,10 +50,10 @@ brain is your existing Claude subscription — no separate API billing.
 ```
 
 Every binary that needs Claude goes through `core::claude_session::Session`
-(one-shot) or `SessionPool` (per-chat persistent) — the single seam for
-permission mode, denylist, persona injection, the tmux window lifecycle, and
-transcript-tail parsing. The TS port lives at `messaging/whatsapp/src/claude_session.ts`
-and mirrors `Session`. WhatsApp chats run on a turn engine
+— the single seam for permission mode, denylist, persona injection, the tmux
+window lifecycle, and transcript-tail parsing. The TS port lives at
+`messaging/whatsapp/src/claude_session.ts`, mirrors `Session` and adds the
+`SessionPool` of the WhatsApp bot's per-chat sessions. WhatsApp chats run on a turn engine
 (`messaging/whatsapp/src/chat_engine.ts`, ADR-033) that follows each session's
 transcript and replies when the turn really ends; long work can run as a
 background task (`nucleus tasks`, ADR-033).

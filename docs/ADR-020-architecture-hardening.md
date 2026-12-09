@@ -1,6 +1,9 @@
 # ADR-020 — Architecture hardening pass
 
-**Status:** Accepted (2026-06-11) — Implemented (2026-06-11)
+**Status:** Accepted (2026-06-11) — Implemented (2026-06-11) — Amended
+2026-12-08 (ADR-052, seventh round): the Rust `SessionPool` (item 3) and
+`session_profile::interactive_pool` were removed with the dashboard chat,
+their only user. The WhatsApp bot's TypeScript `SessionPool` is unchanged.
 
 **Builds on / touches:**
 - [[ADR-006]] — reminders: the tick lock gains a heartbeat; the fire paths

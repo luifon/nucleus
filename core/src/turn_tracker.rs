@@ -368,26 +368,6 @@ fn bg_description(input: Option<&Value>) -> Option<String> {
     Some(d)
 }
 
-/// Turns that ended after the last compaction of a whole transcript (after
-/// its start when it was never compacted). The daily compaction skips a
-/// session with fewer than its threshold. Pure.
-pub fn turns_since_compaction(transcript: &str) -> usize {
-    let mut t = TurnTracker::new();
-    let mut n = 0usize;
-    let mut events = t.feed(transcript);
-    if !transcript.ends_with('\n') {
-        events.extend(t.feed("\n"));
-    }
-    for ev in events {
-        match ev {
-            TrackEvent::Compacted { .. } => n = 0,
-            TrackEvent::TurnEnd { .. } => n += 1,
-            _ => {}
-        }
-    }
-    n
-}
-
 fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let start = s.find(open)? + open.len();
     let len = s[start..].find(close)?;
@@ -422,9 +402,6 @@ mod tests {
             got.extend(t.feed(&jsonl[cut..]));
             let want: Vec<TrackEvent> = serde_json::from_value(case["events"].clone()).unwrap();
             assert_eq!(got, want, "case {name:?}");
-            if let Some(n) = case.get("turns_since_compaction").and_then(Value::as_u64) {
-                assert_eq!(turns_since_compaction(&jsonl), n as usize, "case {name:?}");
-            }
         }
     }
 

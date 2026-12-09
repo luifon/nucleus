@@ -83,10 +83,11 @@ real values into the template "as a default."
 `-p` is API-only billing; the Max subscription only covers interactive
 mode. Every Nucleus call goes through tmux-hosted long-lived sessions.
 
-- **Rust**: `nucleus_core::claude_session::Session` for one-shot use, or
-  `SessionPool` for keyed-per-chat live sessions (the dashboard chat uses this).
+- **Rust**: `nucleus_core::claude_session::Session`. The Rust `SessionPool`
+  was removed with the dashboard chat (ADR-052, seventh round).
 - **TypeScript** (`messaging/whatsapp/`): `Session` / `SessionPool` in
-  `src/claude_session.ts` — mirrors the Rust API.
+  `src/claude_session.ts` — `Session` mirrors the Rust API; the pool keeps
+  the WhatsApp bot's keyed-per-chat live sessions.
 
 Centralizes permission mode, denylist plumbing, persona injection, the
 tmux-window lifecycle, transcript-tail parsing. Bypassing it = lose

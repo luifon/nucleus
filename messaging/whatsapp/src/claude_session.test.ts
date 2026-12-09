@@ -269,8 +269,8 @@ test("waitForDraftGone detects a stuck draft, then a cleared live row", async ()
   }
 });
 
-// Mirror of core's rotation_reply_vectors_split (ADR-025). Shared vector
-// file — add cases there, never fork per-language expectations.
+// The rotation-reply split (ADR-025), from the vector file in
+// core/testdata — add cases there.
 const ROTATION_VECTORS = JSON.parse(
   readFileSync(
     path.join(

@@ -1852,10 +1852,9 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-// ---- daily compaction helpers (TS mirror of nucleus_core::claude_session) ----
+// ---- daily compaction helpers (the Rust copy was removed with the dashboard chat, ADR-052 seventh round) ----
 
-/** One pass of the daily compaction (ADR-025). Mirror of core's
- *  `CompactionStats`. */
+/** One pass of the daily compaction (ADR-025). */
 export interface CompactionStats {
   considered: number;
   compacted: number;
@@ -1873,7 +1872,7 @@ export const COMPACT_MIN_TURNS = 10;
  *  labeled sections. SUMMARY goes to the diary; DURABLE is the memory
  *  flush — observations worth keeping that never made it into the diary.
  *  Split by splitRotationReply; a reply that ignores the format becomes a
- *  summary only. Mirror of core/src/claude_session.rs::SUMMARY_PROMPT. */
+ *  summary only. */
 export const SUMMARY_PROMPT =
   "This session is compacted now. Reply with exactly two sections and no other text:\n" +
   "SUMMARY:\n" +
@@ -1886,8 +1885,7 @@ export const SUMMARY_PROMPT =
 
 /** Split the summary reply into summary + durable. The DURABLE header is
  *  matched line-anchored (last occurrence wins); a missing header, empty
- *  body, or literal "none" yields durable: null. Mirror of
- *  core/src/claude_session.rs::split_rotation_reply; shared vectors in
+ *  body, or literal "none" yields durable: null. Vectors in
  *  core/testdata/rotation_reply_vectors.json. */
 export function splitRotationReply(reply: string): { summary: string; durable: string | null } {
   const headerRest = (line: string, name: string): string | null => {

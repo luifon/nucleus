@@ -15,14 +15,10 @@
 //!   no setter.
 //! - MCP-gated sessions take their `allowed_tools` as a constructor
 //!   argument, so "gated" can't be constructed ungated.
-//!
-//! Interactive pools keep `await_turn_complete: false` via
-//! [`interactive_pool`] — short conversational turns where the legacy
-//! quiescent behavior is right and a hung tool shouldn't block `max_wait`.
 
 use crate::claude::PermissionMode;
 use crate::claude_session::{
-    AskOptions, PoolConfig, Session, SpawnOptions, transcript_ends_with_clean_reply_async,
+    AskOptions, Session, SpawnOptions, transcript_ends_with_clean_reply_async,
 };
 use crate::config::ClaudeConfig;
 use crate::runner::RunnerId;
@@ -370,40 +366,6 @@ pub struct OneShotOutcome {
     pub ended_clean: bool,
 }
 
-/// Pool profile for interactive conversational venues (the dashboard
-/// chat): returns the `PoolConfig` plus the `AskOptions` every pool turn
-/// should use — `await_turn_complete: false`, since these are short
-/// interactive turns where quiescence is the right doneness signal and a
-/// hung tool shouldn't block up to `max_wait`.
-pub fn interactive_pool(
-    ctx: &ProfileContext,
-    persona: String,
-    idle_timeout: Duration,
-) -> (PoolConfig, AskOptions) {
-    (
-        PoolConfig {
-            workspace_root: ctx.workspace_root.to_path_buf(),
-            append_system_prompt: Some(persona),
-            permission_mode: resolve_permission_mode(ctx.claude),
-            disallowed_tools: ctx.claude.disallowed_tools.clone(),
-            allowed_tools: vec![],
-            add_dirs: vec![],
-            tmux_session: ctx.tmux_session.to_string(),
-            idle_timeout,
-            agent_label: Some(ctx.agent_label.to_string()),
-            // Chat venues (the dashboard chat) write where skill
-            // fires do.
-            runner: RunnerId::ClaudeCode,
-            model: None,
-        },
-        AskOptions {
-            max_wait: Duration::from_secs(180),
-            quiescent_window: Duration::from_secs(3),
-            await_turn_complete: false,
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,19 +460,5 @@ mod tests {
         };
         let (spawn, _) = SessionProfile::one_shot_utility(&ctx).into_parts();
         assert_eq!(spawn.permission_mode, Some(PermissionMode::Auto));
-    }
-
-    #[test]
-    fn interactive_pool_keeps_quiescent_asks() {
-        let (ws, claude) = ctx_fixture();
-        let ctx = ProfileContext {
-            workspace_root: &ws,
-            claude: &claude,
-            tmux_session: "nucleus-test",
-            agent_label: "test",
-        };
-        let (cfg, ask) = interactive_pool(&ctx, "persona".into(), Duration::from_secs(60));
-        assert!(!ask.await_turn_complete);
-        assert_eq!(cfg.disallowed_tools, vec!["Bash(rm *)".to_string()]);
     }
 }
