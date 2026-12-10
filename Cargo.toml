@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "core",
-    "messaging/gmail",
     "chores/distiller",
     "chores/vault-check",
     "chores/backup",

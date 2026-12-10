@@ -25,7 +25,6 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::usage::schema::SCHEMA,
     &nucleus_core::vault::check::SCHEMA,
     &nucleus_core::vault::index::SCHEMA,
-    &gmail::SCHEMA,
 ];
 
 #[cfg(test)]

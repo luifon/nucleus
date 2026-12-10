@@ -282,10 +282,6 @@ async fn migrate(root: &Path) -> Result<()> {
     store!(core::vault::index::SCHEMA, async {
         Ok(core::vault::index::Writer::open(root).await?.pool().clone())
     });
-    store!(
-        gmail::SCHEMA,
-        gmail::open_store(&root.join(gmail::SCHEMA.db))
-    );
     for db in [
         "memory/whatsapp.db",
         "memory/jobs.db",
@@ -429,6 +425,36 @@ mod tests {
         migrate(root).await.unwrap();
         for db in ["memory/intake.db", "memory/work.db", "memory/news.db", "memory/session_index.db", "memory/chat.db"] {
             assert_eq!(std::fs::read(root.join(db)).unwrap(), b"archived data");
+        }
+    }
+
+    /// ADR-052 round 14 removed the inbox sweep and its store. An install
+    /// that still has `memory/gmail.db` with the ledger the last build with
+    /// the sweep wrote: `pending` does not list it, `migrate` runs without an
+    /// error, and the file is left as it was.
+    #[tokio::test]
+    async fn the_removed_inbox_sweep_store_is_left_in_place() {
+        core::migrate::install_registry(crate::schemas::ALL);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("memory")).unwrap();
+        let path = root.join("memory/gmail.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, 'baseline-adr007', '2026-12-01T05:00:00+00:00');
+                 CREATE TABLE killlist_senders (email TEXT PRIMARY KEY, added_at TEXT NOT NULL, reason TEXT, added_by TEXT);
+                 INSERT INTO killlist_senders VALUES ('sender-1', '2026-12-01T05:00:00+00:00', NULL, 'manual');",
+            )
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(pending(root, crate::schemas::ALL).unwrap().is_empty(), "no database exists that this build changes");
+        migrate(root).await.unwrap();
+        assert!(pending(root, crate::schemas::ALL).unwrap().is_empty(), "every registered database is current");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "gmail.db is unchanged");
+        for side in ["-wal", "-shm", "-journal"] {
+            assert!(!root.join(format!("memory/gmail.db{side}")).exists(), "{side}");
         }
     }
 }

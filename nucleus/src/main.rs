@@ -23,7 +23,6 @@ Usage: nucleus <command> [args...]
 
 Services (run by launchd):
   distiller             daily diary distillation pass
-  gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
   dashboard             web dashboard + API
@@ -158,7 +157,6 @@ async fn run_main() -> Result<()> {
             no_args(&name, &sub, "serve the web dashboard and its API")?;
             nucleus_dashboard::run(sub).await
         }
-        "gmail-metabolism" => gmail::run(sub).await,
         "vault-search" => nucleus_core::cmd::vault_search::run(sub).await,
         "vault-check" => vault_check::run(sub).await,
         "backup" => backup::run(sub).await,
