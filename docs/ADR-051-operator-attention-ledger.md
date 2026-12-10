@@ -2,9 +2,11 @@
 
 **2026-12-07:** ADR-052's fourth round removed the reminders and their tick. A series whose trigger is a reminder files nothing any more. In remote mode the home server's sync job runs the schedule pass, as before; in local mode the pass now runs only with `nucleus needs-me materialize`. The `reminder-fired` commands are unchanged.
 
-**2026-12-09:** ADR-054 gives the `calendars` widget a second source: with `NUCLEUS_HOME_CALENDAR_FILE` set, `GET /api/home/calendar` and `nucleus home calendar` read a delivered calendar file instead of running the reader app, and the tile shows the file's state, its time and the days it does not cover. With only `NUCLEUS_HOME_CALENDAR_APP` set the tile reads the app as described below.
+**2026-12-09:** ADR-054 gives the `calendars` widget a second source: with `NUCLEUS_HOME_CALENDAR_FILE` set, `GET /api/home/calendar` reads a delivered calendar file instead of running the reader app, and the tile shows the file's state, its time and the days it does not cover. With only `NUCLEUS_HOME_CALENDAR_APP` set the tile reads the app as described below.
 
 **2026-12-10:** ADR-052's eleventh round removed `needs-me reminder-fired` and `reminder-fired-batch`, which nothing had called since the fourth round, and the Mac's path that sent them to the homelab program. `materialize` is now the only change without an operation id. The text below about the reminders tick's filings describes the removed parts. A series whose trigger is a reminder is still stored, listed and edited, and files nothing. The ledger's tables are unchanged. Those two commands never carried an operation id, so the `operations` table holds no record of them.
+
+**2026-12-10:** The same round removed `nucleus home calendar`, `nucleus home study` and `nucleus home vault`, which nothing called; the dashboard's `/api/home` routes serve those feeds, and "Home surfaces" below names only them. `nucleus home attention` stays unchanged.
 
 ## Decision
 
@@ -685,8 +687,8 @@ are subsequent work.
 ## Home surfaces
 
 The dashboard at `/` presents the same sources as the local vault Home.
-System health tiles live at `/status`. The dashboard API and `nucleus home`
-call the same Rust readers. Calendar and study processing still run in
+System health tiles live at `/status`. The dashboard API calls the Rust
+readers; `nucleus home attention` calls the attention reader. Calendar and study processing still run in
 their existing local source programs. The vault reader applies the
 dashboard's vault exclusions before returning note titles, note links, or
 ratings. Areas may show an excluded area's name and a folder-only link to
@@ -697,9 +699,9 @@ deadline use `NUCLEUS_TZ` (then `TZ`, with UTC as the default).
 | Widget ID | Local vault Home inventory | Shared read |
 | --- | --- | --- |
 | `attention` | Attention, by-date groups and history show task, category, planned day and deadline. Counts are global. Category checkboxes filter the list. Task details show the description and source, edit planned day, deadline, snooze and explicit urgency, mark done, reopen and show the audit trail. Both file tasks, from a form; the plugin's form also adds a schedule series (weekly, or monthly on a day or on the last day, where a month without that day uses its last day). The dashboard also cancels tasks. | The plugin calls `nucleus needs-me list --history`, `edit` and `history`. `nucleus home attention` and `GET /api/home/attention` share the queue, group order, history order and urgency calculation over that same listing. Writes and event history use the existing ledger functions. |
-| `calendars` | A week or six-week month grid marks event calendars. Previous, next, today, date selection and calendar filtering control the selected day's agenda. An event opens its time range, calendar, a link that joins the call (Meet, Zoom, Teams and similar, read from the event's address, location or notes), location and the other people invited (name and address, the organizer included, rooms and the calendar's own account left out) with each person's answer. An event the operator was invited to and has not answered is marked "Not answered" in the day list. | The plugin opens a local calendar reader app with start and end timestamps and an output file. `nucleus home calendar DATE --period week\|month` and `GET /api/home/calendar` call that same reader and assign events to days. |
-| `study-progress` | Overall and current-class progress show percentages, watched and remaining hours, estimates and snapshot age. The overview link opens a vault note. | The plugin invokes a private study reader over its cached state. `nucleus home study` and `GET /api/home/study` invoke the same configured reader. The overview comes from the vault feed. |
-| `projects` | Projects active in the last 14 days show a hub link and the most recent vault edit or mapped repository commit as evidence. | The plugin reads vault folder and note metadata and the latest commit of each mapped repository. `nucleus home vault` and `GET /api/home/vault` read both sources. |
+| `calendars` | A week or six-week month grid marks event calendars. Previous, next, today, date selection and calendar filtering control the selected day's agenda. An event opens its time range, calendar, a link that joins the call (Meet, Zoom, Teams and similar, read from the event's address, location or notes), location and the other people invited (name and address, the organizer included, rooms and the calendar's own account left out) with each person's answer. An event the operator was invited to and has not answered is marked "Not answered" in the day list. | The plugin opens a local calendar reader app with start and end timestamps and an output file. `GET /api/home/calendar` calls that same reader and assign events to days. |
+| `study-progress` | Overall and current-class progress show percentages, watched and remaining hours, estimates and snapshot age. The overview link opens a vault note. | The plugin invokes a private study reader over its cached state. `GET /api/home/study` invokes the same configured reader. The overview comes from the vault feed. |
+| `projects` | Projects active in the last 14 days show a hub link and the most recent vault edit or mapped repository commit as evidence. | The plugin reads vault folder and note metadata and the latest commit of each mapped repository. `GET /api/home/vault` reads both sources. |
 | `areas` | Area folders are listed alphabetically. A matching hub opens in the vault. A folder excluded from dashboard note access links to a local folder search. | The plugin reads area folders and their direct Markdown children. Both views can use the vault feed's `areas` field. |
 | `recent-notes` | The 18 most recently modified eligible notes show their titles and parent folders. Each note opens in the vault. | The plugin reads vault Markdown metadata and modification times. Both views can use the vault feed's `recent` field. |
 | `wellbeing` | The last 30 days of check-ins show mental, physical and spiritual ratings from 1 to 5. Selecting a plotted date reveals its scores. A link opens the check-in overview. | The plugin reads values from date-named notes' frontmatter. Both views can use the vault feed's `wellbeing`, `wellbeing_start` and `wellbeing_note` fields. |

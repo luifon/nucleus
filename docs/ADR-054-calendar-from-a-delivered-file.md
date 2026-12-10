@@ -3,6 +3,10 @@
 Date: 2026-12-09
 Status: accepted, implemented.
 
+**2026-12-10:** ADR-052's eleventh round removed the terminal command
+`nucleus home calendar`; "The tile" below now names only the dashboard
+route.
+
 ## Problem
 
 The dashboard's Home calendar tile reads the calendar live: it runs a
@@ -128,9 +132,9 @@ files are not in the vault index, the search or the Home recent-notes list
 
 ### The tile
 
-`GET /api/home/calendar` and `nucleus home calendar` answer from the file
+`GET /api/home/calendar` answers from the file
 when `NUCLEUS_HOME_CALENDAR_FILE` is set. When only
-`NUCLEUS_HOME_CALENDAR_APP` is set, they run the app as before. When both
+`NUCLEUS_HOME_CALENDAR_APP` is set, it runs the app as before. When both
 are set, the file is used and the Home layout reports one note that names
 the ignored setting (`notes` in the layout, shown on the tile). The
 setting must name a file called `calendar.json`; when it names another

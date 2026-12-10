@@ -1,11 +1,15 @@
 use crate::{attention, claude_session::nucleus_tz, config::Settings, home};
 use anyhow::Result;
-use chrono::{NaiveDate, Utc};
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
 
+// `nucleus home attention`. The calendar, study and vault feeds were
+// removed in ADR-052's eleventh round (the dashboard's `/api/home` routes
+// serve them); `attention` stays while an operator-local producer outside
+// the repository may still read it.
 #[derive(Parser)]
-#[command(about = "Read the shared Home widget feeds as JSON")]
+#[command(about = "Read the shared Home attention feed as JSON")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -15,16 +19,6 @@ struct Cli {
 enum Command {
     /// Read the attention queue, date order, counts and history.
     Attention,
-    /// Read calendar events and their day assignments for the selected period.
-    Calendar {
-        date: NaiveDate,
-        #[arg(long, value_enum, default_value = "week")]
-        period: home::CalendarPeriod,
-    },
-    /// Read the configured study progress snapshot.
-    Study,
-    /// Read the configured vault widgets and links.
-    Vault,
 }
 
 pub async fn run(args: Vec<OsString>) -> Result<()> {
@@ -48,21 +42,6 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
                 ))?
             }
         },
-        Command::Calendar { date, period } => serde_json::to_value(
-            home::calendar(&home::Sources::from_env(), date, period, zone).await?,
-        )?,
-        Command::Study => serde_json::to_value(home::study(&home::Sources::from_env()).await?)?,
-        Command::Vault => serde_json::to_value(
-            home::vault_home(
-                &settings.obsidian.vault_dir(),
-                &workspace,
-                &home::Sources::from_env(),
-                &settings.home,
-                now,
-                now.with_timezone(&zone).date_naive(),
-            )
-            .await?,
-        )?,
     };
     println!("{}", serde_json::to_string(&output)?);
     Ok(())

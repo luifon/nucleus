@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::Mutex;
 use ts_rs::TS;
 
-#[derive(Clone, Copy, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CalendarPeriod {
     Week,

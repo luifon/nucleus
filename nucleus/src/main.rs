@@ -37,7 +37,7 @@ Operator tools:
   session-send          send a message into another agent session
   usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
-  home <sub>           shared Home widget feeds (attention|calendar|study|vault)
+  home attention        the Home attention feed as JSON
   needs-me <sub>        actions that need the operator (list|add|edit|…)
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
