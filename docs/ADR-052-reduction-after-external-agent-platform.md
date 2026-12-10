@@ -868,6 +868,11 @@ first install across the generations protocol change follows the order in
 [ADR-043-implementation-notes.md](ADR-043-implementation-notes.md). The
 README section "Remove features retired by ADR-052" lists the steps.
 
+2026-12-10, eleventh round: `tools/hooks/uninstall-approvals.sh` is gone.
+An existing clone runs nothing for the approval hooks, because both
+installs no longer have them. The other steps above stay; the README
+section "Remove retired settings" lists them.
+
 **At install after round 2.** Remove the jobs `work-tick`, `node`,
 `vault-sync`, `swarm-report`, `swarm-clone`, `machine-upkeep` and
 `skill-learner-machine` if installed. Old `[work]`, `[intake]`,
