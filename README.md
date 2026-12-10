@@ -1371,8 +1371,19 @@ root. Each block works in bash and in zsh. No step deletes a data file.
 
    ```sh
    (
-     ./tools/launchd/install.sh --remove-job gmail-metabolism || { rc=$?; echo "FAILED: the installer ended with exit status $rc and did not remove the inbox-sweep job. It deletes the plist only after the job stopped; read its lines above."; exit 1; }
-     echo "Done: the inbox-sweep job is stopped and its plist deleted, or it was not there."
+     prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+     plist="$HOME/Library/LaunchAgents/$prefix.gmail-metabolism.plist"
+     had=no; if [ -e "$plist" ] || [ -L "$plist" ]; then had=yes; fi
+     ./tools/launchd/install.sh --remove-job gmail-metabolism; rc=$?
+     if [ "$rc" = 0 ]; then echo "Done: the inbox-sweep job is stopped and its plist deleted, or it was not there."; exit 0; fi
+     if [ -e "$plist" ] || [ -L "$plist" ]; then
+       echo "FAILED: the installer ended with exit status $rc and did not delete the plist $plist (or put it back after a failed step). Read its lines above, run the check in step 2 to see whether the job is still loaded, then run this step again."
+     elif [ "$had" = yes ]; then
+       echo "FAILED: the installer deleted the plist $plist, then ended with exit status $rc. Read its lines above, then run the check in step 2: it shows whether the job is still loaded."
+     else
+       echo "FAILED: the installer ended with exit status $rc; there was no plist $plist to delete. Read its lines above, then run this step again."
+     fi
+     exit 1
    )
    ```
 
@@ -1381,8 +1392,10 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    ownership marker, when a job of that label is loaded but the plist is
    missing, or when the loaded job does not come from that plist (`loaded
    job … does not identify …`). It deletes the plist only after the job
-   stopped; when the stop fails, it ends with an error and the plist
-   stays.
+   stopped. When the stop fails, the plist stays; when a later step
+   fails, the installer puts the plist back and loads the job again if
+   it was loaded. After a failure the block says whether the plist is
+   still there or was deleted.
 
    On Linux (systemd user units). The units are
    `nucleus-gmail-metabolism.timer` and `nucleus-gmail-metabolism.service`,
@@ -1391,8 +1404,26 @@ root. Each block works in bash and in zsh. No step deletes a data file.
 
    ```sh
    (
-     ./tools/systemd/install.sh --remove-job gmail-metabolism || { rc=$?; echo "FAILED: the installer ended with exit status $rc and did not remove the inbox-sweep job. It deletes a unit's file only after that unit stopped; read its lines above."; exit 1; }
-     echo "Done: the inbox-sweep units are stopped and their files deleted, or they were not there."
+     prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+     unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+     dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+     timer="$dir/$unit-gmail-metabolism.timer"
+     service="$dir/$unit-gmail-metabolism.service"
+     t0=no; if [ -e "$timer" ] || [ -L "$timer" ]; then t0=yes; fi
+     s0=no; if [ -e "$service" ] || [ -L "$service" ]; then s0=yes; fi
+     ./tools/systemd/install.sh --remove-job gmail-metabolism; rc=$?
+     if [ "$rc" = 0 ]; then echo "Done: the inbox-sweep units are stopped and their files deleted, or they were not there."; exit 0; fi
+     gone="" left=""
+     if [ -e "$timer" ] || [ -L "$timer" ]; then left="$left $timer"; elif [ "$t0" = yes ]; then gone="$gone $timer"; fi
+     if [ -e "$service" ] || [ -L "$service" ]; then left="$left $service"; elif [ "$s0" = yes ]; then gone="$gone $service"; fi
+     if [ -z "$gone" ]; then
+       echo "FAILED: the installer ended with exit status $rc and deleted no unit file of the inbox-sweep job${left:+ (still there:$left)}. Read its lines above, then run this step again."
+     elif [ -n "$left" ]; then
+       echo "FAILED: the installer ended with exit status $rc after it removed part of the inbox-sweep job. Deleted:$gone. Still there:$left. Read its lines above, then run this step again: it removes what is left."
+     else
+       echo "FAILED: the installer deleted the inbox-sweep unit files$gone, then ended with exit status $rc: the reload of the user manager failed. Run systemctl --user daemon-reload (or this step again), then the check in step 2."
+     fi
+     exit 1
    )
    ```
 
@@ -1402,7 +1433,14 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    from another file, or when a unit still runs without its file. It
    stops and disables the timer, then the service, and deletes each
    file only after its unit stopped; when a stop fails, it ends with an
-   error and that unit's file stays. Then it reloads the user manager.
+   error and that unit's file stays, while the timer's file may already
+   be deleted. Then it reloads the user manager. After a failure the
+   block compares the two files with what was there before and says
+   what was done: no unit file deleted; part of the job removed, with
+   the files deleted and the files still there (running the step again
+   removes the rest); or both files deleted and the reload of the user
+   manager failed, with the command to run (`systemctl --user
+   daemon-reload`, or this step again).
 
    With a custom `NUCLEUS_LAUNCHD_PREFIX`, either installer reads the
    names from the installed `target/release/nucleus`; the build before
