@@ -1179,7 +1179,7 @@ changes. Do the steps below on each install, from the workspace root.
      cal="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; case "$NUCLEUS_HOME_CALENDAR_FILE$NUCLEUS_HOME_CALENDAR_APP" in *[![:space:]]*) echo 200 ;; *) echo 503 ;; esac')"
      get() { command curl -q -s --noproxy '*' --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "$@"; }
      ok=yes
-     report() { # code route expected curl-exit-status
+     report() {
        if [ "$4" = 0 ]; then echo "$1 $2 (expected $3)"; else echo "$1 $2 (expected $3; curl exit status $4)"; ok=no; fi
        [ "$1" = "$3" ] || ok=no
      }
@@ -1254,7 +1254,7 @@ changes. Do the steps below on each install, from the workspace root.
    ```sh
    (
      command -v sqlite3 >/dev/null || { echo "STOPPED: sqlite3 is not installed. Install it, then run this step again. Nothing was copied or deleted."; exit 1; }
-     backup_check() { # $1: what was done so far
+     backup_check() {
        min="$(date +%M)"; m=$(( ${min#0} % 15 ))
        if [ "$m" -ge 12 ] || [ "$m" = 0 ]; then echo "STOPPED: the backup job wakes at :00, :15, :30 and :45, and that is less than 3 minutes away or less than 1 minute ago. Run this step again in a few minutes. $1"; exit 1; fi
        if pgrep -f '[n]ucleus backup run' >/dev/null; then echo "STOPPED: a backup is running. Wait until it ends, then run this step again. $1"; exit 1; fi
