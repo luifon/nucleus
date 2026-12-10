@@ -694,7 +694,7 @@ fakes.
 | The Mac's tunnel route removal; the homelab's tunnel base | `tools/cloudflared/remove-route.sh`, `tools/cloudflared/homelab.yaml.example` |
 | The machines' final `nucleus.toml` sections | `tools/deploy/nucleus.homelab.toml.example`, `tools/deploy/nucleus.mac.toml.example` |
 | The signer broker's OS user and service | `tools/deploy/setup-signer-user.sh`, `nucleus-signer.service.example` (Linux), `signer.plist.example` (macOS) |
-| Syncthing set-up (vault and news feed folders, tailnet-only) | `tools/syncthing/setup.sh` |
+| Syncthing set-up (vault folder, tailnet-only) | `tools/syncthing/setup.sh` |
 | The homelab's backup: a local repository, the password from a file | `chores/backup/src/guard.rs` (`Repo`), `restic.rs` (`password_file`), `[backup] password_file` in `core/src/config.rs` |
 | The heartbeat's service watcher | `chores/reminders/src/store.rs` (system seed `homelab-services`) |
 
