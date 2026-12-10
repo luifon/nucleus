@@ -539,7 +539,6 @@ pub struct OpenCodeRun {
     group: Option<crate::sandbox::command::CommandRecord>,
     answer: Option<String>,
     clean: bool,
-    opts: SpawnOptions,
 }
 impl OpenCodeRun {
     pub async fn start(opts: &SpawnOptions) -> Result<Self> {
@@ -594,7 +593,6 @@ impl OpenCodeRun {
             group,
             answer: None,
             clean: false,
-            opts: opts.clone(),
         })
     }
     pub fn group(&self) -> Option<&crate::sandbox::command::CommandRecord> {
@@ -610,17 +608,18 @@ impl Drop for OpenCodeRun {
     }
 }
 
-/// Streaming stdout reader: discard tool events; keep bounded text, named
-/// error signals and only normalized usage metadata, never prompts/tools.
+/// Streaming stdout reader: discard tool events; keep bounded text and
+/// named error signals, never prompts/tools. (The token metadata it once
+/// kept for the usage accounting was removed with it, ADR-052 fourteenth
+/// round, second part.)
 #[derive(Default)]
 struct Output {
     answer: String,
     error: Option<String>,
-    usage: Vec<Value>,
     failed: bool,
 }
 impl Output {
-    fn line(&mut self, line: &[u8], session: &str, model: &str, cwd: &Path) {
+    fn line(&mut self, line: &[u8]) {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             self.failed = true;
             return;
@@ -647,22 +646,11 @@ impl Output {
                         .collect(),
                 );
             }
-            Some("step_finish") if self.usage.len() < 4096 => {
-                if let Some(line) = crate::usage::opencode::keep_event(&v, session, model, cwd) {
-                    self.usage.push(line);
-                }
-            }
             _ => (),
         }
     }
 }
-async fn stdout(
-    mut pipe: tokio::process::ChildStdout,
-    session: String,
-    model: String,
-    cwd: PathBuf,
-    usage_root: PathBuf,
-) -> Output {
+async fn stdout(mut pipe: tokio::process::ChildStdout) -> Output {
     let mut output = Output::default();
     let mut line = Vec::new();
     let mut chunk = [0; 8192];
@@ -681,13 +669,7 @@ async fn stdout(
         for b in &chunk[..n] {
             if *b == b'\n' {
                 if !oversized {
-                    let before = output.usage.len();
-                    output.line(&line, &session, &model, &cwd);
-                    if let Some(row) = output.usage.get(before) {
-                        if let Err(e) = crate::usage::opencode::append(&usage_root, &session, row) {
-                            tracing::warn!(err=%e,"keeping third-runner usage failed");
-                        }
-                    }
+                    output.line(&line);
                 } else {
                     output.failed = true;
                 }
@@ -703,11 +685,7 @@ async fn stdout(
     if oversized {
         output.failed = true;
     } else if !line.is_empty() {
-        let before = output.usage.len();
-        output.line(&line, &session, &model, &cwd);
-        if let Some(row) = output.usage.get(before) {
-            let _ = crate::usage::opencode::append(&usage_root, &session, row);
-        }
+        output.line(&line);
     }
     output
 }
@@ -749,18 +727,11 @@ impl AgentRun for OpenCodeRun {
         Ok(TurnMark { offset: 0 })
     }
     async fn wait_turn_end(&mut self, _mark: &TurnMark, wait: TurnWait) -> Result<()> {
-        let usage_root=state_root(&self.opts)?.to_path_buf();
         let State::Running(mut child) = std::mem::replace(&mut self.state, State::Ended) else {
             bail!("no third-runner turn is running");
         };
         let out = child.stdout.take().context("no stdout")?;
-        let reader = tokio::spawn(stdout(
-            out,
-            self.id.clone(),
-            self.opts.model.clone().unwrap_or_default(),
-            self.opts.workspace_root.clone(),
-            usage_root,
-        ));
+        let reader = tokio::spawn(stdout(out));
         let err = child.stderr.take().context("no stderr")?;
         let errors = tokio::spawn(async move {
             let mut buf = Vec::new();

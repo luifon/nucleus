@@ -174,8 +174,7 @@ pub fn exec_args(opts: &SpawnOptions) -> Vec<String> {
         .map(String::from)
         .collect();
     // A run task's session (a recorded choice, ADR-049 C3) keeps Codex's own
-    // session log, so its usage is counted (`usage::codex`, attributed by
-    // its working folder); other runs (the second reviewer) stay ephemeral.
+    // session log; other runs (the second reviewer) stay ephemeral.
     if opts.recorded_choice {
         args.retain(|a| a != "--ephemeral");
     }
@@ -606,8 +605,8 @@ mod tests {
         assert_eq!(sandbox_mode(&o), "read-only");
     }
 
-    /// ADR-049 C3: a run task's session keeps Codex's session log (its
-    /// usage is counted); other runs stay ephemeral. The reduced
+    /// ADR-049 C3: a run task's session keeps Codex's session log; other
+    /// runs stay ephemeral. The reduced
     /// environment passes only the listed variables.
     #[test]
     fn task_runs_keep_the_session_log_and_get_the_reduced_environment() {
