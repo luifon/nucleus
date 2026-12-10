@@ -1250,6 +1250,12 @@ changes. Do the steps below on each install, from the workspace root.
    (
      command -v sqlite3 >/dev/null || { echo "STOPPED: sqlite3 is not installed. Install it, then run this step again. Nothing was copied or deleted."; exit 1; }
      if pgrep -f '[n]ucleus backup run' >/dev/null; then echo "STOPPED: a backup is running. Wait until it ends, then run this step again. Nothing was copied or deleted."; exit 1; fi
+     orphans=""
+     for db in reminders session_index chat; do
+       [ -f "memory/$db.db" ] && continue
+       for f in "memory/$db.db-wal" "memory/$db.db-shm"; do [ ! -e "$f" ] || orphans="$orphans $f"; done
+     done
+     [ -z "$orphans" ] || { echo "STOPPED: these journal files have no database file next to them and can hold data that no copy has:$orphans. Nothing was copied or deleted."; exit 1; }
      dest="$HOME/nucleus-retired-stores/round-11-$(date +%Y%m%d-%H%M%S)"
      mkdir -p "$dest" || exit 1
      for db in reminders session_index chat; do
@@ -1268,9 +1274,16 @@ changes. Do the steps below on each install, from the workspace root.
 
    - The copy uses SQLite's online backup (`.backup`), which reads one
      consistent state of the database even while another process reads
-     it. `PRAGMA quick_check` must answer `ok` for every copy. A file that
-     does not exist on this install is skipped. When a copy fails, the
-     block stops before it deletes anything, and the files stay.
+     it. `PRAGMA quick_check` must answer `ok` for every copy. A store
+     whose database file and journal files (`-wal`, `-shm`) are all
+     missing on this install is skipped. When a copy fails, the block
+     stops before it deletes anything, and the files stay.
+   - When a database file is missing but its `-wal` or `-shm` file is
+     there (for example after an earlier cleanup that was cut short), the
+     block stops at the start with a `STOPPED:` line that names those
+     files, and copies and deletes nothing. A `-wal` file can hold rows
+     that are in no copy. Move those files out of `memory/` into a folder
+     of your own and keep them, then run the step again.
    - It needs the `sqlite3` command. macOS includes it; on Linux, install
      your distribution's `sqlite3` package. Without it the block stops
      before it copies or deletes anything.
