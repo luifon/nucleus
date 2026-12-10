@@ -1176,7 +1176,7 @@ changes. Do the steps below on each install, from the workspace root.
    ```sh
    (
      port=8092
-     cal="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; [ -n "$NUCLEUS_HOME_CALENDAR_FILE$NUCLEUS_HOME_CALENDAR_APP" ] && echo 200 || echo 503')"
+     cal="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; case "$NUCLEUS_HOME_CALENDAR_FILE$NUCLEUS_HOME_CALENDAR_APP" in *[![:space:]]*) echo 200 ;; *) echo 503 ;; esac')"
      get() { command curl -q -s --noproxy '*' --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "$@"; }
      ok=yes
      for check in "$cal /api/home/calendar?date=$(date +%F)&period=week" "200 /usage/api/status"; do
@@ -1202,6 +1202,7 @@ changes. Do the steps below on each install, from the workspace root.
    calendar route answers `200` when `.env` sets
    `NUCLEUS_HOME_CALENDAR_FILE` or `NUCLEUS_HOME_CALENDAR_APP`, and `503`
    when it sets neither: that is the answer without a calendar source.
+   A value of only spaces counts as unset, as it does for the dashboard.
    The status route answers `200`.
 
    Both routes also answer in the round 10 build, so the block checks the
