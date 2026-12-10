@@ -856,6 +856,122 @@ not on macOS.
 
 Round 13 needs no install step of its own; it goes with the next install.
 
+## Round 14, second part: the Usage and Status pages (2026-12-10)
+
+The eleventh round kept the Usage page and the Status page until the
+operator answered whether they are still opened. The operator's answer
+of 2026-12-10: "Usage can never be faithful, so what is the point of it?
+Remove it of course. As for the status, it can be removed." This part
+removes both pages and every part that only they used. Each part was
+checked with a search of the tree before its removal; each group is its
+own commit. The first part of round 14 (the inbox sweep) is a separate
+branch.
+
+**Removed: the usage accounting.**
+
+- The dashboard's Usage page (`/usage`), its components, helpers and
+  API client, and its `/usage/api` routes (`status`, `summary`,
+  `projects`, `nucleus`, `sessions`, `limits`, and `POST refresh`) with
+  their handler. The routes get the JSON 404 of an unknown API path.
+- `nucleus usage` (`refresh`, `report`, `limits` and the hidden
+  `limit-reading`) with its help line, and the `limit-reading` case in
+  `main` (its deadline thread and fixed text). The command gets the
+  unknown-command answer.
+- The status line of the sessions Nucleus starts: the per-session
+  settings of a tool-free session no longer carry a `statusLine` that ran
+  `nucleus usage limit-reading`, nor the copy of the operator's `padding`
+  and `refreshInterval`.
+- `core::usage` (refresh, ingest, the Claude Code, Codex and third-runner
+  readers, pricing, attribution, the limit readings, the guard, schema,
+  store and queries), its 21 wire types, `core::memdir` (only the limit
+  readings used it), `runlog::load_agent_map` and the `memchr`
+  dependency.
+- The distiller's daily usage refresh after its two passes.
+- The usage guard: `usage_guard` on a `[[models.provider]]`,
+  `Provider::guarded`, the refusal `models-guard-without-reading`, the
+  guard parameter of `models::choose_default` and `Chosen::Held`, which
+  only the guard produced.
+- The third runner's usage rows (`memory/opencode-run-usage/`) and the
+  reader fields that carried them; the codex runner's comment that its
+  kept session log is counted. Neither runner changes otherwise.
+- `[usage]`, `[usage.prices]` and `[usage.guard]` (`UsageConfig`,
+  `ModelPrice`, `LongContextPrice`) and their blocks in
+  `nucleus.toml.example`.
+- `usage.db` as a registered store: the stores commands no longer open,
+  migrate, list or copy it.
+
+**Removed: the Status page.**
+
+- The page (`/status`) with its health, container and tunnel tiles, its
+  API client, and the polling hook only it used.
+- Its routes `/api/dashboard/health`, `/docker` and `/tunnel` with their
+  handler, state and wire types (`HealthOverview`, `HealthCheck`,
+  `DockerResp`, `DockerContainer`, `TunnelResp`), the tunnel probe of the
+  public dashboard URL, and the container engine client the dashboard
+  crate no longer needs. The routes get the JSON 404 of an unknown API
+  path.
+- The sidebar's "observability" group, empty once both pages went.
+- The section header component only the Usage page used.
+
+**Kept on purpose.**
+
+- The focus timer and every other Home widget, and the `/api/home`
+  routes.
+- `StatusPill` and `Tile`: the Home widgets and the Documents page use
+  them.
+- `/api/health`, the open infra route that install checks use.
+- `public_urls`: the dashboard reads it for its own origins (ADR-053).
+- The session settings' `permissions.deny`, the file-tool deny rules of
+  the program's folder; a test fixes its value and was run against the
+  code before the change with the same result. The `hooks` key the brief
+  named is not in this tree: the skill-use hook went in the fourth round.
+- `models::choose_default` and the codex and opencode runners: whether
+  they stay waits for the operator.
+- The `[whatsapp.texts.infra_reasons] usage_limit` text: it names the
+  account's usage limit in a WhatsApp notice, not this accounting.
+- The off-site backup's bucket usage (`chores/backup/src/offsite*`): the
+  size of the storage bucket, a different part.
+- The reserved local-page slugs `status` and `usage`, like the slugs of
+  pages removed in earlier rounds.
+
+**Settings and files left by an install.** A `nucleus.toml` that still
+has `[usage]`, with or without its subtables, loads with one warning
+line: `warning: ignoring the removed [usage] section in nucleus.toml`. A
+provider that still has `usage_guard = true` or `false`, on any runner,
+loads with one warning line (`warning: ignoring the removed usage_guard of
+[[models.provider]] in nucleus.toml`); its table is not refused, so the
+fallback model is still chosen. `memory/usage.db` with its `-wal` and
+`-shm` files, `memory/usage-limits/`, `memory/usage-refresh.lock`,
+`memory/usage-refresh.log` and `memory/opencode-run-usage/` stay on disk;
+nothing reads or writes them, and the code deletes no file. The
+scheduled backup copies `memory/usage.db` like any SQLite file under
+`memory/` as long as it is there.
+
+**What the operator loses.** The Usage page and `nucleus usage`: no
+token or estimated-cost figures and no weekly-limit reading. The status
+line that showed the weekly limit in the sessions Nucleus starts; new
+sessions have none. The usage guard: task work on the Claude Code account
+is never held for the weekly limit. The Status page's health (vault
+folder and tmux sessions), container and tunnel tiles. Service outages
+are reported by the external uptime monitor, as before; on a Mac,
+`tools/launchd/check.sh` still reads the state of the jobs.
+
+**Status of the ADRs this part touches.**
+
+| ADR | Line added |
+| --- | --- |
+| ADR-015 | Amended 2026-12-10 (fourteenth round, second part): the status page and the usage page with their routes were removed; the dashboard serves Home, documents and the local pages. |
+| ADR-016 | Two dated lines: the `/status` page was removed. |
+| ADR-023 | Its status line no longer says the usage accounting reads `session_index.db`. |
+| ADR-034 | Removed 2026-12-10 (fourteenth round, second part). |
+| ADR-049 | Dated lines at §4.3 (the usage guard) and at the weekly-limit reading; in the implementation notes at packages C4 and C5. |
+| ADR-051 | A dated line: the status page's tiles were removed. |
+
+The README section "Install round 14, second part (Usage and Status
+pages)" lists the install steps, the check, the settings to delete and
+the files that stay. No job or unit changes; the WhatsApp bot needs no
+restart.
+
 ## Consequences
 
 **At install after round 11.** The README section "Install round 11"

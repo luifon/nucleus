@@ -1343,6 +1343,136 @@ changes. Do the steps below on each install, from the workspace root.
    without a label once `memory/usage.db` is built again; the labels it
    holds now stay.
 
+### Install round 14, second part (Usage and Status pages)
+
+The dashboard's Usage page and Status page are removed, with the usage
+accounting behind the Usage page (ADR-052, fourteenth round, second
+part). No job or unit changes. Do the steps below on each install, from
+the workspace root, in this order.
+
+1. **Install the new code.** Build and install the new binary, then
+   rebuild the web app (the Usage and Status pages left it):
+
+   ```sh
+   ./tools/build.sh
+   (cd nucleus-dashboard/web && npm install && npm run build)
+   ```
+
+   If `NUCLEUS_DASHBOARD_WEB_DIST` is set (in `.env` or in the dashboard
+   job's environment), the dashboard serves that folder instead: copy the
+   new bundle into it, `cp -R nucleus-dashboard/web/dist/. <that folder>/`.
+2. **Restart the dashboard job.** `build.sh` restarts a loaded or active
+   dashboard job, but before the web app is rebuilt. Restart it again.
+   Run only the block for your machine. Each block works in bash and in
+   zsh.
+
+   On a Mac (launchd):
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   launchctl kickstart -k "gui/$(id -u)/$prefix.nucleus-dashboard"
+   ```
+
+   On Linux (systemd user service). The unit is
+   `nucleus-dashboard.service`, or for another prefix that prefix with `.`
+   as `-`, then `-dashboard.service`:
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+   systemctl --user restart "$unit-dashboard.service"
+   ```
+3. **Check the dashboard.** The dashboard needs a moment after the
+   restart before it listens, so the check waits for it. Run the block
+   from the workspace root; it works in bash and in zsh:
+
+   ```sh
+   (
+     port=8092
+     get() { command curl -q -s --noproxy '*' --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "$@"; }
+     ok=yes
+     for check in "404 /usage/api/status" "404 /api/dashboard/health" "200 /api/health" "200 /api/home/layout"; do
+       want="${check%% *}"
+       route="${check#* }"
+       answer="$(get -w ' %{http_code}' "http://127.0.0.1:$port$route")"; rc=$?
+       code="${answer##* }"
+       if [ "$rc" = 0 ]; then echo "$code $route (expected $want)"; else echo "$code $route (expected $want; curl exit status $rc)"; ok=no; fi
+       [ "$code" = "$want" ] || ok=no
+       if [ "$want" = 404 ] && [ "$code" = 404 ] && ! printf '%s\n' "$answer" | grep -qF "\"error\":\"no such API route: $route\""; then
+         echo "  not the dashboard's JSON 404 for $route"
+         ok=no
+       fi
+     done
+     [ "$ok" = yes ] || { echo "CHECK FAILED: run steps 1 and 2 again, then this check; if it fails again, read memory/nucleus-dashboard.log."; exit 1; }
+     echo "Check passed."
+   )
+   ```
+
+   It prints the HTTP code of four routes, each with the code it
+   expects: the Usage page's status route and the Status page's health
+   route answer `404` with the dashboard's JSON error `no such API route`
+   (the build before this round answers `200` on both, so these two lines
+   also show that the new build runs), and `/api/health` and the Home
+   layout route (`/api/home/layout`) answer `200`. The block ends with
+   `Check passed.` and exit code 0 only when every line is as expected;
+   otherwise it ends with a line that starts with `CHECK FAILED` and exit
+   code 1. A code of `000` means the dashboard did not answer, even after
+   ten more tries a second apart; a line that ends with `curl exit status`
+   and a number means the request failed. 8092 is the port in
+   `nucleus.toml.example`; if `[ports] nucleus_dashboard` names another
+   port, set `port` to that one.
+
+   After the check passes, reload every dashboard tab opened before the
+   restart. The sidebar then shows only home and documents (and your
+   local pages); a tab left on `/usage` or `/status` shows no page
+   content, like any unknown path.
+4. **Check that `nucleus usage` is gone.**
+
+   ```sh
+   ./target/release/nucleus usage refresh; echo "exit status $?"
+   ```
+
+   It prints the command list and `Error: unknown command: usage`, then
+   `exit status 1`, the usual unknown-command answer. `nucleus --help` no
+   longer lists `usage`.
+5. **Delete the usage settings.** In `nucleus.toml`, delete the `[usage]`
+   section with its subtables (`[usage.prices."<model>"]`, their
+   `.long_context` tables, `[usage.guard]` and every
+   `[[usage.guard.point]]`), and every `usage_guard = …` line under a
+   `[[models.provider]]`. Until then each loads with one warning line:
+   `warning: ignoring the removed [usage] section in nucleus.toml` and
+   `warning: ignoring the removed usage_guard of [[models.provider]] in
+   nucleus.toml`. A provider with `usage_guard` is not refused, so the
+   fallback model is still chosen. This prints nothing once both are
+   gone:
+
+   ```sh
+   grep -n -E '^[[:space:]]*\[+[[:space:]]*usage[].[:space:]]|^[[:space:]]*usage_guard[[:space:]]*=' nucleus.toml
+   ```
+6. **The usage files stay on disk.** `memory/usage.db` with its `-wal`
+   and `-shm` files, the folder `memory/usage-limits/`,
+   `memory/usage-refresh.lock`, `memory/usage-refresh.log` and the folder
+   `memory/opencode-run-usage/` stay where they are; nothing reads or
+   writes them any more, and `nucleus stores` neither opens nor copies
+   `usage.db`. This round deletes nothing. The scheduled backup keeps
+   copying `memory/usage.db`, like any SQLite file under `memory/`, as
+   long as it is there.
+7. **Sessions started before the install.** A tool-free session that
+   Nucleus started before the install keeps the settings it started
+   with, and so its status line, until it ends. That status line runs
+   `<the workspace's target/release/nucleus> usage limit-reading`. Once
+   the new binary is installed the command gets the unknown-command
+   answer: it prints nothing on standard output and exits with status 1,
+   so the session's status line shows no limit reading. If the binary at
+   that path is gone, the command fails the same way. Nothing needs to be
+   done; sessions started after the install have no status line from
+   Nucleus.
+8. **The WhatsApp bot needs no restart.** This round changes nothing
+   under `messaging/whatsapp`: from the workspace root,
+   `git diff --stat 4f690a53 HEAD -- messaging/whatsapp` prints nothing
+   on this round's branch, so the round does not change the code the bot
+   runs. `build.sh` does not restart it.
+
 ### Remove retired settings
 
 Both installs no longer have the ADR-040 approval hooks; the script that
