@@ -1174,8 +1174,8 @@ changes. Do the steps below on each install, from the workspace root.
    status route:
 
    ```sh
-   for path in "/api/home/calendar?date=$(date +%F)&period=week" /usage/api/status; do
-     command curl -q -s --noproxy '*' -o /dev/null -w "%{http_code} $path\n" --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "http://127.0.0.1:8092$path"
+   for route in "/api/home/calendar?date=$(date +%F)&period=week" /usage/api/status; do
+     command curl -q -s --noproxy '*' -o /dev/null -w "%{http_code} $route\n" --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "http://127.0.0.1:8092$route"
    done
    ```
 
