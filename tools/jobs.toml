@@ -74,14 +74,6 @@ calendar = [{ hour = 4, minute = 0 }]
 log = "distiller.log"
 
 [[job]]
-name = "gmail-metabolism"
-description = "Nucleus inbox sweep"
-command = ["{bin}", "gmail-metabolism"]
-claude = true
-interval = 3600
-log = "gmail-metabolism.log"
-
-[[job]]
 name = "vault-check"
 description = "Nucleus weekly vault check (ADR-035)"
 notes = """

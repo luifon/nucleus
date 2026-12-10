@@ -52,7 +52,6 @@ changes; orphan templates are pruned within the instance's own prefix.
 | `whatsapp` | KeepAlive |
 | `nucleus-dashboard` | KeepAlive |
 | `distiller` | 04:00 |
-| `gmail-metabolism` | StartInterval 3600 |
 | `vault-check` | StartInterval 3600 (runs when `[vault_check] cron` is due) |
 | `bot-restart` | 04:00 |
 | `backup` | :00/:15/:30/:45 (runs when `[backup] cron` is due) |

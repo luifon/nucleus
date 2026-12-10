@@ -34,21 +34,6 @@ diary_key     = "whatsapp"
 persona_venue = "whatsapp"
 capabilities  = ["rotates"]
 
-# ── scheduled (launchd-cron domain jobs that drive Claude) ──
-
-[[agent]]
-name          = "gmail-metabolism"
-class         = "scheduled"
-launch        = "launchd-cron"
-runtime       = "rust"
-launchd_label = "dev.nucleus.gmail-metabolism"
-# Renamed from nucleus-jarvis (Rule 7 — venue, not persona).
-tmux_session  = "nucleus-gmail"
-schedule      = "0 * * * *"
-log_path      = "memory/gmail-metabolism.log"
-diary_key     = "gmail-metabolism"
-persona_venue = "gmail"
-
 # ── maintenance (read other agents' diaries → durable artifacts) ──
 
 [[agent]]

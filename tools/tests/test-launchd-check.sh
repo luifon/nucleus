@@ -82,8 +82,8 @@ assert_contains "$OUT" "$LWCR_LINE"
 test_case "without flags: no kickstart, no bootout, no install call"
 setup_sandbox
 add_job reminders-tick 60
-add_job gmail-metabolism 3600
-job_set gmail-metabolism lwcr "$LWCR_LINE"
+add_job distiller 3600
+job_set distiller lwcr "$LWCR_LINE"
 run_script "$CHECK"
 assert_eq "$RC" 1
 assert_not_contains "$(log_of launchctl)" "kickstart"
@@ -92,16 +92,16 @@ assert_eq "$(log_of install)" ""
 
 test_case "--repair reinstalls a flagged job with no pid, not one with a pid"
 setup_sandbox
-add_job gmail-metabolism 3600
+add_job distiller 3600
 add_job whatsapp
-job_set gmail-metabolism lwcr "$LWCR_LINE"
+job_set distiller lwcr "$LWCR_LINE"
 job_set whatsapp lwcr "$LWCR_LINE"
 job_set whatsapp pid 777
 run_script "$CHECK" --repair
 assert_eq "$RC" 1
-assert_eq "$(log_of install)" "install.sh gmail-metabolism"
-assert_matches "$OUT" "PASS  dev.nucleus.gmail-metabolism — LWCR flags, reinstalled"
-assert_matches "$OUT" "PASS  dev.nucleus.gmail-metabolism — loaded"
+assert_eq "$(log_of install)" "install.sh distiller"
+assert_matches "$OUT" "PASS  dev.nucleus.distiller — LWCR flags, reinstalled"
+assert_matches "$OUT" "PASS  dev.nucleus.distiller — loaded"
 assert_matches "$OUT" "WARN  dev.nucleus.whatsapp — LWCR flags, but it has a running process"
 assert_matches "$OUT" "FAIL  dev.nucleus.whatsapp — LWCR flags"
 assert_not_contains "$(log_of launchctl)" "bootout"
@@ -145,14 +145,14 @@ test_case "--start selects jobs by StartInterval <= 60 from the plist"
 setup_sandbox
 add_job reminders-tick 60
 add_job news-fetcher 30
-add_job gmail-metabolism 3600
+add_job distiller 3600
 add_job nucleus-dashboard
 run_script "$CHECK" --start
 assert_eq "$RC" 0
 kicks="$(log_of launchctl | grep kickstart)"
 assert_contains "$kicks" "dev.nucleus.reminders-tick"
 assert_contains "$kicks" "dev.nucleus.news-fetcher"
-assert_not_contains "$kicks" "gmail-metabolism"
+assert_not_contains "$kicks" "distiller"
 assert_not_contains "$kicks" "nucleus-dashboard"
 assert_not_contains "$kicks" "-k"
 
