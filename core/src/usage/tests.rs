@@ -421,6 +421,76 @@ async fn labels_from_the_frozen_stores_stay_when_the_files_go() {
     assert_eq!(read(open(&fx.ws).await.unwrap()).await, want);
 }
 
+/// ADR-052, eleventh round: a stored label keeps the rank its source had
+/// before (`venue-db` < `session-index` < `run-log` < `reminder-fire`).
+/// A label from a source that still exists replaces it only when that
+/// source ranks at least as high.
+#[tokio::test]
+async fn a_stored_label_is_replaced_only_by_a_source_of_at_least_its_rank() {
+    let fx = fixture().await;
+    refresh(&fx.ws, &fx.cfg, RefreshOptions::default()).await.unwrap();
+    let pool = open(&fx.ws).await.unwrap();
+    for sql in [
+        // Stored labels of removed sources, both named again below.
+        "UPDATE sessions SET agent='reminders-fire', label_source='reminder-fire', reminder_id=7 WHERE session_id='s-fire'",
+        "UPDATE sessions SET agent='indexed-agent', label_source='session-index' WHERE session_id='s-main'",
+        // Ordinary labels of sources that still exist.
+        "UPDATE sessions SET agent='whatsapp', label_source='venue-db' WHERE session_id='s-wt'",
+        "UPDATE sessions SET agent='fork-agent', label_source='run-log' WHERE session_id='s-fork'",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    // The run log names s-fire and s-wt; a venue database names s-main and s-fork.
+    let logs = fx.ws.join("memory/logs/other-agent");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("runs.jsonl"),
+        concat!(
+            r#"{"run_id":"r2","agent":"other-agent","session_id":"s-fire"}"#,
+            "\n",
+            r#"{"run_id":"r3","agent":"other-agent","session_id":"s-wt"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let venue = crate::db::open(&fx.ws.join("memory/whatsapp.db")).await.unwrap();
+    for sql in [
+        "CREATE TABLE chat_sessions (chat_id TEXT PRIMARY KEY, session_id TEXT)",
+        "INSERT INTO chat_sessions VALUES ('chat-a', 's-main'), ('chat-b', 's-fork')",
+    ] {
+        sqlx::query(sql).execute(&venue).await.unwrap();
+    }
+    venue.close().await;
+
+    refresh(&fx.ws, &fx.cfg, RefreshOptions::default()).await.unwrap();
+    let pool = open(&fx.ws).await.unwrap();
+    let rows: Vec<(String, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT session_id, agent, label_source, reminder_id FROM sessions
+          WHERE session_id IN ('s-fire','s-main','s-wt','s-fork') ORDER BY session_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let row = |sid: &str, agent: &str, source: &str, rid: Option<i64>| {
+        (sid.to_string(), Some(agent.to_string()), Some(source.to_string()), rid)
+    };
+    assert_eq!(
+        rows,
+        vec![
+            // A stored reminder-fire label outranks the run log.
+            row("s-fire", "reminders-fire", "reminder-fire", Some(7)),
+            // A stored run-log label outranks a venue database.
+            row("s-fork", "fork-agent", "run-log", None),
+            // A stored session-index label outranks a venue database.
+            row("s-main", "indexed-agent", "session-index", None),
+            // An ordinary run-log label still replaces a venue-db label.
+            row("s-wt", "other-agent", "run-log", None),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn refresh_is_refused_while_another_holds_the_lock_and_never_steals_it() {
     let fx = fixture().await;

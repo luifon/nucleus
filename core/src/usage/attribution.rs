@@ -18,6 +18,13 @@
 //! reminder id they gave before stays in `usage.db`, and so do the rows of
 //! `reminders_meta`; a session that only they labelled shows without a
 //! label when `usage.db` is built again.
+//!
+//! A stored label keeps the rank its source had in the order before the
+//! eleventh round (`venue-db` < `session-index` < `run-log` <
+//! `reminder-fire`): [`apply`] replaces it only with a label whose source
+//! ranks at least as high. So a stored `reminder-fire` label is never
+//! replaced, and a stored `session-index` label is replaced by a run-log
+//! label but not by a venue database label.
 
 use anyhow::Result;
 use sqlx::SqlitePool;
@@ -69,13 +76,30 @@ pub async fn collect(workspace_root: &Path) -> HashMap<String, Label> {
     out
 }
 
+/// The rank of a label source in the order before ADR-052's eleventh
+/// round, as an SQL expression over `col`. A source outside that order
+/// (no label, or `task-workdir`) ranks lowest.
+fn rank_sql(col: &str) -> String {
+    format!(
+        "CASE {col} WHEN 'venue-db' THEN 1 WHEN 'session-index' THEN 2 \
+         WHEN 'run-log' THEN 3 WHEN 'reminder-fire' THEN 4 ELSE 0 END"
+    )
+}
+
 /// Write the labels onto known sessions. Labels are sticky: a session
-/// absent from every source keeps its label and its reminder id.
+/// absent from every source keeps its label and its reminder id, and a
+/// stored label is replaced only by one whose source ranks at least as
+/// high (see the module comment).
 pub async fn apply(pool: &SqlitePool, workspace_root: &Path, labels: &HashMap<String, Label>) -> Result<usize> {
+    let update = format!(
+        "UPDATE sessions SET agent = ?1, label_source = ?2 WHERE session_id = ?3 AND {} <= {}",
+        rank_sql("label_source"),
+        rank_sql("?2"),
+    );
     let mut tx = pool.begin().await?;
     let mut n = 0;
     for (sid, l) in labels {
-        let res = sqlx::query("UPDATE sessions SET agent = ?1, label_source = ?2 WHERE session_id = ?3")
+        let res = sqlx::query(&update)
             .bind(&l.agent)
             .bind(l.source)
             .bind(sid)
