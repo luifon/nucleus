@@ -29,8 +29,8 @@ Services (run by launchd):
   dashboard             web dashboard + API
   vault-sync stignore   write the credential-exclusion block into the vault's .stignore
   deploy <sub>          job templates from tools/jobs.toml (units)
-  instance check        outward actions of this instance; refuses a wrong test instance
-  models show           the table of models per level and the latest choice per level
+  instance check        check that the WhatsApp personas of the selected jobs resolve
+  models show           providers and their allowed models, the Claude Code fallback and the account-default note
 
 Operator tools:
   vault-search          FTS5 search over the Obsidian vault
