@@ -32,8 +32,8 @@ A pre-implementation survey corrected several premises in the original draft:
 - **tmux+claude raw output was never lost — only un-indexed.** A session's
   transcript at `~/.claude/projects/<cwd>/<session-id>.jsonl` **survives the
   window being killed** (`claude_session.rs`). The fix is to *index* it, not
-  to `tee` the TUI (ANSI redraw garbage) or copy transcripts (OpenClaw's
-  landfill footgun, [[ADR-004]]).
+  to `tee` the TUI (ANSI redraw garbage) or copy transcripts (the earlier
+  agent platform's landfill footgun, [[ADR-004]]).
 - **Runtime "kind" is two axes.** `news-fetcher` / `distiller` /
   `gmail-metabolism` are launchd-cron-*triggered* but *execute* in tmux+claude.
 - **Everything is an agent.** The differences (daemon vs cron vs pool vs fire)
