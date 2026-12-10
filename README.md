@@ -1432,19 +1432,50 @@ root. Each block works in bash and in zsh. No step deletes a data file.
 3. **Check that the job is gone.** On a Mac:
 
    ```sh
-   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
-   launchctl print "gui/$(id -u)/$prefix.gmail-metabolism"
+   (
+     prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+     label="$prefix.gmail-metabolism"
+     plist="$HOME/Library/LaunchAgents/$label.plist"
+     ok=yes
+     launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; rc=$?
+     case "$rc" in
+       113) echo "not loaded: $label" ;;
+       0) echo "still loaded: $label"; ok=no ;;
+       *) echo "launchctl print ended with exit status $rc: the state of $label is not known"; ok=no ;;
+     esac
+     if [ -e "$plist" ] || [ -L "$plist" ]; then echo "still there: $plist"; ok=no; else echo "no file: $plist"; fi
+     [ "$ok" = yes ] || { echo "CHECK FAILED: the inbox-sweep job is not gone. Run step 2 again and read its lines."; exit 1; }
+     echo "Check passed: the inbox-sweep job is gone."
+   )
    ```
 
-   It prints `Could not find service` and the label. On Linux:
+   On Linux:
 
    ```sh
-   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
-   unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
-   systemctl --user status "$unit-gmail-metabolism.timer" "$unit-gmail-metabolism.service"
+   (
+     prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+     unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+     dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+     ok=yes
+     for u in "$unit-gmail-metabolism.timer" "$unit-gmail-metabolism.service"; do
+       load="$(systemctl --user show "$u" -p LoadState --value 2>&1)"; rc=$?
+       active="$(systemctl --user show "$u" -p ActiveState --value 2>&1)" || rc=$?
+       if [ "$rc" != 0 ]; then echo "systemctl --user show $u failed (exit status $rc): $load $active"; ok=no
+       elif [ "$load" = not-found ] && { [ "$active" = inactive ] || [ "$active" = failed ]; }; then echo "not loaded: $u"
+       else echo "still known to the user manager: $u (LoadState=$load, ActiveState=$active)"; ok=no; fi
+       if [ -e "$dir/$u" ] || [ -L "$dir/$u" ]; then echo "still there: $dir/$u"; ok=no; fi
+     done
+     [ "$ok" = yes ] || { echo "CHECK FAILED: the inbox-sweep units are not gone. Run step 2 again and read its lines."; exit 1; }
+     echo "Check passed: the inbox-sweep units are gone."
+   )
    ```
 
-   It prints `Unit … could not be found.` for both units.
+   Each block ends with `Check passed:` and exit code 0 only when the
+   service manager no longer knows the job and its files are gone;
+   otherwise it names what is left, ends with `CHECK FAILED:` and exit
+   code 1. A `launchctl` or `systemctl` command that fails (for example
+   `Failed to connect to bus`) fails the check too: it does not count as
+   a job that is gone.
 4. **Restart the dashboard job.** `build.sh` restarts a loaded or active
    dashboard job, but before the web app is rebuilt. Restart it again.
    Run only the block for your machine.
@@ -1647,10 +1678,12 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    done; sessions started after the install have no status line from
    Nucleus.
 10. **The WhatsApp bot needs no restart.** Round 14 changes nothing
-    under `messaging/whatsapp`: from the workspace root,
-    `git diff --stat 4f690a53 HEAD -- messaging/whatsapp` prints nothing
-    on this round's branch, so the code the bot runs is the same as at
-    the end of round 13. `build.sh` does not restart it.
+    under `messaging/whatsapp`: from the workspace root, `git diff
+    --exit-code --stat 4f690a53 HEAD -- messaging/whatsapp` prints
+    nothing and ends with exit code 0 on this round's branch (a change
+    there prints the changed files and ends with exit code 1), so the
+    code the bot runs is the same as at the end of round 13. `build.sh`
+    does not restart it.
 
 ### Remove retired settings
 
