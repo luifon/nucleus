@@ -1274,6 +1274,11 @@ changes. Do the steps below on each install, from the workspace root.
      for db in reminders session_index chat; do
        rm -f "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"
      done
+     left=""
+     for db in reminders session_index chat; do
+       for f in "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"; do [ ! -e "$f" ] || left="$left $f"; done
+     done
+     [ -z "$left" ] || { echo "FAILED: these files could not be deleted and are still there:$left. The copies are in $dest."; exit 1; }
      if rmdir "$dest" 2>/dev/null; then echo "Done: none of the three files was present."; else echo "Done: the files are deleted; the copies are in $dest."; fi
    )
    ```
@@ -1290,6 +1295,10 @@ changes. Do the steps below on each install, from the workspace root.
      files, and copies and deletes nothing. A `-wal` file can hold rows
      that are in no copy. Move those files out of `memory/` into a folder
      of your own and keep them, then run the step again.
+   - After the delete, the block checks that none of the files is left.
+     When one is (for example because `memory/` does not allow the
+     delete), it prints a `FAILED:` line that names the files and the
+     copy folder, and ends with exit code 1. The copies stay.
    - It needs the `sqlite3` command. macOS includes it; on Linux, install
      your distribution's `sqlite3` package. Without it the block stops
      before it copies or deletes anything.
