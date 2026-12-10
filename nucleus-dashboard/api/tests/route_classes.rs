@@ -106,11 +106,7 @@ async fn every_route_answers_by_its_class() {
         std::env::set_var("NUCLEUS_USER_NAME", "op");
         std::env::set_var("NUCLEUS_WORKSPACE_ROOT", &ws);
         std::env::set_var("NUCLEUS_TIER2_DIR", ws.join("t2"));
-        // The read handlers that ask docker and tmux find nothing.
-        std::env::set_var("DOCKER_HOST", format!("unix://{}", root.join("no-docker.sock").display()));
-        std::env::set_var("TMUX_TMPDIR", root.join("tmux"));
     }
-    std::fs::create_dir_all(root.join("tmux")).unwrap();
     std::env::set_current_dir(&ws).unwrap();
     let settings = nucleus_core::config::Settings::load().unwrap();
     let app = nucleus_dashboard::build_app(&settings, &root.join("web")).await.unwrap();
