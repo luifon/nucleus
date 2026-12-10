@@ -1373,8 +1373,12 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    `cp -R nucleus-dashboard/web/dist/. <that folder>/`. The check in step
    5 fails when the dashboard still serves the old bundle.
 2. **Stop and remove the inbox-sweep job.** Run only the block for your
-   machine. On a machine that never had the job, each block ends without
-   an error.
+   machine. Each block hands the job to the job installer
+   (`--remove-job gmail-metabolism`), which checks the files and the
+   loaded job before it stops or deletes anything. To see first what it
+   would do, run the installer's command with `--dry-run` added. On a
+   machine that never had the job, the installer prints `already
+   removed:` and the job's name, and the block ends with `Done:`.
 
    On a Mac (launchd). The job's label is `<prefix>.gmail-metabolism`,
    and its plist is `~/Library/LaunchAgents/<prefix>.gmail-metabolism.plist`
@@ -1382,10 +1386,19 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    `dev.nucleus`):
 
    ```sh
-   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
-   launchctl bootout "gui/$(id -u)/$prefix.gmail-metabolism" 2>/dev/null || true
-   rm -f "$HOME/Library/LaunchAgents/$prefix.gmail-metabolism.plist"
+   (
+     ./tools/launchd/install.sh --remove-job gmail-metabolism || { rc=$?; echo "FAILED: the installer ended with exit status $rc and did not remove the inbox-sweep job. It deletes the plist only after the job stopped; read its lines above."; exit 1; }
+     echo "Done: the inbox-sweep job is stopped and its plist deleted, or it was not there."
+   )
    ```
+
+   The installer stops nothing and deletes nothing, and the block ends
+   with `FAILED:`, when the plist does not carry this instance's
+   ownership marker, when a job of that label is loaded but the plist is
+   missing, or when the loaded job does not come from that plist (`loaded
+   job … does not identify …`). It deletes the plist only after the job
+   stopped; when the stop fails, it ends with an error and the plist
+   stays.
 
    On Linux (systemd user units). The units are
    `nucleus-gmail-metabolism.timer` and `nucleus-gmail-metabolism.service`,
@@ -1393,21 +1406,29 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    `nucleus`, in `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/`:
 
    ```sh
-   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
-   unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
-   for u in "$unit-gmail-metabolism.timer" "$unit-gmail-metabolism.service"; do
-     systemctl --user disable --now "$u" 2>/dev/null || true
-     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$u"
-   done
-   systemctl --user daemon-reload
+   (
+     ./tools/systemd/install.sh --remove-job gmail-metabolism || { rc=$?; echo "FAILED: the installer ended with exit status $rc and did not remove the inbox-sweep job. It deletes a unit's file only after that unit stopped; read its lines above."; exit 1; }
+     echo "Done: the inbox-sweep units are stopped and their files deleted, or they were not there."
+   )
    ```
 
-   The installers do the same with a check that the files are theirs:
-   `./tools/launchd/install.sh --remove-job gmail-metabolism` or
-   `./tools/systemd/install.sh --remove-job gmail-metabolism` (preview
-   with `--dry-run`). If a sweep was running when the job stopped, its
-   tmux session may be left: `tmux kill-session -t nucleus-gmail
-   2>/dev/null || true` closes it.
+   The installer stops nothing and deletes nothing, and the block ends
+   with `FAILED:`, when a unit file does not carry this instance's
+   ownership marker, when the user manager has a unit of that name loaded
+   from another file, or when a unit still runs without its file. It
+   stops and disables the timer, then the service, and deletes each
+   file only after its unit stopped; when a stop fails, it ends with an
+   error and that unit's file stays. Then it reloads the user manager.
+
+   With a custom `NUCLEUS_LAUNCHD_PREFIX`, either installer reads the
+   names from `target/release/nucleus`, which step 1 installed. If the
+   installer refuses a file as unowned (an older installer wrote it
+   without the ownership marker), it changed nothing: decide by reading
+   the file, as for the service watch at the start of "Remove features
+   retired by ADR-052", not by a script. If a sweep was running when the
+   job stopped, its tmux session may be left: `tmux kill-session -t
+   nucleus-gmail` closes it (it answers `can't find session` when there
+   is none).
 3. **Check that the job is gone.** On a Mac:
 
    ```sh
