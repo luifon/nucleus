@@ -1536,17 +1536,30 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    restart. The sidebar then shows only home and documents (and your
    local pages); a tab left on `/usage` or `/status` shows no page
    content, like any unknown path.
-6. **Check that the removed commands are gone.**
+6. **Check that the removed commands are gone.** The check reads only
+   the command list (`nucleus --help`); it never runs either command,
+   because the build before this round would act on them: `nucleus
+   gmail-metabolism` runs the inbox sweep, which labels and trashes mail,
+   and `nucleus usage refresh` writes `memory/usage.db`.
 
    ```sh
-   ./target/release/nucleus gmail-metabolism; echo "exit status $?"
-   ./target/release/nucleus usage refresh; echo "exit status $?"
+   (
+     listing="$(./target/release/nucleus --help 2>&1)"; rc=$?
+     if [ "$rc" != 0 ]; then printf '%s\n' "$listing"; echo "FAILED: ./target/release/nucleus --help ended with exit status $rc."; exit 1; fi
+     printf '%s\n' "$listing" | grep -q '^Usage: nucleus ' || { printf '%s\n' "$listing"; echo "FAILED: ./target/release/nucleus --help did not print the command list."; exit 1; }
+     left="$(printf '%s\n' "$listing" | grep -E '^[[:space:]]+(gmail-metabolism|usage)([[:space:]]|$)')"
+     if [ -n "$left" ]; then printf '%s\n' "$left"; echo "FAILED: ./target/release/nucleus still lists the commands above: it is the build before this round. Run step 1 again."; exit 1; fi
+     echo "Check passed: the command list names neither gmail-metabolism nor usage."
+   )
    ```
 
-   Each prints the command list and `Error: unknown command:
-   gmail-metabolism` or `Error: unknown command: usage` on standard
-   error, nothing on standard output, then `exit status 1`: the usual
-   unknown-command answer. `nucleus --help` names neither command.
+   It ends with `Check passed:` and exit code 0 when the installed
+   binary's command list names neither command, and otherwise with a
+   line that starts with `FAILED:` and exit code 1; when the old build is
+   still installed, the lines above it are the two commands' lines of
+   the list. The new build answers either command with the usual
+   unknown-command answer (`Error: unknown command: gmail-metabolism`,
+   `Error: unknown command: usage`, exit status 1).
 7. **Delete the settings.** Do this only after step 1: the previous
    binary does not load a `nucleus.toml` without `[gmail]`.
    - In `nucleus.toml`, delete the `[gmail]` section with everything
