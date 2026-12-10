@@ -963,7 +963,8 @@ the two were merged into one round with one install.
 **Removed: the Status page.**
 
 - The page (`/status`) with its health, container and tunnel tiles, its
-  API client, and the polling hook only it used.
+  API client, the polling hook only it used, and the shared tile
+  component (`components/Tile.tsx`) only those tiles used.
 - Its routes `/api/dashboard/health`, `/docker` and `/tunnel` with their
   handler, state and wire types (`HealthOverview`, `HealthCheck`,
   `DockerResp`, `DockerContainer`, `TunnelResp`), the tunnel probe of the
@@ -977,8 +978,12 @@ the two were merged into one round with one install.
 
 - The focus timer and every other Home widget, and the `/api/home`
   routes.
-- `StatusPill` and `Tile`: the Home widgets and the Documents page use
-  them.
+- `StatusPill`: the Documents page uses it. (Corrected 2026-12-10: this
+  line said that `StatusPill` and the shared `Tile` stay because the Home
+  widgets and the Documents page use them. Neither uses that `Tile`: the
+  Home widgets have their own `Tile` in `components/home/shared.tsx`,
+  and the Documents page has `DocumentTile`. The Status page's tiles
+  were its only callers, so `components/Tile.tsx` was removed as well.)
 - `/api/health`, the open infra route that install checks use.
 - `public_urls`: the dashboard reads it for its own origins (ADR-053).
 - The session settings' `permissions.deny`, the file-tool deny rules of
