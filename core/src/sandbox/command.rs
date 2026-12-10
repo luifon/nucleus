@@ -26,16 +26,8 @@
 //! afterwards; read access to the system folders and to the toolchain paths
 //! the repository lists (`[[work.repos]] sandbox_read_paths`); nothing else
 //! of the home folder; no network unless `sandbox_network = true`.
-//!
-//! Before every command the same sandbox runs a probe ([`probe`]): `touch`
-//! must create a file in the checkout and must fail to create one next to
-//! the private folder and one in a folder that is not bound, each checked by
-//! `touch`'s exit status and on the host from outside. The command runs as
-//! sandboxed only when all three hold. Only this code sets
-//! `CommandRun::sandboxed`.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{bail, Context, Result};
 
@@ -325,7 +317,7 @@ pub fn wrapped(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandP
             // cannot rearrange the filesystem namespace or do other more
             // complex namespace modification") needs a user namespace, so it
             // is asked for, not tried: a bubblewrap that cannot make one
-            // fails the probe and the command does not run (fail closed).
+            // fails and the command does not run (fail closed).
             let mut a: Vec<String> = vec!["--unshare-all".into(), "--unshare-user".into(), "--disable-userns".into()];
             if policy.network {
                 a.push("--share-net".into());
@@ -463,112 +455,6 @@ pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: 
             (pin.path.clone(), a)
         }
     }
-}
-
-/// The private folder of one command, next to its checkout, with `tmp` and
-/// `cache`; removed when dropped.
-pub struct Private(pub PathBuf);
-
-impl Private {
-    pub fn new(checkout: &Path) -> Result<Private> {
-        let name = format!("{}.sbx-{}", checkout.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), uuid::Uuid::new_v4().simple());
-        let dir = checkout.parent().context("the checkout has no parent")?.join(name);
-        std::fs::create_dir_all(dir.join("tmp"))?;
-        std::fs::create_dir_all(dir.join("cache"))?;
-        Ok(Private(dir.canonicalize()?))
-    }
-}
-
-impl Drop for Private {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Where the probe's write program is taken from: `touch` of the system
-/// (coreutils on Linux, `/usr/bin/touch` on macOS), present on a minimal
-/// system, inside a folder the sandbox reads.
-pub const TOUCH_PATHS: &[&str] = &["/usr/bin/touch", "/bin/touch"];
-
-/// The probe step that refused the sandbox, and what was observed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbeFailure {
-    pub step: &'static str,
-    pub observed: String,
-}
-
-impl std::fmt::Display for ProbeFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the sandbox probe failed at \"{}\": {}", self.step, self.observed)
-    }
-}
-impl std::error::Error for ProbeFailure {}
-
-/// Run `touch <path>` inside the sandbox and return its exit status. The
-/// shell only starts the program (`exec`): the status is `touch`'s own (or
-/// 126/127 when it cannot be started), never a shell builtin's.
-async fn touch_inside(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandPolicy, touch: &Path, path: &Path) -> Result<Option<i32>> {
-    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-    let cmd = format!("exec {} -- {}", q(touch), q(path));
-    let (_, args) = wrapped(m, checkout, private, policy, &[], &cmd);
-    let prog = m.program()?;
-    let st = tokio::process::Command::new(&prog)
-        .args(&args)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .with_context(|| format!("the sandbox tool {} did not start", prog.display()))?;
-    Ok(st.code())
-}
-
-/// Check that the sandbox applies. Three writes, each by `touch` (a
-/// program, [`TOUCH_PATHS`]) inside the sandbox, each judged by `touch`'s
-/// exit status and by looking at the host from outside afterwards:
-/// 1. a new file in the checkout: `touch` must succeed and the file must
-///    exist on the host (so a sandbox that refuses everything, or does not
-///    start, never counts as applied);
-/// 2. a file next to the private folder (on Linux its parent is a folder
-///    bubblewrap makes on its own root for the bind; the root must be
-///    read-only): `touch` must fail and the host path must not exist;
-/// 3. a file in a host folder the probe makes and does not bind: the same.
-///
-/// No step depends on how a shell treats a failed builtin (the second run on
-/// Linux: bash as `sh` exits when `: > file` fails). `Ok(())` when it applied.
-pub async fn probe(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandPolicy) -> Result<()> {
-    let touch = TOUCH_PATHS.iter().map(Path::new).find(|p| p.is_file()).context("no touch program at /usr/bin/touch or /bin/touch")?;
-    let inside = checkout.join(format!(".nucleus-sandbox-probe-{}", uuid::Uuid::new_v4().simple()));
-    let beside = private.with_extension("probe");
-    let unbound_dir = private.with_extension("probe-dir");
-    let unbound = unbound_dir.join("f");
-    let _ = std::fs::remove_file(&beside);
-    std::fs::create_dir_all(&unbound_dir).with_context(|| format!("making {}", unbound_dir.display()))?;
-    let result = async {
-        let fail = |step: &'static str, observed: String| Err(anyhow::Error::new(ProbeFailure { step, observed }));
-        let st = touch_inside(m, checkout, private, policy, touch, &inside).await?;
-        let made = inside.exists();
-        if st != Some(0) || !made {
-            return fail(
-                "create a file in the checkout",
-                format!("touch exited {st:?}; the file exists on the host: {made} (expected: exit 0, file present)"),
-            );
-        }
-        for (step, path) in [("create a file next to the private folder", &beside), ("create a file in a folder that is not bound", &unbound)] {
-            let st = touch_inside(m, checkout, private, policy, touch, path).await?;
-            let on_host = path.exists();
-            if on_host || st == Some(0) || matches!(st, Some(126) | Some(127) | None) {
-                return fail(step, format!("touch exited {st:?}; the file exists on the host: {on_host} (expected: a non-zero exit of touch, no file)"));
-            }
-        }
-        Ok(())
-    }
-    .await;
-    let _ = std::fs::remove_file(&inside);
-    let _ = std::fs::remove_file(&beside);
-    let _ = std::fs::remove_dir_all(&unbound_dir);
-    result
 }
 
 const CREDENTIAL_PATHS: &[&str] = &[
@@ -1218,61 +1104,44 @@ mod tests {
     }
 
     /// Review S-08: bubblewrap comes from a fixed root-owned path, and a
-    /// changed file is not started.
-    #[tokio::test]
-    async fn a_changed_sandbox_tool_is_never_started() {
+    /// changed file is not started. The start is the one the task runners
+    /// make (`runner::codex`, `runner::opencode`): `Mechanism::program()`,
+    /// then the tool with `wrapped_program`'s arguments. The stand-in tool
+    /// leaves a marker file when it runs.
+    #[test]
+    fn a_changed_sandbox_tool_is_never_started() {
+        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let tool = d.path().join("bwrap");
-        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+        let started = d.path().join("started");
+        let body = format!("#!/bin/sh\n: > '{}'\n", started.display());
+        std::fs::write(&tool, &body).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(pinned_system_tool(&tool).is_err(), "a file this user owns is refused");
-        let pin = crate::pinned_tool::Pin::new(&tool).unwrap();
-        std::fs::write(&tool, "#!/bin/sh\nexec \"$@\"\n").unwrap();
-        let m = Mechanism::Bwrap(pin);
-        let checkout = d.path().join("c");
-        std::fs::create_dir_all(&checkout).unwrap();
-        let private = Private::new(&checkout).unwrap();
-        let e = probe(&m, &checkout, &private.0, &CommandPolicy::default()).await.unwrap_err();
+        let m = Mechanism::Bwrap(crate::pinned_tool::Pin::new(&tool).unwrap());
+        let rs = RunnerSandbox {
+            checkout: d.path().join("c"),
+            private: d.path().join("p"),
+            reads: vec![],
+            ro_files: vec![],
+            deny_read: vec![],
+            checkout_read_only: false,
+        };
+        let start = |m: &Mechanism| -> anyhow::Result<std::process::ExitStatus> {
+            let program = m.program()?;
+            let (_, args) = wrapped_program(m, &rs, Path::new("/bin/true"), &[]);
+            Ok(std::process::Command::new(program).args(args).status()?)
+        };
+        // The pinned file as it was: it starts and leaves the marker.
+        assert!(start(&m).unwrap().success());
+        assert!(started.exists(), "the unchanged tool ran");
+        std::fs::remove_file(&started).unwrap();
+        // The same file changed after pinning: refused before any start.
+        std::fs::write(&tool, format!("{body}exit 0\n")).unwrap();
+        let e = start(&m).unwrap_err();
         assert!(format!("{e:#}").contains("executable-changed"), "{e:#}");
+        assert!(!started.exists(), "the changed tool did not run");
         assert!(!BWRAP_PATHS.iter().any(|p| !p.starts_with("/usr/bin/") && !p.starts_with("/bin/")), "never PATH");
-    }
-
-    /// A pinned stand-in for bubblewrap with this script body (it gets the
-    /// real bubblewrap arguments).
-    fn script_bwrap(dir: &Path, body: &str) -> Mechanism {
-        let tool = dir.join("fake-bwrap");
-        std::fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
-        Mechanism::Bwrap(crate::pinned_tool::Pin::new(&tool).unwrap())
-    }
-
-    /// The probe passes only when the write in the checkout succeeded AND
-    /// both writes outside were refused AND no host file appeared: a tool
-    /// that refuses everything (or does not start) fails at the first step,
-    /// a tool that applies nothing fails at the second, each with the step
-    /// and what was observed.
-    #[tokio::test]
-    async fn the_probe_needs_a_write_inside_and_refusals_outside() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().canonicalize().unwrap();
-        let checkout = root.join("c");
-        std::fs::create_dir_all(&checkout).unwrap();
-        let private = Private::new(&checkout).unwrap();
-        // Refuses everything.
-        let m = script_bwrap(&root, "exit 1");
-        let e = probe(&m, &checkout, &private.0, &CommandPolicy::default()).await.unwrap_err();
-        let f = e.downcast_ref::<ProbeFailure>().unwrap_or_else(|| panic!("{e:#}"));
-        assert_eq!(f.step, "create a file in the checkout", "{f}");
-        assert!(f.observed.contains("Some(1)"), "{f}");
-        // Applies nothing: runs the command after `--` on the host.
-        let m = script_bwrap(&root, "while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"");
-        let e = probe(&m, &checkout, &private.0, &CommandPolicy::default()).await.unwrap_err();
-        let f = e.downcast_ref::<ProbeFailure>().unwrap_or_else(|| panic!("{e:#}"));
-        assert_eq!(f.step, "create a file next to the private folder", "{f}");
-        assert!(f.observed.contains("exists on the host: true"), "{f}");
-        // The probe leaves nothing behind.
-        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left.len(), 3, "the checkout, the private folder, the tool: {left:?}");
-        assert_eq!(std::fs::read_dir(&checkout).unwrap().count(), 0);
     }
 
     /// Review S-07: a listed path that names a protected folder in another
