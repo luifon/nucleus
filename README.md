@@ -1585,13 +1585,35 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    `nucleus models fallback`, which the WhatsApp bot runs, reads only
    `[models]` and prints only the `usage_guard` line. A provider with
    `usage_guard` is not refused, so the fallback model is still chosen.
-   This check prints nothing once all of them are gone:
+   After the edit, check the settings from the workspace root:
 
    ```sh
-   grep -n -E '^[[:space:]]*\[+[[:space:]]*(gmail|usage)[].[:space:]]|^[[:space:]]*usage_guard[[:space:]]*=' nucleus.toml
-   grep -n -E '^[[:space:]]*(export[[:space:]]+)?NUCLEUS_(GMAIL_ACCOUNT|PERSONA_GMAIL)[[:space:]]*=' .env
-   ./target/release/nucleus models show 2>&1 | grep -F -e 'removed [gmail] section' -e 'removed [usage] section' -e 'removed usage_guard'
+   (
+     ok=yes
+     grep -H -n -E '^[[:space:]]*\[+[[:space:]]*(gmail|usage)[].[:space:]]|^[[:space:]]*usage_guard[[:space:]]*=' nucleus.toml; rc=$?
+     case "$rc" in 0) ok=no ;; 1) ;; *) echo "FAILED: could not read nucleus.toml (grep exit status $rc)."; exit 1 ;; esac
+     if [ -f .env ]; then
+       grep -H -n -E '^[[:space:]]*(export[[:space:]]+)?NUCLEUS_(GMAIL_ACCOUNT|PERSONA_GMAIL)[[:space:]]*=' .env; rc=$?
+       case "$rc" in 0) ok=no ;; 1) ;; *) echo "FAILED: could not read .env (grep exit status $rc)."; exit 1 ;; esac
+     fi
+     out="$(./target/release/nucleus models show 2>&1)"; rc=$?
+     if [ "$rc" != 0 ]; then printf '%s\n' "$out"; echo "FAILED: ./target/release/nucleus models show ended with exit status $rc: the settings do not load. Its whole output is above."; exit 1; fi
+     warn="$(printf '%s\n' "$out" | grep -F -e 'removed [gmail] section' -e 'removed [usage] section' -e 'removed usage_guard')"
+     [ -z "$warn" ] || { printf '%s\n' "$warn"; ok=no; }
+     [ "$ok" = yes ] || { echo "CHECK FAILED: the lines above name retired settings that are still there. Delete them, then run this check again."; exit 1; }
+     echo "Check passed: the settings load, and no retired key is left."
+   )
    ```
+
+   It prints each retired line still in `nucleus.toml` or `.env` (with
+   the file name and line number) and each warning of `nucleus models
+   show`, then `CHECK FAILED:` and exit code 1. When `nucleus models
+   show` fails (for example the binary before this round with `[gmail]`
+   deleted, or any other settings error), it prints that command's whole
+   output and a line that starts with `FAILED:`, and ends with exit code
+   1. Once every retired key is gone and the settings load, it prints one
+   line, `Check passed: the settings load, and no retired key is left.`,
+   and ends with exit code 0.
 8. **Files that stay on disk.** This step deletes nothing; it only
    names the files the two parts leave:
    - `memory/gmail.db` (the sender list and the sweep's progress mark)
