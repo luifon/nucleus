@@ -160,25 +160,15 @@ pub struct Provider {
     /// Sessions of this provider at a time; 0 = no limit beyond `[tasks]`.
     #[serde(default)]
     pub max_sessions: u32,
-    /// The usage guard protects this provider's weekly limit (ADR-049 §4.3,
-    /// C5): run tasks start on it only below the allowed share of
-    /// `[usage.guard]`. Unset: on for a `claude-code` provider (the
-    /// subscription the operator's own sessions use and the only one with a
-    /// reading), off otherwise. `true` on another runner is refused: no
-    /// reading of its limit exists.
-    #[serde(default)]
-    pub usage_guard: Option<bool>,
+    /// The usage guard was removed with the usage accounting (ADR-052,
+    /// fourteenth round, second part); an old `usage_guard` key, `true` or
+    /// `false`, loads with one warning and the table is not refused.
+    #[serde(default, rename = "usage_guard", skip_serializing, deserialize_with = "ignore_legacy_usage_guard")]
+    _legacy_usage_guard: (),
     /// The model check that read `model_list` was removed (ADR-052, third
     /// round); an old key loads with one warning.
     #[serde(default, rename = "model_list", skip_serializing, deserialize_with = "ignore_legacy_model_list")]
     _legacy_model_list: (),
-}
-
-impl Provider {
-    /// Whether the usage guard protects this provider.
-    pub fn guarded(&self) -> bool {
-        self.usage_guard.unwrap_or_else(|| RunnerId::parse(&self.runner) == Some(RunnerId::ClaudeCode))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -210,6 +200,17 @@ fn ignore_legacy_model_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -
     Ok(())
 }
 
+fn ignore_legacy_usage_guard<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| {
+        crate::config::warn_line(format_args!(
+            "warning: ignoring the removed usage_guard of [[models.provider]] in nucleus.toml"
+        ))
+    });
+    Ok(())
+}
+
 /// Why a table is refused. Code-owned texts; each starts with its rule's
 /// name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,7 +223,6 @@ pub enum TableError {
     NoTraining(String),
     BadDate { what: String, value: String },
     FallbackNotAllowed(String),
-    GuardWithoutReading(String),
 }
 
 impl std::fmt::Display for TableError {
@@ -237,7 +237,7 @@ impl std::fmt::Display for TableError {
             NoTraining(p) => write!(f, "models-no-training: provider {p} has no no_training = {{ checked_on, source }}: a provider is used only after its terms were read and exclude training on the operator's content"),
             BadDate { what, value } => write!(f, "models-bad-date: {what} is {value:?}, not a date YYYY-MM-DD"),
             FallbackNotAllowed(m) => write!(f, "models-fallback-not-allowed: claude_code_fallback is {m}, which is not an allowed model of a claude-code provider"),
-            GuardWithoutReading(p) => write!(f, "models-guard-without-reading: provider {p} states usage_guard = true, but only a claude-code provider has a reading of its weekly limit"),        }
+        }
     }
 }
 
@@ -273,9 +273,6 @@ impl ModelsConfig {
             task_runner(p)?;
             if p.runner == "opencode" {
                 crate::runner::opencode::validate_provider(p).map_err(|why| TableError::ThirdRunner(why))?;
-            }
-            if p.usage_guard == Some(true) && RunnerId::parse(&p.runner) != Some(RunnerId::ClaudeCode) {
-                return Err(TableError::GuardWithoutReading(p.name.clone()));
             }
             match &p.no_training {
                 None => return Err(TableError::NoTraining(p.name.clone())),
@@ -336,10 +333,6 @@ pub enum Chosen {
     Use(Choice),
     /// The default model failed to start for this work step.
     UsedUp,
-    /// No entry can start and at least one was passed over by the usage
-    /// guard (C5): the session waits; the text is the guard's code-owned
-    /// reason ("waiting for usage: …"), shown on the run page.
-    Held(String),
 }
 
 /// The key of an entry in a skip list: the provider (empty for the
@@ -351,12 +344,11 @@ pub fn skip_key(provider: Option<&str>, model: Option<&str>) -> (String, String)
 pub const OUTSIDE_GOAL_RESTRICTION: &str = "windowless credentials are not used for work from outside text";
 
 /// New work uses the configured Claude Code account and its default model.
-pub fn choose_default(guard: Option<&crate::usage::guard::Verdict>, skip: &[(String, String)]) -> Chosen {
+/// The usage guard that could hold it was removed (ADR-052, fourteenth
+/// round, second part).
+pub fn choose_default(skip: &[(String, String)]) -> Chosen {
     if skip.contains(&skip_key(None, None)) {
         return Chosen::UsedUp;
-    }
-    if let Some(verdict) = guard.filter(|verdict| verdict.holds()) {
-        return Chosen::Held(verdict.text());
     }
     Chosen::Use(Choice {
         provider: None,

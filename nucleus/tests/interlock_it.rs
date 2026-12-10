@@ -213,6 +213,34 @@ fn the_needs_you_command_is_removed() {
     assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
 }
 
+/// ADR-052 fourteenth round, second part: a provider that still states
+/// `usage_guard` loads with exactly one warning line, the table is not
+/// refused, and the fallback model is still given; the command otherwise
+/// runs as without the key.
+#[test]
+fn a_removed_usage_guard_loads_with_one_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
+    let example = include_str!("../../nucleus.toml.example");
+    std::fs::write(ws.join("nucleus.toml"), example).unwrap();
+    let (code, without) = run(&ws, &["models", "fallback"]);
+    assert_eq!(code, 0, "{without}");
+    assert!(without.contains("\"fallback\":\"claude-opus-4-8\""), "{without}");
+    let provider = "[[models.provider]]\nname = \"anthropic\"\n";
+    assert_eq!(example.matches(provider).count(), 1);
+    for value in ["true", "false"] {
+        std::fs::write(ws.join("nucleus.toml"), example.replacen(provider, &format!("{provider}usage_guard = {value}\n"), 1)).unwrap();
+        let (code, out) = run(&ws, &["models", "fallback"]);
+        assert_eq!(code, 0, "{out}");
+        let line = "warning: ignoring the removed usage_guard of [[models.provider]] in nucleus.toml\n";
+        assert_eq!(out.matches("warning:").count(), 1, "{out}");
+        assert_eq!(out.matches(line).count(), 1, "{out}");
+        assert_eq!(out.replacen(line, "", 1), without, "{out}");
+    }
+}
+
 /// ADR-052 fourteenth round, second part: `nucleus usage` is gone, the
 /// status line command `usage limit-reading` included; the binary answers
 /// each as an unknown command, writes nothing and does not list it.
