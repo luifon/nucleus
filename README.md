@@ -1094,7 +1094,7 @@ serves the removed status route.
    restart before it listens, so the check waits for it:
 
    ```sh
-   curl -q -s --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8092/api/dashboard/glances
+   command curl -q -s --noproxy '*' --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8092/api/dashboard/glances
    ```
 
    It prints `{"error":"no such API route: /api/dashboard/glances"}`.
