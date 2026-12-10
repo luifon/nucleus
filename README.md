@@ -1621,15 +1621,21 @@ root. Each block works in bash and in zsh. No step deletes a data file.
      for a later sweep on the external agent platform is decided later.
      On the Mac the log rotation (`memory/*.log`) may still rotate the
      log file.
-   - `memory/usage.db` with its `-wal` and `-shm` files, the folder
-     `memory/usage-limits/`, `memory/usage-refresh.lock`,
+   - `memory/usage.db` with its `-wal` and `-shm` files if it has them,
+     the folder `memory/usage-limits/`, `memory/usage-refresh.lock`,
      `memory/usage-refresh.log` and the folder
      `memory/opencode-run-usage/`.
 
-   Nothing reads or writes them any more, and `nucleus stores` neither
-   opens nor copies `gmail.db` or `usage.db`. The scheduled backup keeps
-   copying `memory/gmail.db` and `memory/usage.db`, like any SQLite file
-   under `memory/`, as long as they are there.
+   No Nucleus command uses them any more, and `nucleus stores` neither
+   opens nor copies `gmail.db` or `usage.db`. The one exception is the
+   scheduled backup: as long as `memory/gmail.db` and `memory/usage.db`
+   are there, it finds them like any SQLite file under `memory/` and
+   copies each with SQLite's online backup, for which it opens the file
+   for reading and writing. Their data is kept and is in every backup.
+   Their side files may not stay: when the backup's connection closes, SQLite
+   may move what a leftover `-wal` file holds into the database file and
+   delete the `-wal` and `-shm` files. The committed rows stay in the
+   database file.
 9. **Sessions started before the install.** A tool-free session that
    Nucleus started before the install keeps the settings it started
    with, and so its status line, until it ends. That status line runs

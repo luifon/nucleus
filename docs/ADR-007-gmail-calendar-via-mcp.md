@@ -1,6 +1,6 @@
 # ADR-007 — Gmail + Calendar via Claude.ai MCP (JARVIS persona)
 
-**2026-12-10:** The whole ADR is now history. Its calendar half (the reminders' calendar channel, `[gmail] calendar_default_duration_min` and `NUCLEUS_PERSONAL_EMAIL`) was removed in ADR-052's fourth round; the inbox sweep (the `messaging/gmail` crate, `nucleus gmail-metabolism`, its job, the `[gmail]` settings and `NUCLEUS_GMAIL_ACCOUNT`) was removed in ADR-052's round 14. `memory/gmail.db` stays on disk, unopened. A sweep of that mailbox may later run on the external agent platform, not in Nucleus.
+**2026-12-10:** The whole ADR is now history. Its calendar half (the reminders' calendar channel, `[gmail] calendar_default_duration_min` and `NUCLEUS_PERSONAL_EMAIL`) was removed in ADR-052's fourth round; the inbox sweep (the `messaging/gmail` crate, `nucleus gmail-metabolism`, its job, the `[gmail]` settings and `NUCLEUS_GMAIL_ACCOUNT`) was removed in ADR-052's round 14. `memory/gmail.db` stays on disk; only the scheduled backup still opens it, to copy it. A sweep of that mailbox may later run on the external agent platform, not in Nucleus.
 
 **Status:** Accepted (2026-05-15) — Implemented (2026-05-16; stamped retroactively 2026-06-12)
 

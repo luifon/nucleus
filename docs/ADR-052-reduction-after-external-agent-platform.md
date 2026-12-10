@@ -899,7 +899,9 @@ removal. Each removal is its own commit.
   name; the code accepts any name. The WhatsApp bot's persona tests do
   the same and are not changed (no change under `messaging/whatsapp`).
 - `memory/gmail.db` and `memory/gmail-metabolism.log` stay on disk.
-  Nothing reads them, and neither the code nor the install step deletes
+  No Nucleus command uses them apart from the scheduled backup, which
+  still copies `gmail.db` (see "Settings and files left by an install"
+  in the second part), and neither the code nor the install step deletes
   them. Whether the sender list in `gmail.db` is kept for a later sweep is
   the operator's decision.
 
@@ -998,12 +1000,19 @@ line: `warning: ignoring the removed [usage] section in nucleus.toml`. A
 provider that still has `usage_guard = true` or `false`, on any runner,
 loads with one warning line (`warning: ignoring the removed usage_guard of
 [[models.provider]] in nucleus.toml`); its table is not refused, so the
-fallback model is still chosen. `memory/usage.db` with its `-wal` and
-`-shm` files, `memory/usage-limits/`, `memory/usage-refresh.lock`,
-`memory/usage-refresh.log` and `memory/opencode-run-usage/` stay on disk;
-nothing reads or writes them, and the code deletes no file. The
-scheduled backup copies `memory/usage.db` like any SQLite file under
-`memory/` as long as it is there.
+fallback model is still chosen. `memory/usage.db`,
+`memory/usage-limits/`, `memory/usage-refresh.lock`,
+`memory/usage-refresh.log` and `memory/opencode-run-usage/` stay on disk,
+and the code deletes no file. No Nucleus command uses them, with one
+exception: the scheduled backup still finds `memory/usage.db` and
+`memory/gmail.db` like any SQLite file under `memory/`
+(`chores/backup/src/plan.rs`, `find_databases`) and copies each with
+SQLite's online backup, opening the file for reading and writing
+(`chores/backup/src/sqlite.rs`, `snapshot`). Their data is kept and is
+in every backup. Their `-wal` and `-shm` side files may not stay: when
+the backup's connection closes, SQLite may move what a leftover `-wal`
+file holds into the database file and delete both side files. The
+committed rows stay in the database file. The backup code is unchanged.
 
 **What the operator loses.** The Usage page and `nucleus usage`: no
 token or estimated-cost figures and no weekly-limit reading. The status
@@ -1141,7 +1150,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-001 | Amended 2026-12-10 (round 14): slice S10 (ADR-007) is removed: the calendar half in the fourth round, the inbox sweep in round 14. |
 | ADR-004 | Amended 2026-12-09 (ninth round): the dashboard's diary page and its API were removed; the diaries, their writers and the distiller are unchanged. |
 | ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
-| ADR-007 | Withdrawn 2026-12-10 (round 14): the inbox sweep, its job, its store registration and the `[gmail]` settings were removed; the calendar half had gone in the fourth round. `memory/gmail.db` stays on disk, unopened. |
+| ADR-007 | Withdrawn 2026-12-10 (round 14): the inbox sweep, its job, its store registration and the `[gmail]` settings were removed; the calendar half had gone in the fourth round. `memory/gmail.db` stays on disk; only the scheduled backup still opens it, to copy it. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
 | ADR-009 | Amended 2026-12-10 (round 14): the Gmail venue and `NUCLEUS_PERSONA_GMAIL` were removed; WhatsApp is the one venue. |
 | ADR-010 | Amended 2026-12-10 (round 14): the `gmail-metabolism` job, its agent entry and its settings were removed; the text still lists them as written. |
@@ -1155,7 +1164,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. Amended 2026-12-08 (eighth round): the unused Rust compaction lock was removed; the bot's lock and `tools/restart-bots.sh` are unchanged. |
 | ADR-030 | Amended 2026-12-10 (round 14): `gmail-metabolism` (`messaging/gmail`) is no longer a subcommand of the binary. |
 | ADR-031 | Withdrawn 2026-12-07 (sixth round). The news fetcher and page were removed. |
-| ADR-034 | Removed 2026-12-10 (fourteenth round, second part): `nucleus usage`, the usage page and its API, `core::usage`, `[usage]`, the distiller's refresh, the status line and the usage guard were removed; `memory/usage.db` stays on disk, unopened. Amended 2026-12-10 (eleventh round): the label reads of `chat.db`, `session_index.db` and `reminders.db` were removed; labels already in `usage.db` stay. |
+| ADR-034 | Removed 2026-12-10 (fourteenth round, second part): `nucleus usage`, the usage page and its API, `core::usage`, `[usage]`, the distiller's refresh, the status line and the usage guard were removed; `memory/usage.db` stays on disk; only the scheduled backup still opens it, to copy it. Amended 2026-12-10 (eleventh round): the label reads of `chat.db`, `session_index.db` and `reminders.db` were removed; labels already in `usage.db` stay. |
 | ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
 | ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. Amended 2026-12-08 (eighth round): off-site problems are no longer on a standing list; the alerts and `nucleus backup offsite report` stay. |

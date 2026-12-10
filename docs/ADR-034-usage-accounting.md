@@ -2,7 +2,7 @@
 
 **Status:** Accepted (2026-09-24) — Implemented (2026-09-24) — Removed 2026-12-10 (ADR-052, fourteenth round, second part)
 
-**2026-12-10, removed:** the operator decided that usage can never be faithful, so the usage accounting was removed: `nucleus usage`, the dashboard's `/usage` page and its API, `core::usage`, `[usage]` (it now loads with one warning), the distiller's daily refresh, the third runner's usage rows, the status line that read the weekly limit and the usage guard (ADR-049). `memory/usage.db` and `memory/usage-limits/` stay on disk; nothing reads or writes them. The text below describes the removed feature.
+**2026-12-10, removed:** the operator decided that usage can never be faithful, so the usage accounting was removed: `nucleus usage`, the dashboard's `/usage` page and its API, `core::usage`, `[usage]` (it now loads with one warning), the distiller's daily refresh, the third runner's usage rows, the status line that read the weekly limit and the usage guard (ADR-049). `memory/usage.db` and `memory/usage-limits/` stay on disk; no Nucleus command uses them, except the scheduled backup, which still opens `usage.db` to copy it (ADR-052, round 14, second part). The text below describes the removed feature.
 
 **2026-12-10:** ADR-052's eleventh round stopped the label reads of the frozen stores `chat.db`, `session_index.db` and `reminders.db`, and the refresh of `reminders_meta` from `reminders.db`. The label sources are now `discord.db`, `whatsapp.db`, `jobs.db`, the run logs and `tasks.db`. Labels, reminder ids and `reminders_meta` rows already in `usage.db` stay; a session that only the frozen stores named shows without a label when `usage.db` is built again. The text below describes the earlier sources.
 
