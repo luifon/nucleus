@@ -33,8 +33,6 @@ secrets/
 
 # local-only configs
 nucleus.toml
-tools/cloudflared/*.yaml
-!tools/cloudflared/*.yaml.example
 tools/launchd/*.plist
 !tools/launchd/*.plist.example
 tools/caddy/caddy

@@ -34,7 +34,6 @@ pub struct Settings {
 /// Public-facing URLs of the tunnel-fronted services Nucleus code reads.
 /// Optional — if a URL isn't set, that surface's tunnel health check is
 /// skipped and any cross-link to it is hidden in the UI.
-/// `NUCLEUS_CONTAINERS_PUBLIC_URL` is read only by `tools/cloudflared/`.
 #[derive(Debug, Clone, Default)]
 pub struct PublicUrls {
     pub nucleus: Option<String>,
@@ -549,7 +548,6 @@ fn default_backup_paths() -> Vec<String> {
         "docs/ROADMAP.md",
         "docs/TODO.md",
         "docs/PRIVATE.md",
-        "tools/cloudflared/*.yaml",
         "{claude_project}",
         "{vault}",
         "~/.claude/settings.json",

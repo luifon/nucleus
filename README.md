@@ -183,7 +183,8 @@ cloudflared service install
 ```
 
 > This exposes the whole dashboard publicly. Step 6 (Perimeter) locks the
-> operator paths down to Tailscale. See `tools/cloudflared/` for the path-scoped template.
+> operator paths down to Tailscale. The repository ships no tunnel
+> configuration templates (removed in ADR-052's eleventh round).
 
 ### 4. Pair WhatsApp (one time)
 
@@ -440,8 +441,7 @@ nucleus/
 ├── chores/
 │   ├── distiller/          one daily distillation pass (ADR-016; was hourly+weekly)
 ├── tools/
-│   ├── launchd/            plist templates + install.sh
-│   └── cloudflared/        tunnel config templates
+│   └── launchd/            plist templates + install.sh
 ├── docs/                   ADRs + roadmap + secrets policy
 └── memory/                 runtime state (DBs, diaries, logs) — gitignored
 ```

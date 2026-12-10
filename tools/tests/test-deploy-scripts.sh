@@ -2,8 +2,7 @@
 # Tests for the ADR-047 deployment scripts: tools/systemd/install.sh and
 # check.sh, tools/launchd/install.sh, tools/restart-bots.sh,
 # tools/caddy/install.sh
-# and dns-point.sh, tools/cloudflared/remove-route.sh,
-# tools/syncthing/setup.sh.
+# and dns-point.sh, tools/syncthing/setup.sh.
 #
 # Every script runs from a copy of the repository in a temporary directory,
 # with a fake HOME and fakes for systemctl, loginctl, launchctl, curl, sudo,
@@ -29,7 +28,7 @@ new_box() {
   trap 'rm -rf "$BOX"' EXIT
   R="$BOX/repo"; H="$BOX/home"; B="$BOX/bin"; L="$BOX/log"; S="$BOX/state"
   mkdir -p "$R/tools" "$H" "$B" "$L" "$S"
-  for d in systemd launchd caddy cloudflared deploy syncthing newsyslog; do
+  for d in systemd launchd caddy deploy syncthing newsyslog; do
     cp -R "$REAL_REPO/tools/$d" "$R/tools/$d"
   done
   cp "$REAL_REPO/tools/jobs.toml" "$R/tools/jobs.toml"
@@ -883,32 +882,6 @@ assert_contains "$OUT" "not a device of this tailnet"
 FAKE_AAAA=1 run tools/caddy/dns-point.sh --to 100.64.0.20 --apply
 assert_eq "$RC" 1
 assert_contains "$OUT" "AAAA"
-
-# ── cloudflared ────────────────────────────────────────────────────────────
-test_case "remove-route removes only the dashboard's rule"
-new_box
-cat > "$H/config.yml" <<'EOF'
-tunnel: x
-ingress:
-  - hostname: other.example.com
-    service: http://localhost:4000
-  - hostname: nucleus.example.com
-    service: http://localhost:8092
-  - service: http_status:404
-EOF
-orig="$(cat "$H/config.yml")"
-run tools/cloudflared/remove-route.sh --config "$H/config.yml" --host nucleus.example.com
-assert_eq "$RC" 0
-assert_eq "$(cat "$H/config.yml")" "$orig" "dry run changed the file"
-run tools/cloudflared/remove-route.sh --config "$H/config.yml" --host nucleus.example.com --apply
-assert_eq "$RC" 0
-assert_not_contains "$(cat "$H/config.yml")" "nucleus.example.com"
-assert_not_contains "$(cat "$H/config.yml")" "8092"
-assert_contains "$(cat "$H/config.yml")" "other.example.com"
-assert_contains "$(cat "$H/config.yml")" "http_status:404"
-assert_eq "$(cat "$H/config.yml.pre-adr047.bak")" "$orig"
-run tools/cloudflared/remove-route.sh --config "$H/config.yml" --host nucleus.example.com --apply
-assert_contains "$OUT" "nothing to remove"
 
 # ── syncthing ──────────────────────────────────────────────────────────────
 ST_ARGS=(--tailnet-ip 100.64.0.20 --peer-name mac --peer-ip 100.64.0.10 --peer-id AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA)

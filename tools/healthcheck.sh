@@ -91,10 +91,6 @@ if pgrep -qf "Hammerspoon.app"; then PASS "Hammerspoon running"; else FAIL "Hamm
 if [ -x "$HOME/.local/bin/nucleus-dictate" ]; then PASS "nucleus-dictate present + executable"; else FAIL "nucleus-dictate missing at ~/.local/bin"; fi
 [ -f "$HOME/.hammerspoon/init.lua" ] && PASS "hammerspoon init.lua present" || WARN "~/.hammerspoon/init.lua missing"
 
-# --- cloudflared tunnels ------------------------------------------------
-HEAD "cloudflared tunnels"
-if pgrep -qf "cloudflared tunnel run"; then PASS "cloudflared tunnel process up"; else FAIL "no cloudflared tunnel running (perimeter URLs down)"; fi
-
 # --- timezone (memory: launchd TZ pitfall) ------------------------------
 HEAD "timezone (launchd TZ pitfall)"
 WANT="$(grep -E '^NUCLEUS_TZ=' .env 2>/dev/null | cut -d= -f2)"

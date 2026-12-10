@@ -217,7 +217,6 @@ paths = [
   ".claude/settings.local.json",
   "messaging/whatsapp/auth",
   "docs/ROADMAP.md", "docs/TODO.md", "docs/PRIVATE.md",
-  "tools/cloudflared/*.yaml",
   "{claude_project}", "{vault}",
   "~/.claude/settings.json", "~/.claude/CLAUDE.md", "~/.claude/skills",
   "~/.claude/output-styles", "~/.claude/hooks", "~/.claude/statusline-command.sh",

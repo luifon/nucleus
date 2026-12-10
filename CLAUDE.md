@@ -65,15 +65,13 @@ committed alongside it:
 
 - `.env` ← `.env.example`
 - `nucleus.toml` ← `nucleus.toml.example`
-- `tools/cloudflared/*.yaml` ← `*.yaml.example`
 - `tools/launchd/*.plist` ← `*.plist.example`
 
 Templates use these placeholders, substituted at install/load:
 
 - `${USER_NAME}` → substituted by `nucleus_core::config::substitute()` when
   reading persona files at startup
-- `__USER_HOME__` → substituted by `tools/launchd/install.sh` (plists) or
-  manually for cloudflared yaml
+- `__USER_HOME__` → substituted by `tools/launchd/install.sh` (plists)
 
 When adding a new committed template, follow the same pattern. Don't bake
 real values into the template "as a default."

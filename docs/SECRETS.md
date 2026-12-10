@@ -48,7 +48,6 @@ Substitution happens at install/load time:
 
 - `tools/launchd/*.plist.example` — `install.sh` substitutes `__USER_HOME__` → `$HOME`
   before copying to `~/Library/LaunchAgents/`
-- `tools/cloudflared/*.yaml.example` — same placeholder, manual substitution
 - Persona files (`messaging/*/persona.md`) — `${USER_NAME}` substituted at config load
 - Docs and prompts in source — use `${USER_NAME}` or generic terms ("the user", "you")
 
