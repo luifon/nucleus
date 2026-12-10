@@ -17,7 +17,6 @@ pub struct Settings {
     pub ntfy: Option<crate::ntfy::NtfyConfig>,
     pub obsidian: ObsidianConfig,
     pub diary: DiaryConfig,
-    pub gmail: GmailConfig,
     pub usage: UsageConfig,
     pub vault_search: VaultSearchConfig,
     pub vault_check: VaultCheckConfig,
@@ -91,17 +90,6 @@ pub struct DiaryConfig {
 
 fn default_true_bool() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct GmailConfig {
-    pub metabolism_cron: String,
-    pub killlist_auto_promote_threshold: u32,
-    /// The Gmail trash account JARVIS operates on. Sourced from
-    /// `NUCLEUS_GMAIL_ACCOUNT`. Empty when unset; persona/prompt
-    /// `${GMAIL_ACCOUNT}` substitutions become empty strings in that case.
-    #[serde(default)]
-    pub account: String,
 }
 
 /// ADR-034 usage accounting. Every field is optional: the defaults read the
@@ -865,7 +853,6 @@ struct TomlConfig {
     claude: ClaudeConfig,
     obsidian: ObsidianConfig,
     diary: DiaryConfig,
-    gmail: GmailConfig,
     #[serde(default)]
     usage: UsageConfig,
     #[serde(default)]
@@ -889,7 +876,7 @@ struct TomlConfig {
 
 /// The sections removed from the settings. A file that still has one
 /// loads, with one warning line for it.
-const REMOVED_SECTIONS: [&str; 19] = [
+const REMOVED_SECTIONS: [&str; 20] = [
     "discord",
     "approvals",
     "sandbox",
@@ -919,6 +906,10 @@ const REMOVED_SECTIONS: [&str; 19] = [
     // distiller's schedule is its job in tools/jobs.toml. The warning
     // covers an empty table and the older `model` key too.
     "distiller",
+    // ADR-052 round 14: the inbox sweep. The warning covers its
+    // `metabolism_cron` and `killlist_auto_promote_threshold` and the older
+    // removed `calendar_default_duration_min` and `classifier_model` keys.
+    "gmail",
 ];
 
 /// The sections of `REMOVED_SECTIONS` that `value` still has, with their
@@ -967,17 +958,6 @@ fn warn_retired_settings(text: &str) {
         static WARN: Once = Once::new();
         WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed dashboard search settings in [vault_search] in nucleus.toml")));
     }
-    if value.get("gmail").and_then(|gmail| gmail.get("calendar_default_duration_min")).is_some() {
-        static WARN: Once = Once::new();
-        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed [gmail] calendar_default_duration_min in nucleus.toml")));
-    }
-    // ADR-052 fifth round: a key no code read; the inbox sweep resolves its
-    // model through the model policy.
-    if value.get("gmail").and_then(|gmail| gmail.get("classifier_model")).is_some() {
-        static WARN: Once = Once::new();
-        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed [gmail] classifier_model in nucleus.toml")));
-    }
-
 }
 
 /// Write one warning line to stderr. A failed write (stderr is a closed
@@ -1091,9 +1071,6 @@ impl Settings {
             nucleus: public_url_of(&identity.workspace_root),
         };
 
-        let mut gmail = toml.gmail;
-        gmail.account = std::env::var("NUCLEUS_GMAIL_ACCOUNT").unwrap_or_default();
-
         toml.models.validate().context("loading nucleus.toml")?;
         let mut backup = toml.backup;
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
@@ -1107,7 +1084,6 @@ impl Settings {
             ntfy: crate::ntfy::NtfyConfig::from_env(),
             obsidian: toml.obsidian,
             diary: toml.diary,
-            gmail,
             usage: toml.usage,
             vault_search: toml.vault_search,
             vault_check: toml.vault_check,
@@ -1219,13 +1195,6 @@ fn split_csv(s: &str) -> Vec<String> {
 /// Substitute `${USER_NAME}` placeholders in a string with the configured name.
 pub fn substitute(s: &str, identity: &Identity) -> String {
     s.replace("${USER_NAME}", &identity.user_name)
-}
-
-/// Substitute `${GMAIL_ACCOUNT}` placeholders in a string with the configured
-/// Gmail trash account. Kept separate from [`substitute`] so callers who
-/// don't depend on Gmail don't carry the surface area.
-pub fn substitute_gmail(s: &str, gmail: &GmailConfig) -> String {
-    s.replace("${GMAIL_ACCOUNT}", &gmail.account)
 }
 
 /// Resolved persona ready for spawn-time use. See [`resolve_persona`].
@@ -1735,6 +1704,7 @@ mod legacy_settings_tests {
         let value: toml::Value = toml::from_str(EXAMPLE).unwrap();
         assert!(removed_sections_in(&value).is_empty());
         assert!(!EXAMPLE.contains("[distiller]"));
+        assert!(!EXAMPLE.contains("[gmail]"));
     }
 
     /// ADR-052 tenth round: the reserved widget id `system-lines` is gone; a

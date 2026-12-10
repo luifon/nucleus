@@ -129,12 +129,6 @@ max_sessions = 0
 # key_env = "NUCLEUS_PROVIDER_FICTIONAL_API_KEY"
 # simple use entry: { provider = "fictional", model = "model-x", reason = "operator choice", review_on = "2027-02-18" }
 
-[gmail]
-# Daily inbox metabolism (ADR-007). 5am local; cron evaluated in NUCLEUS_TZ.
-metabolism_cron = "0 5 * * *"
-# Auto-promote a sender to the kill-list after this many junk hits.
-killlist_auto_promote_threshold = 3
-
 [ports]
 # Single operator app per ADR-015. Serves dashboard widgets and every
 # admin surface from one origin, behind Tailscale per ADR-011.

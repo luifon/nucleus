@@ -36,8 +36,8 @@ the format.
 
 | You're writing | Right move |
 |---|---|
-| Code that needs an identifier | Read from env (e.g., `settings.gmail.account`) |
-| Persona / prompt template | Use `${USER_NAME}` / `${GMAIL_ACCOUNT}` placeholder, substituted at load via `nucleus_core::config::substitute*()` |
+| Code that needs an identifier | Read from env (e.g., `settings.whatsapp.allowed_chat_ids`) |
+| Persona / prompt template | Use the `${USER_NAME}` placeholder, substituted at load via `nucleus_core::config::substitute()` |
 | `.env.example` | Obviously-fake placeholders (`5511999999999`, `you@example.com`), never real values |
 | ADR / docs | Refer by role ("the trash account", `$NUCLEUS_PERSONAL_EMAIL`), never the literal — including any external party (name them by role, not literally) |
 | Test data | Synthetic values, not redacted real values |
