@@ -156,57 +156,9 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 
     metabolism(&workspace_root, &diary_root, &settings).await?;
     contemplation(&workspace_root, &diary_root, &settings).await?;
-    // ADR-049 fix round of S6, N3: the upkeep of this machine's own stores.
-    // With [swarm] off it runs here, as before; with it on the distiller is
-    // a control job (the primary only) and the every-node `machine-upkeep`
-    // job runs it on each node at the same time.
-    machine_steps(&workspace_root, &settings).await;
+    // The daily usage refresh that ran here after both passes was removed
+    // with the usage accounting (ADR-052, fourteenth round, second part).
     Ok(())
-}
-
-/// The steps that read only this machine's files and write only its own
-/// store: the usage refresh (`memory/usage.db`).
-async fn machine_steps(workspace_root: &Path, settings: &Settings) {
-    usage_maintenance(workspace_root, settings).await;
-}
-
-
-/// ADR-034 daily usage refresh. Claude Code deletes transcripts after about
-/// 30 days; a daily pass keeps `memory/usage.db` complete whether or not
-/// anyone opens the dashboard. Best-effort; a
-/// refresh already running (started from the dashboard) is not an error.
-async fn usage_maintenance(workspace_root: &Path, settings: &Settings) {
-    use nucleus_core::usage;
-    match usage::refresh(workspace_root, &settings.usage, usage::RefreshOptions::default()).await {
-        Ok(s) => {
-            let _ = nucleus_core::diary::record_observation(
-                workspace_root,
-                "distiller",
-                "usage",
-                &format!(
-                    "usage refresh: {} of {} transcript files changed ({:.1} MB), {} records, {} sessions labeled, {:.1}s{}",
-                    s.files_read,
-                    s.files_seen,
-                    s.bytes_read as f64 / 1e6,
-                    s.records,
-                    s.sessions_labeled,
-                    s.elapsed.as_secs_f64(),
-                    if s.partial() {
-                        format!(
-                            " — PARTIAL: {} file(s) not read, {} malformed and {} oversized line(s) skipped",
-                            s.files_failed, s.malformed_lines, s.oversized_lines
-                        )
-                    } else {
-                        String::new()
-                    },
-                ),
-                nucleus_core::diary::Tag::Routine,
-            );
-        }
-        Err(e) => {
-            tracing::warn!(err = %format!("{e:#}"), "usage refresh failed");
-        }
-    }
 }
 
 fn list_agent_dirs(diary_root: &Path) -> Result<Vec<(String, PathBuf)>> {

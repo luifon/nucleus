@@ -4,16 +4,13 @@ import {
   LayoutDashboard,
   FolderLock,
   Activity,
-  Gauge,
   AppWindow,
   Menu,
   X,
   type LucideIcon,
 } from "lucide-react";
-import StatusPage from "./pages/StatusPage";
 import HomePage from "./pages/HomePage";
 import DocumentsPage from "./pages/DocumentsPage";
-import UsagePage from "./pages/UsagePage";
 import LocalPage from "./pages/LocalPage";
 import { useFetch } from "./lib/hooks";
 import { getLocalPages, localPagePath, type LocalPageView } from "./lib/api";
@@ -27,21 +24,21 @@ type RouteEntry = {
   impl: "scaffolded" | "pending";
 };
 
-/** The sidebar's groups, in order: what the operator uses every day, and
- *  what he watches. */
-export type SidebarGroup = "daily" | "observability";
-export const SIDEBAR_GROUPS: readonly SidebarGroup[] = ["daily", "observability"];
+/** The sidebar's groups, in order: what the operator uses every day. The
+ *  "observability" group went with the status and usage pages (ADR-052,
+ *  fourteenth round, second part). */
+export type SidebarGroup = "daily";
+export const SIDEBAR_GROUPS: readonly SidebarGroup[] = ["daily"];
 
 // ADR-015 — sidebar route inventory, in sidebar order within each group.
 // Icons mirror the Iconize convention from ADR-014.
+// The status and usage pages were removed (ADR-052, fourteenth round,
+// second part).
 const HOME_PATH = "/";
-const STATUS_PATH = "/status";
 
 export const ROUTES: RouteEntry[] = [
-  { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
-  { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
-  { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
-  { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
+  { path: HOME_PATH,    label: "home",      icon: LayoutDashboard, group: "daily", impl: "scaffolded" },
+  { path: "/documents", label: "documents", icon: FolderLock,      group: "daily", impl: "scaffolded" },
 ];
 
 function PendingPage({ label, Icon }: { label: string; Icon: LucideIcon }) {
@@ -91,9 +88,7 @@ export default function App() {
           <ErrorBoundary key={location.pathname}>
             <Routes>
               <Route path={HOME_PATH} element={<HomePage />} />
-              <Route path={STATUS_PATH} element={<StatusPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
-              <Route path="/usage" element={<UsagePage />} />
               <Route path={localPagePath(":slug")} element={<LocalPage />} />
               {ROUTES.filter((r) => r.impl === "pending").map((r) => (
                 <Route key={r.path} path={r.path} element={<PendingPage label={r.label} Icon={r.icon} />} />

@@ -14,6 +14,8 @@
 - [[ADR-015]] — the dashboard's `/sessions` surface is **deleted**; `/agents`
   is the front door. This rollout added the agents-health tile to the
   former landing page. ADR-051 moved the tile to `/status`.
+  (2026-12-10, ADR-052 fourteenth round, second part: the `/status` page
+  was removed.)
 
 ## Context
 
@@ -134,6 +136,8 @@ expanding shows the run-log (transcript pointers) for tmux agents or the
 launchd log tail for launchd agents. `/cron` keeps its launchctl-eye-view;
 `/diary` keeps its own discovery; `/status` summarizes agents by status.
 (2026-12-09, ADR-052 ninth round: the `/diary` page was removed.)
+(2026-12-10, ADR-052 fourteenth round, second part: the `/status` page was
+removed.)
 
 ## Future work
 

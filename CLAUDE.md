@@ -421,12 +421,9 @@ the list.
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit
 - `docs/ADR-*.md` — architecture decisions and why (especially ADR-005 for the vault, ADR-008 for skills)
 - `README.md` — setup + operating cheatsheet
-- `docs/ADR-034-usage-accounting.md` — token and estimated-cost questions
-  ("how much did X cost", "which job is expensive"): answer from
-  `nucleus usage report --days N [--vendor claude|codex]` or the dashboard
-  `/usage` page. `memory/usage.db` is written only by `nucleus_core::usage`
-  (`nucleus usage refresh`; the work tick stores limit readings through the
-  same module function under the same lock, ADR-049 C5); never write to it
-  directly. Dollar figures are estimates at API prices,
-  not billing; a figure that includes a third-party estimate says so.
+- `docs/ADR-034-usage-accounting.md` — history only: the usage accounting
+  (`nucleus usage`, the dashboard `/usage` page, `core::usage`) was removed
+  on 2026-12-10 (ADR-052, fourteenth round, second part). Nucleus has no
+  token or cost figures; `memory/usage.db` is a leftover file that nothing
+  reads or writes.
 - `$NUCLEUS_TIER2_DIR/MEMORY.md` (typically `~/.claude/projects/<cwd-encoded>/memory/MEMORY.md`) — Tier 2 shared facts (auto-loaded; check the index there for what's already known about the user)

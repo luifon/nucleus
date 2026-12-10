@@ -409,6 +409,10 @@ when its terms were reviewed.
 
 ### 4.3 Usage guard
 
+2026-12-10 (ADR-052, fourteenth round, second part): the usage guard and its
+`[usage.guard]` and `usage_guard` settings were removed with the usage
+accounting; an old `usage_guard` key loads with one warning.
+
 One provider's weekly limit is protected, because the operator's own sessions
 use it. Runs may start a new task on that provider only while the week's usage
 is below a ceiling that rises with the week. Default points, with a straight
@@ -475,6 +479,8 @@ Answered on 2026-11-17, from documentation and from the code at this commit:
 - **Reading the week's usage (§4.3).** The coding agent gives its status line
   the used percentage and the reset time of the weekly limit, updated with
   each reply. Nucleus records it from every session it starts.
+  (2026-12-10, ADR-052 fourteenth round, second part: the status line and
+  the recording were removed.)
 - **WhatsApp after a device was offline (§2.6).** Undelivered messages are
   kept for up to 30 days. The library delivers messages that arrived while
   offline under a different type than live ones, so the takeover code must

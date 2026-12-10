@@ -13,7 +13,7 @@ brain is your existing Claude subscription — no separate API billing.
 | Surface | What you get |
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (documents, status, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (Home, documents) at `nucleus.<your-domain>`. See ADR-015/016. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 
 ## Architecture at a glance
@@ -220,7 +220,7 @@ npm run discover    # prints a QR code as PNG (opens in Preview) + ASCII
 Verify:
 ```bash
 launchctl list | grep "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
-curl http://127.0.0.1:8092/api/dashboard/health | jq   # the status page's health data
+curl http://127.0.0.1:8092/api/health | jq   # the dashboard answers
 
 # Optional: prove the Session machinery actually round-trips against your
 # claude install. Burns one ~15s claude turn.
@@ -468,7 +468,7 @@ nucleus/
 - `docs/ADR-027-adapter-circuit-breaker.md` — WhatsApp connection supervisor: close-reason taxonomy, backoff ladder, open-circuit alerts (proposed)
 - `docs/ADR-035-vault-search-and-vault-check.md` — FTS5 vault search (`vault-search` CLI, credential exclusions; the dashboard search was removed, ADR-052 fourth round) and the weekly deterministic `vault-check` report
 - `docs/ADR-032-repo-private-skills-tree.md` — operator-private skills in the gitignored `.nucleus/.claude/skills/`, loaded via `--add-dir`; rejected alternatives
-- `docs/ADR-034-usage-accounting.md` — token and estimated-cost accounting for every Claude Code and Codex session: parsing and dedupe rules, cost-state reconciliation, price table, project and Nucleus attribution, `/usage` surface
+- `docs/ADR-034-usage-accounting.md` — token and estimated-cost accounting for every Claude Code and Codex session: parsing and dedupe rules, cost-state reconciliation, price table, project and Nucleus attribution, `/usage` surface (removed 2026-12-10, ADR-052 fourteenth round, second part)
 - `docs/ADR-033-turn-engine-and-task-ledger.md` — WhatsApp turn engine (real end of turn, mid-turn messages, ack/progress, quoted replies via the queue, typed input everywhere, outbound idempotency and secret filter) + the background task ledger (`nucleus tasks`, per-chat scopes)
 - `docs/ADR-036-work-items-and-issue-pipeline.md` records the withdrawn work pipeline.
 - `docs/ADR-038-skill-suggestions-and-transcript-sweep.md` — skill suggestions and the transcript sweep (removed, ADR-052 fourth round)
@@ -490,7 +490,7 @@ nucleus/
 ## Operating cheatsheet
 
 ```bash
-# Service state at a glance: open http://127.0.0.1:8092/status, or
+# Service state at a glance
 ./tools/launchd/check.sh
 
 # Tail any service's log
@@ -529,10 +529,6 @@ tmux attach -t nucleus-tasks                        # watch the workers
 # Give the WhatsApp DM session context without a message from you (ADR-021/033)
 ./target/release/nucleus session-send --to whatsapp-dm --from main --message "<brief>"
 
-# Token and estimated-cost accounting, Claude Code + Codex (ADR-034).
-# The distiller refreshes daily; the dashboard /usage page refreshes on demand.
-./target/release/nucleus usage refresh                     # incremental; --full re-reads everything
-./target/release/nucleus usage report --days 30            # --vendor claude|codex, --top N
 # Find vault notes by content (ADR-035; the index refreshes on every run)
 ./target/release/nucleus vault-search "weekly review" --bucket 3-Projects
 # Structural vault report; --apply also moves empty Untitled files into the quarantine
@@ -546,7 +542,7 @@ tmux attach -t nucleus-tasks                        # watch the workers
 ./target/release/nucleus backup run                     # back up now (--check also verifies)
 ./target/release/nucleus backup guard                   # is the repository on the HDD? (exit 1 = no)
 ./target/release/nucleus backup snapshots
-./target/release/nucleus backup restore --to /tmp/nucleus-restore --path memory/usage.db --path .nucleus
+./target/release/nucleus backup restore --to /tmp/nucleus-restore --path memory/tasks.db --path .nucleus
 ./target/release/nucleus backup offsite status          # the homelab's off-site copy (ADR-039 amendment)
 tail -f memory/backup.log
 
@@ -1158,7 +1154,9 @@ changes. Do the steps below on each install, from the workspace root.
    messaging/whatsapp` prints nothing), so the code it runs is the same
    as at the end of round 10.
 4. **Check the dashboard.** Do not go on to step 5 until this check
-   passes. The dashboard needs a moment after the restart before it
+   passes. (2026-12-10: on a build with round 14, the Usage page's
+   status route answers `404` and this check fails on that line; use the
+   check in step 5 of "Install round 14" instead.) The dashboard needs a moment after the restart before it
    listens, so the check waits for it. Run the block from the workspace
    root; it works in bash and in zsh:
 
@@ -1332,28 +1330,39 @@ changes. Do the steps below on each install, from the workspace root.
 
    On the Usage page, older sessions that only these files named may show
    without a label once `memory/usage.db` is built again; the labels it
-   holds now stay.
+   holds now stay. (2026-12-10: round 14 removed the Usage page and the
+   usage accounting; nothing builds `memory/usage.db` any more.)
 
 ### Install round 14 (2026-12-10)
 
-The inbox sweep was removed (ADR-052, round 14): the `gmail-metabolism`
-job, `nucleus gmail-metabolism` with its kill-list commands, the
-`[gmail]` settings and the `.env` keys `NUCLEUS_GMAIL_ACCOUNT` and
-`NUCLEUS_PERSONA_GMAIL`. Do the steps below in this order on each
-install, from the workspace root. Each block works in bash and in zsh.
+Round 14 removed two parts (ADR-052, round 14, and its second part):
 
-1. **Install the new code.** Build and install the new binary:
+- The inbox sweep: the `gmail-metabolism` job, `nucleus
+  gmail-metabolism` with its kill-list commands, the `[gmail]` settings
+  and the `.env` keys `NUCLEUS_GMAIL_ACCOUNT` and `NUCLEUS_PERSONA_GMAIL`.
+- The dashboard's Usage page and Status page with their routes, and the
+  usage accounting behind the Usage page: `nucleus usage`, the `[usage]`
+  settings, the `usage_guard` key of `[[models.provider]]` and the status
+  line of the sessions Nucleus starts.
+
+The terminal session runs the steps below once on each machine (a Mac
+with launchd, Linux with systemd), in this order, from the workspace
+root. Each block works in bash and in zsh. No step deletes a data file.
+
+1. **Install the new code.** Build and install the new binary, then
+   rebuild the web app (the Usage and Status pages left it):
 
    ```sh
    ./tools/build.sh
+   (cd nucleus-dashboard/web && npm install && npm run build)
    ```
 
-   The web app does not change in this round; it need not be rebuilt.
-   `build.sh` restarts the dashboard job as at every install; the
-   dashboard's code does not change, so it needs no other restart
-   (`git diff --stat 4f690a53 HEAD -- nucleus-dashboard` prints nothing).
-2. **Stop and remove the job.** Run only the block for your machine. On
-   a machine that never had the job, each block ends without an error.
+   If `NUCLEUS_DASHBOARD_WEB_DIST` is set (in `.env` or in the dashboard
+   job's environment), the dashboard serves that folder instead: copy the
+   new bundle into it, `cp -R nucleus-dashboard/web/dist/. <that folder>/`.
+2. **Stop and remove the inbox-sweep job.** Run only the block for your
+   machine. On a machine that never had the job, each block ends without
+   an error.
 
    On a Mac (launchd). The job's label is `<prefix>.gmail-metabolism`,
    and its plist is `~/Library/LaunchAgents/<prefix>.gmail-metabolism.plist`
@@ -1402,35 +1411,145 @@ install, from the workspace root. Each block works in bash and in zsh.
    systemctl --user status "$unit-gmail-metabolism.timer" "$unit-gmail-metabolism.service"
    ```
 
-   It prints `Unit … could not be found.` for both units. Then, on
-   either machine:
+   It prints `Unit … could not be found.` for both units.
+4. **Restart the dashboard job.** `build.sh` restarts a loaded or active
+   dashboard job, but before the web app is rebuilt. Restart it again.
+   Run only the block for your machine.
+
+   On a Mac (launchd):
 
    ```sh
-   ./target/release/nucleus gmail-metabolism
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   launchctl kickstart -k "gui/$(id -u)/$prefix.nucleus-dashboard"
    ```
 
-   It prints the command list, which no longer names `gmail-metabolism`,
-   and ends with `Error: unknown command: gmail-metabolism`.
-4. **Delete the settings.** Do this only after step 1: the previous
+   On Linux (systemd user service). The unit is
+   `nucleus-dashboard.service`, or for another prefix that prefix with `.`
+   as `-`, then `-dashboard.service`:
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+   systemctl --user restart "$unit-dashboard.service"
+   ```
+5. **Check the dashboard.** The dashboard needs a moment after the
+   restart before it listens, so the check waits for it. Run the block
+   from the workspace root; it works in bash and in zsh:
+
+   ```sh
+   (
+     port=8092
+     get() { command curl -q -s --noproxy '*' --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "$@"; }
+     ok=yes
+     for check in "404 /usage/api/status" "404 /api/dashboard/health" "200 /api/health" "200 /api/home/layout"; do
+       want="${check%% *}"
+       route="${check#* }"
+       answer="$(get -w ' %{http_code}' "http://127.0.0.1:$port$route")"; rc=$?
+       code="${answer##* }"
+       if [ "$rc" = 0 ]; then echo "$code $route (expected $want)"; else echo "$code $route (expected $want; curl exit status $rc)"; ok=no; fi
+       [ "$code" = "$want" ] || ok=no
+       if [ "$want" = 404 ] && [ "$code" = 404 ] && ! printf '%s\n' "$answer" | grep -qF "\"error\":\"no such API route: $route\""; then
+         echo "  not the dashboard's JSON 404 for $route"
+         ok=no
+       fi
+     done
+     [ "$ok" = yes ] || { echo "CHECK FAILED: run steps 1 and 4 again, then this check; if it fails again, read memory/nucleus-dashboard.log."; exit 1; }
+     echo "Check passed."
+   )
+   ```
+
+   It prints the HTTP code of four routes, each with the code it
+   expects: the Usage page's status route and the Status page's health
+   route answer `404` with the dashboard's JSON error `no such API route`
+   (the build before this round answers `200` on both, so these two lines
+   also show that the new build runs), and `/api/health` and the Home
+   layout route (`/api/home/layout`) answer `200`. The block ends with
+   `Check passed.` and exit code 0 only when every line is as expected;
+   otherwise it ends with a line that starts with `CHECK FAILED` and exit
+   code 1. A code of `000` means the dashboard did not answer, even after
+   ten more tries a second apart; a line that ends with `curl exit status`
+   and a number means the request failed. 8092 is the port in
+   `nucleus.toml.example`; if `[ports] nucleus_dashboard` names another
+   port, set `port` to that one.
+
+   After the check passes, reload every dashboard tab opened before the
+   restart. The sidebar then shows only home and documents (and your
+   local pages); a tab left on `/usage` or `/status` shows no page
+   content, like any unknown path.
+6. **Check that the removed commands are gone.**
+
+   ```sh
+   ./target/release/nucleus gmail-metabolism; echo "exit status $?"
+   ./target/release/nucleus usage refresh; echo "exit status $?"
+   ```
+
+   Each prints the command list and `Error: unknown command:
+   gmail-metabolism` or `Error: unknown command: usage` on standard
+   error, nothing on standard output, then `exit status 1`: the usual
+   unknown-command answer. `nucleus --help` names neither command.
+7. **Delete the settings.** Do this only after step 1: the previous
    binary does not load a `nucleus.toml` without `[gmail]`.
    - In `nucleus.toml`, delete the `[gmail]` section with everything
      under it (`metabolism_cron`, `killlist_auto_promote_threshold`, or
      the older `calendar_default_duration_min` and `classifier_model`).
-     Until then the file loads with one warning line: `warning: ignoring
-     the removed [gmail] section in nucleus.toml`.
+   - In `nucleus.toml`, delete the `[usage]` section with its subtables
+     (`[usage.prices."<model>"]`, their `.long_context` tables,
+     `[usage.guard]` and every `[[usage.guard.point]]`), and every
+     `usage_guard = …` line under a `[[models.provider]]`.
    - In `.env`, delete `NUCLEUS_GMAIL_ACCOUNT` and
      `NUCLEUS_PERSONA_GMAIL`. Nothing reads them any more, and no warning
      names them.
-5. **Files that stay.** `memory/gmail.db` (the sender list and the
-   sweep's progress mark) and `memory/gmail-metabolism.log` stay on disk.
-   Nothing reads them, `nucleus stores` passes over `gmail.db`, and this
-   step deletes neither: whether the sender list is kept for a later
-   sweep on the external agent platform is decided later. On the Mac the
-   log rotation (`memory/*.log`) may still rotate the log file.
-6. **The WhatsApp bot needs no restart.** Round 14 changes nothing under
-   `messaging/whatsapp`: `git diff --stat 4f690a53 HEAD --
-   messaging/whatsapp` prints nothing, so the code it runs is the same
-   as at the end of round 13.
+
+   Until they are deleted, a command that loads the whole settings (for
+   example `nucleus models show`) prints one warning line for each:
+
+   ```text
+   warning: ignoring the removed [gmail] section in nucleus.toml
+   warning: ignoring the removed [usage] section in nucleus.toml
+   warning: ignoring the removed usage_guard of [[models.provider]] in nucleus.toml
+   ```
+
+   `nucleus models fallback`, which the WhatsApp bot runs, reads only
+   `[models]` and prints only the `usage_guard` line. A provider with
+   `usage_guard` is not refused, so the fallback model is still chosen.
+   This check prints nothing once all of them are gone:
+
+   ```sh
+   grep -n -E '^[[:space:]]*\[+[[:space:]]*(gmail|usage)[].[:space:]]|^[[:space:]]*usage_guard[[:space:]]*=' nucleus.toml
+   grep -n -E '^[[:space:]]*(export[[:space:]]+)?NUCLEUS_(GMAIL_ACCOUNT|PERSONA_GMAIL)[[:space:]]*=' .env
+   ./target/release/nucleus models show 2>&1 | grep -F -e 'removed [gmail] section' -e 'removed [usage] section' -e 'removed usage_guard'
+   ```
+8. **Files that stay on disk.** This step deletes nothing; it only
+   names the files the two parts leave:
+   - `memory/gmail.db` (the sender list and the sweep's progress mark)
+     and `memory/gmail-metabolism.log`. Whether the sender list is kept
+     for a later sweep on the external agent platform is decided later.
+     On the Mac the log rotation (`memory/*.log`) may still rotate the
+     log file.
+   - `memory/usage.db` with its `-wal` and `-shm` files, the folder
+     `memory/usage-limits/`, `memory/usage-refresh.lock`,
+     `memory/usage-refresh.log` and the folder
+     `memory/opencode-run-usage/`.
+
+   Nothing reads or writes them any more, and `nucleus stores` neither
+   opens nor copies `gmail.db` or `usage.db`. The scheduled backup keeps
+   copying `memory/gmail.db` and `memory/usage.db`, like any SQLite file
+   under `memory/`, as long as they are there.
+9. **Sessions started before the install.** A tool-free session that
+   Nucleus started before the install keeps the settings it started
+   with, and so its status line, until it ends. That status line runs
+   `<the workspace's target/release/nucleus> usage limit-reading`. Once
+   the new binary is installed the command gets the unknown-command
+   answer: it prints nothing on standard output and exits with status 1,
+   so the session's status line shows no limit reading. If the binary at
+   that path is gone, the command fails the same way. Nothing needs to be
+   done; sessions started after the install have no status line from
+   Nucleus.
+10. **The WhatsApp bot needs no restart.** Round 14 changes nothing
+    under `messaging/whatsapp`: from the workspace root,
+    `git diff --stat 4f690a53 HEAD -- messaging/whatsapp` prints nothing
+    on this round's branch, so the code the bot runs is the same as at
+    the end of round 13. `build.sh` does not restart it.
 
 ### Remove retired settings
 

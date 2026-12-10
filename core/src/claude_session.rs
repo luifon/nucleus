@@ -1055,9 +1055,10 @@ pub(crate) fn build_claude_args(
     }
     // ADR-041 layer 2: the profile's write sandbox. It only narrows (or
     // keeps the sandbox off), so the no-tools session gets it too. ADR-049
-    // C4: the same value carries Nucleus's status line, the skill-use hook
-    // and the file-tool deny rules of the program's folder, only for a
-    // session that cannot write the program (`session_settings`).
+    // C4: the same value carries the file-tool deny rules of the program's
+    // folder, only for a session that cannot write the program
+    // (`session_settings`). The status line went with the usage accounting
+    // (ADR-052, fourteenth round, second part).
     if let Some(settings) = c4_settings(opts) {
         args.push("--settings".into());
         args.push(settings);
@@ -1121,17 +1122,10 @@ pub(crate) fn c4_settings(opts: &SpawnOptions) -> Option<String> {
     let fallback = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
     let root = crate::session_settings::instance_root(fallback);
     let program = crate::session_settings::program();
-    let claude_dir = opts
-        .env
-        .iter()
-        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
-        .map(|(_, v)| PathBuf::from(v))
-        .unwrap_or_else(|| crate::instance::claude_home());
     crate::session_settings::build(crate::session_settings::Session {
         program: program.as_deref(),
         root: &root,
         no_tools: opts.no_tools,
-        claude_dir: Some(&claude_dir),
     })
 }
 
@@ -3253,10 +3247,12 @@ mod tests {
 
     /// ADR-049 C4 and its fix round, changed on purpose: the only
     /// difference from the earlier arguments is the `--settings` value,
-    /// which gains `statusLine`, `hooks` and `permissions.deny` for a
-    /// session that cannot write the program (`session_settings::build`),
-    /// and a session without a sandbox but without tools (no-tools) now
-    /// gets `--settings` with those keys, after `--append-system-prompt`.
+    /// which gains `permissions.deny` for a session that cannot write the
+    /// program (`session_settings::build`), and a session without a sandbox
+    /// but without tools (no-tools) now gets `--settings` with that key,
+    /// after `--append-system-prompt`. (The `statusLine` and `hooks` keys it
+    /// once had were removed: the hook by an earlier ADR-052 round, the
+    /// status line by the fourteenth round, second part.)
     fn with_c4_settings(mut args: Vec<String>, opts: &SpawnOptions) -> Vec<String> {
         match args.iter().position(|a| a == "--settings") {
             Some(i) => match c4_settings(opts) {

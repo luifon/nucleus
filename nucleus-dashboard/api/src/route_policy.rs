@@ -4,7 +4,7 @@
 //! `act` class needed was removed (ADR-052, ninth round).
 //!
 //! - [`Class::Read`]: every route that returns private or operational
-//!   content or changes state (the Home list's writes, the usage refresh).
+//!   content or changes state (the Home list's writes).
 //!   A cross-site request is refused (403, [`require_same_site`]) before the
 //!   handler runs; that is the dashboard's defence against another site
 //!   using the operator's browser on the tailnet.

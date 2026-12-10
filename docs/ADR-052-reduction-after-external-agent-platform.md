@@ -910,18 +910,142 @@ automatic kill-list promotion and the diary line, and the kill-list
 command. Nucleus no longer labels or trashes mail in that mailbox; until
 the external agent platform runs a sweep, nothing does.
 
-The README section "Install round 14" lists the steps.
+The second part below belongs to the same round. The README section
+"Install round 14" lists the steps of both parts.
+
+## Round 14, second part: the Usage and Status pages (2026-12-10)
+
+The eleventh round kept the Usage page and the Status page until the
+operator answered whether they are still opened. The operator's answer
+of 2026-12-10: "Usage can never be faithful, so what is the point of it?
+Remove it of course. As for the status, it can be removed." This part
+removes both pages and every part that only they used. Each part was
+checked with a search of the tree before its removal; each group is its
+own commit. This part belongs to round 14: it was built from the same
+base as the first part (the inbox sweep, above), on its own branch, and
+the two were merged into one round with one install.
+
+**Removed: the usage accounting.**
+
+- The dashboard's Usage page (`/usage`), its components, helpers and
+  API client, and its `/usage/api` routes (`status`, `summary`,
+  `projects`, `nucleus`, `sessions`, `limits`, and `POST refresh`) with
+  their handler. The routes get the JSON 404 of an unknown API path.
+- `nucleus usage` (`refresh`, `report`, `limits` and the hidden
+  `limit-reading`) with its help line, and the `limit-reading` case in
+  `main` (its deadline thread and fixed text). The command gets the
+  unknown-command answer.
+- The status line of the sessions Nucleus starts: the per-session
+  settings of a tool-free session no longer carry a `statusLine` that ran
+  `nucleus usage limit-reading`, nor the copy of the operator's `padding`
+  and `refreshInterval`.
+- `core::usage` (refresh, ingest, the Claude Code, Codex and third-runner
+  readers, pricing, attribution, the limit readings, the guard, schema,
+  store and queries), its 21 wire types, `core::memdir` (only the limit
+  readings used it), `runlog::load_agent_map` and the `memchr`
+  dependency.
+- The distiller's daily usage refresh after its two passes.
+- The usage guard: `usage_guard` on a `[[models.provider]]`,
+  `Provider::guarded`, the refusal `models-guard-without-reading`, the
+  guard parameter of `models::choose_default` and `Chosen::Held`, which
+  only the guard produced.
+- The third runner's usage rows (`memory/opencode-run-usage/`) and the
+  reader fields that carried them; the codex runner's comment that its
+  kept session log is counted. Neither runner changes otherwise.
+- `[usage]`, `[usage.prices]` and `[usage.guard]` (`UsageConfig`,
+  `ModelPrice`, `LongContextPrice`) and their blocks in
+  `nucleus.toml.example`.
+- `usage.db` as a registered store: the stores commands no longer open,
+  migrate, list or copy it.
+
+**Removed: the Status page.**
+
+- The page (`/status`) with its health, container and tunnel tiles, its
+  API client, and the polling hook only it used.
+- Its routes `/api/dashboard/health`, `/docker` and `/tunnel` with their
+  handler, state and wire types (`HealthOverview`, `HealthCheck`,
+  `DockerResp`, `DockerContainer`, `TunnelResp`), the tunnel probe of the
+  public dashboard URL, and the container engine client the dashboard
+  crate no longer needs. The routes get the JSON 404 of an unknown API
+  path.
+- The sidebar's "observability" group, empty once both pages went.
+- The section header component only the Usage page used.
+
+**Kept on purpose.**
+
+- The focus timer and every other Home widget, and the `/api/home`
+  routes.
+- `StatusPill` and `Tile`: the Home widgets and the Documents page use
+  them.
+- `/api/health`, the open infra route that install checks use.
+- `public_urls`: the dashboard reads it for its own origins (ADR-053).
+- The session settings' `permissions.deny`, the file-tool deny rules of
+  the program's folder; a test fixes its value and was run against the
+  code before the change with the same result. The `hooks` key the brief
+  named is not in this tree: the skill-use hook went in the fourth round.
+- `models::choose_default` and the codex and opencode runners: whether
+  they stay waits for the operator.
+- The `[whatsapp.texts.infra_reasons] usage_limit` text: it names the
+  account's usage limit in a WhatsApp notice, not this accounting.
+- The off-site backup's bucket usage (`chores/backup/src/offsite*`): the
+  size of the storage bucket, a different part.
+- The reserved local-page slugs `status` and `usage`, like the slugs of
+  pages removed in earlier rounds.
+
+**Settings and files left by an install.** A `nucleus.toml` that still
+has `[usage]`, with or without its subtables, loads with one warning
+line: `warning: ignoring the removed [usage] section in nucleus.toml`. A
+provider that still has `usage_guard = true` or `false`, on any runner,
+loads with one warning line (`warning: ignoring the removed usage_guard of
+[[models.provider]] in nucleus.toml`); its table is not refused, so the
+fallback model is still chosen. `memory/usage.db` with its `-wal` and
+`-shm` files, `memory/usage-limits/`, `memory/usage-refresh.lock`,
+`memory/usage-refresh.log` and `memory/opencode-run-usage/` stay on disk;
+nothing reads or writes them, and the code deletes no file. The
+scheduled backup copies `memory/usage.db` like any SQLite file under
+`memory/` as long as it is there.
+
+**What the operator loses.** The Usage page and `nucleus usage`: no
+token or estimated-cost figures and no weekly-limit reading. The status
+line that showed the weekly limit in the sessions Nucleus starts; new
+sessions have none. The usage guard: task work on the Claude Code account
+is never held for the weekly limit. The Status page's health (vault
+folder and tmux sessions), container and tunnel tiles. Service outages
+are reported by the external uptime monitor, as before; on a Mac,
+`tools/launchd/check.sh` still reads the state of the jobs.
+
+**Status of the ADRs this part touches.**
+
+| ADR | Line added |
+| --- | --- |
+| ADR-015 | Amended 2026-12-10 (fourteenth round, second part): the status page and the usage page with their routes were removed; the dashboard serves Home, documents and the local pages. |
+| ADR-016 | Two dated lines: the `/status` page was removed. |
+| ADR-023 | Its status line no longer says the usage accounting reads `session_index.db`. |
+| ADR-034 | Removed 2026-12-10 (fourteenth round, second part). |
+| ADR-049 | Dated lines at §4.3 (the usage guard) and at the weekly-limit reading; in the implementation notes at packages C4 and C5. |
+| ADR-051 | A dated line: the status page's tiles were removed. |
+
+The document-level table "Status of the ADRs this round touches" below
+carries these lines for the whole round.
+
+The README section "Install round 14" lists the install steps of both
+parts, the check, the settings to delete and the files that stay. This
+part changes no job or unit; the WhatsApp bot needs no restart.
 
 ## Consequences
 
 **At install after round 14.** The README section "Install round 14"
-lists the steps to install the new binary, to stop and remove the
-`gmail-metabolism` job, and the settings to delete. `memory/gmail.db` and
-`memory/gmail-metabolism.log` stay on disk. The `[gmail]` section is
-deleted only after the new binary is installed, because the previous
-binary refuses a `nucleus.toml` without it. The WhatsApp bot needs no
-restart; the dashboard's code does not change, and `tools/build.sh`
-restarts its job as at every install.
+covers both parts in one run on each machine: the steps to install the
+new binary and rebuild the web app, to stop and remove the
+`gmail-metabolism` job, to restart and check the dashboard (the removed
+Usage and Status routes answer `404`), to check that `nucleus
+gmail-metabolism` and `nucleus usage` are unknown commands, and the
+settings to delete (`[gmail]`, `[usage]` and `usage_guard`, each a
+warning until then). `memory/gmail.db`, `memory/gmail-metabolism.log`,
+`memory/usage.db` and the other usage files stay on disk; no step deletes
+them. The `[gmail]` section is deleted only after the new binary is
+installed, because the previous binary refuses a `nucleus.toml` without
+it. The WhatsApp bot needs no restart.
 
 **At install after round 11.** The README section "Install round 11"
 lists the setting to delete, the steps to install and check the new code,
@@ -1013,17 +1137,18 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-007 | Withdrawn 2026-12-10 (round 14): the inbox sweep, its job, its store registration and the `[gmail]` settings were removed; the calendar half had gone in the fourth round. `memory/gmail.db` stays on disk, unopened. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
 | ADR-009 | Amended 2026-12-10 (round 14): the Gmail venue and `NUCLEUS_PERSONA_GMAIL` were removed; WhatsApp is the one venue. |
+| ADR-010 | Amended 2026-12-10 (round 14): the `gmail-metabolism` job, its agent entry and its settings were removed; the text still lists them as written. |
 | ADR-012 | Withdrawn 2026-12-08 (seventh round). The canvas was removed with the dashboard chat. |
-| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. Amended 2026-12-09 (ninth round): the operator access page and the browser unlock were removed (every read route refuses a cross-site request; no route needs an unlock), and the diary page with its API and the status page's diary glance. Amended 2026-12-09 (tenth round): the status page's empty glances route and its tile were removed. |
-| ADR-016 | Amended 2026-12-09 (tenth round): the unread `[distiller] cron` setting was removed; it loads with one warning. Amended 2026-12-10 (round 14): the `gmail-metabolism` agent was removed from the registry. |
+| ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. Amended 2026-12-09 (ninth round): the operator access page and the browser unlock were removed (every read route refuses a cross-site request; no route needs an unlock), and the diary page with its API and the status page's diary glance. Amended 2026-12-09 (tenth round): the status page's empty glances route and its tile were removed. Amended 2026-12-10 (fourteenth round, second part): the status page and the usage page with their routes were removed; the dashboard serves Home, documents and the local pages. |
+| ADR-016 | Amended 2026-12-09 (tenth round): the unread `[distiller] cron` setting was removed; it loads with one warning. Amended 2026-12-10 (round 14): the `gmail-metabolism` agent was removed from the registry. Amended 2026-12-10 (fourteenth round, second part): the `/status` page, which summarized the agents, was removed. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
 | ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. |
-| ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. |
+| ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. Amended 2026-12-10 (fourteenth round, second part): its status line no longer says the usage accounting reads `session_index.db`. |
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
 | ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. Amended 2026-12-08 (eighth round): the unused Rust compaction lock was removed; the bot's lock and `tools/restart-bots.sh` are unchanged. |
 | ADR-030 | Amended 2026-12-10 (round 14): `gmail-metabolism` (`messaging/gmail`) is no longer a subcommand of the binary. |
 | ADR-031 | Withdrawn 2026-12-07 (sixth round). The news fetcher and page were removed. |
-| ADR-034 | Amended 2026-12-10 (eleventh round): the label reads of `chat.db`, `session_index.db` and `reminders.db` were removed; labels already in `usage.db` stay. |
+| ADR-034 | Removed 2026-12-10 (fourteenth round, second part): `nucleus usage`, the usage page and its API, `core::usage`, `[usage]`, the distiller's refresh, the status line and the usage guard were removed; `memory/usage.db` stays on disk, unopened. Amended 2026-12-10 (eleventh round): the label reads of `chat.db`, `session_index.db` and `reminders.db` were removed; labels already in `usage.db` stay. |
 | ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
 | ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. Amended 2026-12-08 (eighth round): off-site problems are no longer on a standing list; the alerts and `nucleus backup offsite report` stay. |
@@ -1037,8 +1162,8 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-046 | Withdrawn 2026-12-08 (eighth round). The list, its daily message, its job, its settings and its page were removed. Revised 2026-12-06: the list is titled "Blocked"; the digest is sent only when it has items. Revised 2026-12-07: the skill suggestion, learned change and failed reminder kinds were removed; `nucleus needs-you tick` sends the digest. Revised 2026-12-07 (fifth round): the login kind was removed. |
 | ADR-047 | Replaced 2026-12-06. Node placement and the vault sync service were removed in round 2. |
 | ADR-048 | Withdrawn 2026-12-06. The earlier majority-election prototype had already been rolled back. |
-| ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. |
-| ADR-051 | Amended 2026-12-09 (tenth round): the reserved Home widget id `system-lines` was removed; a settings file that names it is refused as an unknown id. Amended 2026-12-10 (eleventh round): `nucleus home calendar`, `study` and `vault` and `needs-me reminder-fired` and `reminder-fired-batch` were removed; `nucleus home attention` stays. |
+| ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. Amended 2026-12-10 (fourteenth round, second part): the usage guard (§4.3) and the weekly-limit reading of packages C4 and C5 were removed; an old `usage_guard` key loads with one warning. |
+| ADR-051 | Amended 2026-12-09 (tenth round): the reserved Home widget id `system-lines` was removed; a settings file that names it is refused as an unknown id. Amended 2026-12-10 (eleventh round): `nucleus home calendar`, `study` and `vault` and `needs-me reminder-fired` and `reminder-fired-batch` were removed; `nucleus home attention` stays. Amended 2026-12-10 (fourteenth round, second part): the status page and its system health tiles were removed. |
 | ADR-053 | Amended 2026-12-09 (ninth round): the dashboard sets and reads no sign-in cookie any more (the `__Host-` names, the development names and the expiry of the old names were removed with the unlock); the local pages, their grants and their frame rules are unchanged. |
 | ADR-054 | Amended 2026-12-10 (eleventh round): `nucleus home calendar` was removed; the dashboard route reads the delivered file as before. |
 

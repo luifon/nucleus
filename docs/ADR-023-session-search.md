@@ -4,7 +4,9 @@ Date: 2026-07-18
 Status: accepted + built (2026-07-19). Withdrawn 2026-12-07 (ADR-052, sixth
 round): the index, `nucleus session-search`, the distiller maintenance step
 and `[session_search]` were removed. `memory/session_index.db` stays on
-disk; usage accounting still reads its agent labels read-only.
+disk; usage accounting still reads its agent labels read-only (2026-12-10:
+not any more; ADR-052's eleventh round stopped that read, and its fourteenth
+round, second part, removed the usage accounting).
 
 > **As-built** (`core/src/session_index.rs` + `session-search` bin;
 > maintenance folded into the distiller daily pass; `[session_search]`

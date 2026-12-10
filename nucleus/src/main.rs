@@ -34,7 +34,6 @@ Services (run by launchd):
 Operator tools:
   vault-search          FTS5 search over the Obsidian vault
   session-send          send a message into another agent session
-  usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   home attention        the Home attention feed as JSON
   needs-me <sub>        actions that need the operator (list|add|edit|…)
@@ -88,32 +87,10 @@ async fn run_main() -> Result<()> {
         return Ok(());
     }
 
-    // `usage limit-reading` is the status line command of every session
-    // Nucleus starts (ADR-049 C4): the same, with its own deadline. Its
-    // stdout is the status line, so it prints its fixed text when ended.
-    let status_line = name == "usage" && argv.get(1).is_some_and(|a| a == "limit-reading");
-    if status_line {
-        nucleus_core::usage::limits::end_group_on_term();
-        std::thread::spawn(|| {
-            std::thread::sleep(nucleus_core::usage::limits::DEADLINE);
-            nucleus_core::usage::limits::end_operator_group();
-            print!("{}", nucleus_core::usage::limits::FIXED_TEXT);
-            std::process::exit(0);
-        });
-    }
-
     // State left by a removed deployment mode refuses every command
     // (`nucleus_core::legacy_state`).
     let roots = nucleus_core::legacy_state::roots_of_this_process();
-    if let Err(e) = nucleus_core::legacy_state::check(&roots) {
-        // ADR-049 C4: a refused status line command still prints a status
-        // line.
-        if status_line {
-            print!("{}", nucleus_core::usage::limits::FIXED_TEXT);
-            std::process::exit(0);
-        }
-        return Err(e);
-    }
+    nucleus_core::legacy_state::check(&roots)?;
     nucleus_core::instance::configure_root(&argv[1..])?;
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
@@ -129,7 +106,7 @@ async fn run_main() -> Result<()> {
     }
 
     // Operator tools print their result on stdout; their logs go to stderr.
-    if status_line || matches!(
+    if matches!(
         name.as_str(),
         "tasks"
             | "home"
@@ -161,7 +138,6 @@ async fn run_main() -> Result<()> {
         "vault-check" => vault_check::run(sub).await,
         "backup" => backup::run(sub).await,
         "session-send" => nucleus_core::cmd::session_send::run(sub).await,
-        "usage" => nucleus_core::cmd::usage::run(sub).await,
         "home" => nucleus_core::cmd::home::run(sub).await,
         "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,

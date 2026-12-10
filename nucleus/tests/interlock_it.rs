@@ -236,3 +236,100 @@ fn the_needs_you_command_is_removed() {
     }
     assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
 }
+
+/// ADR-052 fourteenth round, second part: a provider that still states
+/// `usage_guard` loads with exactly one warning line, the table is not
+/// refused, and the fallback model is still given; the command otherwise
+/// runs as without the key.
+#[test]
+fn a_removed_usage_guard_loads_with_one_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
+    let example = include_str!("../../nucleus.toml.example");
+    std::fs::write(ws.join("nucleus.toml"), example).unwrap();
+    let (code, without) = run(&ws, &["models", "fallback"]);
+    assert_eq!(code, 0, "{without}");
+    assert!(without.contains("\"fallback\":\"claude-opus-4-8\""), "{without}");
+    let provider = "[[models.provider]]\nname = \"anthropic\"\n";
+    assert_eq!(example.matches(provider).count(), 1);
+    for value in ["true", "false"] {
+        std::fs::write(ws.join("nucleus.toml"), example.replacen(provider, &format!("{provider}usage_guard = {value}\n"), 1)).unwrap();
+        let (code, out) = run(&ws, &["models", "fallback"]);
+        assert_eq!(code, 0, "{out}");
+        let line = "warning: ignoring the removed usage_guard of [[models.provider]] in nucleus.toml\n";
+        assert_eq!(out.matches("warning:").count(), 1, "{out}");
+        assert_eq!(out.matches(line).count(), 1, "{out}");
+        assert_eq!(out.replacen(line, "", 1), without, "{out}");
+    }
+}
+
+/// ADR-052 fourteenth round, second part: a `nucleus.toml` that still has
+/// the `[usage]` section with its subtables, and a provider with
+/// `usage_guard = true`, loads with exactly one warning line for each; the
+/// fallback model is still given and the command otherwise runs as without
+/// them.
+#[test]
+fn a_removed_usage_section_loads_with_one_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    std::fs::write(ws.join(".env"), format!("NUCLEUS_TIER2_DIR={}\n", ws.join("memory/tier2").display())).unwrap();
+    let example = include_str!("../../nucleus.toml.example");
+    assert!(!example.contains("[usage"), "the example has no [usage] section");
+    std::fs::write(ws.join("nucleus.toml"), example).unwrap();
+    let (code, without) = run(&ws, &["models", "fallback"]);
+    assert_eq!(code, 0, "{without}");
+    let provider = "[[models.provider]]\nname = \"anthropic\"\n";
+    let usage = "\n[usage]\nclaude_projects_dir = '~/.claude/projects'\ncodex_sessions_dir = '~/.codex/sessions'\n\
+                 [usage.prices.'some-model']\ninput = 3.0\noutput = 15.0\ncache_read = 0.3\ncache_write_5m = 3.75\ncache_write_1h = 6.0\n\
+                 [usage.guard]\nmax_reading_age_minutes = 60\nprobe_interval_minutes = 15\n\
+                 [[usage.guard.point]]\nhours_left = 168\nshare = 30\n[[usage.guard.point]]\nhours_left = 0\nshare = 100\n";
+    std::fs::write(
+        ws.join("nucleus.toml"),
+        format!("{}{usage}", example.replacen(provider, &format!("{provider}usage_guard = true\n"), 1)),
+    )
+    .unwrap();
+    let section = "warning: ignoring the removed [usage] section in nucleus.toml\n";
+    let guard = "warning: ignoring the removed usage_guard of [[models.provider]] in nucleus.toml\n";
+    // `models show` loads the whole settings: one warning for each.
+    let (code, out) = run(&ws, &["models", "show"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.matches("warning:").count(), 2, "{out}");
+    assert_eq!(out.matches(section).count(), 1, "{out}");
+    assert_eq!(out.matches(guard).count(), 1, "{out}");
+    // `models fallback` (what the WhatsApp bot reads) reads only [models]:
+    // the guard's one warning, and the fallback model as without them.
+    let (code, out) = run(&ws, &["models", "fallback"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.matches("warning:").count(), 1, "{out}");
+    assert_eq!(out.matches(guard).count(), 1, "{out}");
+    assert_eq!(out.replacen(guard, "", 1), without, "{out}");
+    assert!(out.contains("\"fallback\":\"claude-opus-4-8\""), "{out}");
+}
+
+/// ADR-052 fourteenth round, second part: `nucleus usage` is gone, the
+/// status line command `usage limit-reading` included; the binary answers
+/// each as an unknown command, writes nothing and does not list it.
+#[test]
+fn the_usage_command_is_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    for args in [
+        &["usage", "refresh"][..],
+        &["usage", "report", "--days", "30"],
+        &["usage", "limits"],
+        &["usage", "limit-reading", "--workspace", "/nonexistent"],
+        &["usage", "--help"],
+    ] {
+        let (code, out) = run(&ws, args);
+        assert_ne!(code, 0, "{args:?}: {out}");
+        assert!(out.contains("unknown command: usage"), "{args:?}: {out}");
+    }
+    let (code, help) = run(&ws, &["--help"]);
+    assert_eq!(code, 0, "{help}");
+    assert!(!help.contains("usage <sub>"), "{help}");
+    assert!(!help.contains("token and cost"), "{help}");
+    assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
+}

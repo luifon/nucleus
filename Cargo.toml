@@ -36,7 +36,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 dotenvy = "0.15"
 figment = { version = "0.10", features = ["toml", "env"] }
 
-bollard = "0.18"
 tokio-cron-scheduler = "0.13"
 
 anyhow = "1"

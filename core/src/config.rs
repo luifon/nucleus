@@ -17,7 +17,6 @@ pub struct Settings {
     pub ntfy: Option<crate::ntfy::NtfyConfig>,
     pub obsidian: ObsidianConfig,
     pub diary: DiaryConfig,
-    pub usage: UsageConfig,
     pub vault_search: VaultSearchConfig,
     pub vault_check: VaultCheckConfig,
     pub backup: BackupConfig,
@@ -31,8 +30,9 @@ pub struct Settings {
 }
 
 /// Public-facing URLs of the tunnel-fronted services Nucleus code reads.
-/// Optional — if a URL isn't set, that surface's tunnel health check is
-/// skipped and any cross-link to it is hidden in the UI.
+/// Optional. The dashboard reads `nucleus` as one of its own origins (ADR-053
+/// local pages); the status page's tunnel probe that also read it was removed
+/// (ADR-052, fourteenth round, second part).
 #[derive(Debug, Clone, Default)]
 pub struct PublicUrls {
     pub nucleus: Option<String>,
@@ -90,87 +90,6 @@ pub struct DiaryConfig {
 
 fn default_true_bool() -> bool {
     true
-}
-
-/// ADR-034 usage accounting. Every field is optional: the defaults read the
-/// standard Claude Code and Codex transcript locations and use the built-in
-/// price table (`nucleus_core::usage::pricing`).
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct UsageConfig {
-    /// Claude Code transcript root. Tilde-expanded.
-    #[serde(default = "default_claude_projects_dir")]
-    pub claude_projects_dir: String,
-    /// Codex session-log root. Tilde-expanded.
-    #[serde(default = "default_codex_sessions_dir")]
-    pub codex_sessions_dir: String,
-    /// Path fragments that mark a git worktree nested inside its repository
-    /// (`<repo>/.claude/worktrees/<name>`). A working directory that contains
-    /// one is attributed to the part before the fragment, also after the
-    /// worktree directory is deleted.
-    #[serde(default = "default_worktree_markers")]
-    pub worktree_markers: Vec<String>,
-    /// Per-model price overrides and additions in USD per million tokens,
-    /// keyed by model id or model-id prefix. Merged over the built-in table.
-    #[serde(default)]
-    pub prices: std::collections::BTreeMap<String, ModelPrice>,
-    /// `[usage.guard]` (ADR-049 §4.3, C5): the share of the protected
-    /// provider's weekly limit runs may use, over the week. The pipeline
-    /// reads it at each dispatch (`usage::guard::guard_at`), refusing a
-    /// table that lowers the share as the week goes on.
-    #[serde(default)]
-    pub guard: crate::usage::guard::GuardConfig,
-}
-
-/// Price of one model in USD per million tokens. `cache_write_5m` and
-/// `cache_write_1h` are the two Anthropic cache-write durations; a vendor
-/// with one cache-write price sets both to the same value.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
-pub struct ModelPrice {
-    pub input: f64,
-    pub output: f64,
-    pub cache_read: f64,
-    pub cache_write_5m: f64,
-    pub cache_write_1h: f64,
-    /// Rates for a request whose prompt exceeds a size, applied to the whole
-    /// request (OpenAI's long-context pricing).
-    #[serde(default)]
-    pub long_context: Option<LongContextPrice>,
-}
-
-/// Whole-request rates above a prompt size, USD per million tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
-pub struct LongContextPrice {
-    /// The rates apply when the request's input tokens (uncached + cached +
-    /// cache writes) are strictly more than this.
-    pub above_input_tokens: i64,
-    pub input: f64,
-    pub output: f64,
-    pub cache_read: f64,
-    pub cache_write: f64,
-}
-
-fn default_claude_projects_dir() -> String {
-    "~/.claude/projects".to_string()
-}
-
-fn default_codex_sessions_dir() -> String {
-    "~/.codex/sessions".to_string()
-}
-
-fn default_worktree_markers() -> Vec<String> {
-    vec!["/.claude/worktrees/".to_string(), "/.worktrees/".to_string()]
-}
-
-impl Default for UsageConfig {
-    fn default() -> Self {
-        Self {
-            claude_projects_dir: default_claude_projects_dir(),
-            codex_sessions_dir: default_codex_sessions_dir(),
-            worktree_markers: default_worktree_markers(),
-            prices: Default::default(),
-            guard: Default::default(),
-        }
-    }
 }
 
 /// ADR-035 vault search. `exclude` ADDS to the built-in exclusion floor in
@@ -854,8 +773,6 @@ struct TomlConfig {
     obsidian: ObsidianConfig,
     diary: DiaryConfig,
     #[serde(default)]
-    usage: UsageConfig,
-    #[serde(default)]
     vault_search: VaultSearchConfig,
     #[serde(default)]
     vault_check: VaultCheckConfig,
@@ -876,7 +793,7 @@ struct TomlConfig {
 
 /// The sections removed from the settings. A file that still has one
 /// loads, with one warning line for it.
-const REMOVED_SECTIONS: [&str; 20] = [
+const REMOVED_SECTIONS: [&str; 21] = [
     "discord",
     "approvals",
     "sandbox",
@@ -910,6 +827,9 @@ const REMOVED_SECTIONS: [&str; 20] = [
     // `metabolism_cron` and `killlist_auto_promote_threshold` and the older
     // removed `calendar_default_duration_min` and `classifier_model` keys.
     "gmail",
+    // ADR-052 fourteenth round, second part: the usage accounting; the
+    // warning covers its [usage.prices] and [usage.guard] subtables.
+    "usage",
 ];
 
 /// The sections of `REMOVED_SECTIONS` that `value` still has, with their
@@ -1084,7 +1004,6 @@ impl Settings {
             ntfy: crate::ntfy::NtfyConfig::from_env(),
             obsidian: toml.obsidian,
             diary: toml.diary,
-            usage: toml.usage,
             vault_search: toml.vault_search,
             vault_check: toml.vault_check,
             backup,
@@ -1697,6 +1616,30 @@ mod legacy_settings_tests {
     #[test]
     fn a_distiller_cron_table_is_a_removed_section() {
         assert_distiller_table_is_removed("cron = \"0 4 * * *\"\n");
+    }
+
+    /// ADR-052 fourteenth round, second part: an existing file with the
+    /// removed `[usage]` section, its keys and its `[usage.prices]` and
+    /// `[usage.guard]` subtables, still loads, and gets the removed-section
+    /// warning once, for `[usage]` only. The warning line itself is checked
+    /// through the binary (`nucleus/tests/interlock_it.rs`).
+    #[test]
+    fn a_usage_section_with_subtables_is_a_removed_section() {
+        let text = format!(
+            "{EXAMPLE}\n[usage]\nclaude_projects_dir = \"~/.claude/projects\"\ncodex_sessions_dir = \"~/.codex/sessions\"\n\
+             worktree_markers = [\"/.worktrees/\"]\n\
+             [usage.prices.\"some-model\"]\ninput = 3.0\noutput = 15.0\ncache_read = 0.3\ncache_write_5m = 3.75\ncache_write_1h = 6.0\n\
+             [usage.prices.\"some-model\".long_context]\nabove_input_tokens = 272000\ninput = 6.0\noutput = 22.5\ncache_read = 0.6\ncache_write = 7.5\n\
+             [usage.guard]\nmax_reading_age_minutes = 60\nprobe_interval_minutes = 15\n\
+             [[usage.guard.point]]\nhours_left = 168\nshare = 30\n[[usage.guard.point]]\nhours_left = 0\nshare = 100\n"
+        );
+        let cfg: TomlConfig = toml::from_str(&text).unwrap();
+        assert!(!cfg.claude.binary.is_empty());
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let found: Vec<&str> = removed_sections_in(&value).into_iter().map(|(_, section)| section).collect();
+        assert_eq!(found, ["usage"]);
+        warn_retired_settings(&text);
+        assert!(!EXAMPLE.contains("[usage"));
     }
 
     #[test]

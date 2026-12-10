@@ -66,7 +66,8 @@ fn a_choice_is_recorded_in_links_and_read_back_exactly() {
         ("provider".to_string(), "anthropic-small".to_string()),
     ];
     assert_eq!(recorded(&links), Ok(Some((RunnerId::ClaudeCode, Some("claude-haiku-4-5".to_string())))));
-    let Chosen::Use(d) = choose_default(None, &[]) else { panic!("default choice") };
+    let Chosen::Use(d) = choose_default(&[]) else { panic!("default choice") };
+    assert_eq!(choose_default(&[skip_key(None, None)]), Chosen::UsedUp);
     assert_eq!(recorded(&d.links("hard")), Ok(Some((RunnerId::ClaudeCode, None))));
     assert_eq!(recorded(&[]), Ok(None));
     let l = |r: &str| vec![("runner".to_string(), r.to_string()), ("model".to_string(), "m".to_string())];
@@ -97,9 +98,9 @@ fn the_example_table_is_valid() {
 /// source outside this module names a model id. Exempt: this module and
 /// its tests, every test (files named `tests.rs` or `*.test.ts(x)`, files
 /// under a `tests/` folder, and the part of a Rust file from its first
-/// `#[cfg(test)]` on, where its test module is), and the usage pricing
-/// table (`core/src/usage/pricing.rs`), whose rows are prices per model as
-/// the vendors publish them, not a choice of model.
+/// `#[cfg(test)]` on, where its test module is). (The usage pricing table,
+/// once exempt, was removed with the usage accounting, ADR-052 fourteenth
+/// round, second part.)
 /// A model id: a full id of a vendor, or a Claude Code alias given to
 /// `--model` (review C2-06).
 fn model_id() -> regex::Regex {
@@ -233,14 +234,13 @@ fn text_findings(rel: &str, text: &str) -> Vec<String> {
 }
 
 /// The repository-wide rule (review C2-06): no production source outside
-/// the pricing table names a model. Rust files are parsed and only their
+/// this module names a model. Rust files are parsed and only their
 /// `#[cfg(test)]` items are left out; TypeScript, shell and JavaScript
 /// scripts, `*.example` templates and `tools/jobs.toml` are read whole,
 /// except test files.
 #[test]
 fn no_source_outside_the_table_names_a_model() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let exempt = ["core/src/usage/pricing.rs"];
     let skip_dirs = ["target", "node_modules", ".git", "dist", "generated", ".nucleus", "memory", "docs"];
     let mut found = Vec::new();
     let mut scanned = 0;
@@ -258,7 +258,7 @@ fn no_source_outside_the_table_names_a_model() {
                 continue;
             }
             let rel = p.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
-            if name == "tests.rs" || name.contains(".test.") || name.ends_with(".d.ts") || exempt.contains(&rel.as_str()) {
+            if name == "tests.rs" || name.contains(".test.") || name.ends_with(".d.ts") {
                 continue;
             }
             let rust = name.ends_with(".rs");
@@ -344,4 +344,28 @@ fn the_fallback_report_gives_no_fallback_for_a_refused_table() {
     )
     .unwrap();
     assert_eq!(fallback_report(d.path()), FallbackReport { fallback: Some("m".into()), refused: None });
+}
+
+/// ADR-052 fourteenth round, second part: the usage guard is gone. A
+/// provider that still states `usage_guard`, `true` or `false`, on any
+/// runner, loads and passes the rules (it once refused `true` on codex), so
+/// the fallback model is still chosen. The warning line is checked through
+/// the binary (`nucleus/tests/interlock_it.rs`).
+#[test]
+fn a_removed_usage_guard_key_does_not_refuse_the_table() {
+    let d = tempfile::tempdir().unwrap();
+    for (runner, value) in [("claude-code", "true"), ("claude-code", "false"), ("codex", "true"), ("codex", "false")] {
+        let text = format!(
+            "[models]\nclaude_code_fallback = \"m\"\n\
+             [[models.provider]]\nname = \"p\"\nrunner = \"claude-code\"\nallowed = [\"m\"]\nusage_guard = {value}\n\
+             no_training = {{ checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }}\n\
+             [[models.provider]]\nname = \"q\"\nrunner = \"{runner}\"\nallowed = [\"n\"]\nusage_guard = {value}\n\
+             no_training = {{ checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }}\n"
+        );
+        std::fs::write(d.path().join("nucleus.toml"), &text).unwrap();
+        let t = table_at(d.path()).unwrap_or_else(|e| panic!("{runner} {value}: {e:#}"));
+        assert_eq!(t.providers.len(), 2);
+        assert_eq!(fallback_report(d.path()), FallbackReport { fallback: Some("m".into()), refused: None }, "{runner} {value}");
+        assert_eq!(claude_code_fallback(d.path()).as_deref(), Some("m"), "{runner} {value}");
+    }
 }

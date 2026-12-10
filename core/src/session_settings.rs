@@ -1,11 +1,11 @@
-//! Limit readings for tool-free Claude Code sessions.
+//! The `--settings` value of a tool-free Claude Code session that Nucleus
+//! starts (ADR-049 C4): the file-tool deny rules of the program's folder
+//! (`permissions.deny`), so the session cannot change the program. The
+//! status line that ran `nucleus usage limit-reading` was removed with the
+//! usage accounting (ADR-052, fourteenth round, second part).
 
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use std::path::{Path, PathBuf};
-
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
 
 /// The canonical path of the running executable.
 pub fn program() -> Option<PathBuf> {
@@ -17,16 +17,6 @@ pub fn program() -> Option<PathBuf> {
 /// session's state root or folder) before the start gate ran.
 pub fn instance_root(fallback: &Path) -> PathBuf {
     crate::instance::command_root().unwrap_or(fallback).to_path_buf()
-}
-
-/// The status line command.
-pub fn status_line_command(program: &Path, root: &Path) -> String {
-    format!(
-        "cd {} && {} usage limit-reading --workspace {}",
-        quote(&root.to_string_lossy()),
-        quote(&program.to_string_lossy()),
-        quote(&root.to_string_lossy())
-    )
 }
 
 /// The file-tool deny rules for the program's folder (`//` = an absolute
@@ -46,25 +36,12 @@ pub fn deny_rules(program: &Path, _root: &Path) -> Vec<String> {
     out
 }
 
-fn operator_status_line_extras(claude_dir: &Path) -> Map<String, Value> {
-    let mut out = Map::new();
-    let Ok(text) = std::fs::read_to_string(claude_dir.join("settings.json")) else { return out };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return out };
-    for k in ["padding", "refreshInterval"] {
-        if let Some(n) = v.pointer(&format!("/statusLine/{k}")).filter(|n| n.is_u64()) {
-            out.insert(k.into(), n.clone());
-        }
-    }
-    out
-}
-
 /// What one session gets.
 
 pub struct Session<'a> {
     pub program: Option<&'a Path>,
     pub root: &'a Path,
     pub no_tools: bool,
-    pub claude_dir: Option<&'a Path>,
 }
 
 pub fn build(session: Session<'_>) -> Option<String> {
@@ -72,14 +49,53 @@ pub fn build(session: Session<'_>) -> Option<String> {
     if !session.no_tools || !session.root.is_absolute() {
         return None;
     }
-    let mut line = Map::new();
-    line.insert("type".into(), json!("command"));
-    line.insert("command".into(), json!(status_line_command(program, session.root)));
-    if let Some(dir) = session.claude_dir {
-        line.extend(operator_status_line_extras(dir));
-    }
     Some(json!({
-        "statusLine": line,
         "permissions": { "deny": deny_rules(program, session.root) },
     }).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// The deny rules of a no-tools session for a program in a test folder,
+    /// as built before and after the status line was removed (ADR-052,
+    /// fourteenth round, second part).
+    fn expected_deny(bin: &Path) -> Value {
+        let d = bin.to_string_lossy().trim_start_matches('/').to_string();
+        json!([
+            format!("Edit(//{d}/**)"),
+            format!("Write(//{d}/**)"),
+            format!("MultiEdit(//{d}/**)"),
+            format!("NotebookEdit(//{d}/**)"),
+        ])
+    }
+
+    #[test]
+    fn a_no_tools_session_gets_the_deny_rules_of_the_program_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        let built = build(Session { program: Some(&bin.join("nucleus")), root: &t.path().join("ws"), no_tools: true }).unwrap();
+        eprintln!("{built}");
+        let v: Value = serde_json::from_str(&built).unwrap();
+        assert_eq!(v["permissions"]["deny"], expected_deny(&bin), "{built}");
+        // No status line, and nothing besides the deny rules.
+        assert!(v.get("statusLine").is_none(), "{built}");
+        assert!(!built.contains("usage"), "{built}");
+        assert_eq!(v, json!({ "permissions": { "deny": expected_deny(&bin) } }), "{built}");
+    }
+
+    /// A session with tools, or without an absolute program or root, gets
+    /// no `--settings` value from here.
+    #[test]
+    fn only_a_no_tools_session_with_absolute_paths_gets_settings() {
+        let t = tempfile::tempdir().unwrap();
+        let program = t.path().join("bin/nucleus");
+        let root = t.path().join("ws");
+        assert!(build(Session { program: Some(&program), root: &root, no_tools: false }).is_none());
+        assert!(build(Session { program: None, root: &root, no_tools: true }).is_none());
+        assert!(build(Session { program: Some(Path::new("bin/nucleus")), root: &root, no_tools: true }).is_none());
+        assert!(build(Session { program: Some(&program), root: Path::new("ws"), no_tools: true }).is_none());
+    }
 }

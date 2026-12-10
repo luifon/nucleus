@@ -687,7 +687,8 @@ are subsequent work.
 ## Home surfaces
 
 The dashboard at `/` presents the same sources as the local vault Home.
-System health tiles live at `/status`. The dashboard API calls the Rust
+System health tiles live at `/status` (2026-12-10, ADR-052 fourteenth
+round, second part: the status page and its tiles were removed). The dashboard API calls the Rust
 readers; `nucleus home attention` calls the attention reader. Calendar and study processing still run in
 their existing local source programs. The vault reader applies the
 dashboard's vault exclusions before returning note titles, note links, or

@@ -11,7 +11,9 @@
 //! or differs from the entry here, fails at its first open (review r3 L1).
 //!
 //! `memory/whatsapp.db` is not here: the TypeScript WhatsApp bot owns its
-//! schema.
+//! schema. `memory/usage.db` is not here any more: the usage accounting was
+//! removed (ADR-052, fourteenth round, second part); a file left on disk is
+//! neither opened nor changed.
 
 use nucleus_core::migrate::Schema;
 
@@ -22,7 +24,6 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::chore_state::SCHEMA,
     &nucleus_core::chore_state::MACHINE_SCHEMA,
     &nucleus_core::tasks::SCHEMA,
-    &nucleus_core::usage::schema::SCHEMA,
     &nucleus_core::vault::check::SCHEMA,
     &nucleus_core::vault::index::SCHEMA,
 ];
@@ -84,7 +85,6 @@ mod tests {
         let opened = vec![
             (nucleus_core::tasks::SCHEMA.db, nucleus_core::tasks::open(root).await.unwrap()),
             (nucleus_core::chore_state::SCHEMA.db, nucleus_core::chore_state::open(root).await.unwrap()),
-            (nucleus_core::usage::schema::SCHEMA.db, nucleus_core::usage::open(root).await.unwrap()),
             (nucleus_core::vault::check::SCHEMA.db, nucleus_core::vault::check::open(root).await.unwrap()),
         ];
         for (db, pool) in opened {

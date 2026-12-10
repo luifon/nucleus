@@ -3,7 +3,6 @@
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ApiError, jsonGet, jsonPost } from "./client";
-import { startUsageRefresh } from "./usage";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -14,9 +13,8 @@ describe("every request is sent once", () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: `refused ${status}` }), { status }));
     vi.stubGlobal("fetch", fetchMock);
     for (const call of [
-      () => jsonGet("/usage/api/status"),
+      () => jsonGet("/api/home/layout"),
       () => jsonPost("/api/home/attention", { title: "x" }),
-      () => startUsageRefresh(),
     ]) {
       fetchMock.mockClear();
       const err = await call().then(
@@ -33,8 +31,8 @@ describe("every request is sent once", () => {
   test("a success is returned as it came", async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 202 }));
     vi.stubGlobal("fetch", fetchMock);
-    await expect(startUsageRefresh()).resolves.toEqual({ ok: true });
+    await expect(jsonPost("/api/home/attention", { title: "x" })).resolves.toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]).toMatchObject(["/usage/api/refresh", { method: "POST" }]);
+    expect(fetchMock.mock.calls[0]).toMatchObject(["/api/home/attention", { method: "POST" }]);
   });
 });
