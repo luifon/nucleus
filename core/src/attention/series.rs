@@ -595,41 +595,6 @@ async fn materialize_one(db: &SqlitePool, id: &str, today: NaiveDate, zone: Tz) 
     Ok(filed)
 }
 
-/// File the occurrence of every active series linked to `reminder_id`.
-/// `slot` is the local day of the fire's scheduled time, so a retried
-/// fire of the same slot files nothing new.
-pub async fn reminder_fired(db: &SqlitePool, reminder_id: i64, slot: NaiveDate) -> Result<Vec<Item>> {
-    let mut tx = super::begin_write(db).await?;
-    let filed = reminder_fired_in(&mut tx, reminder_id, slot).await?;
-    tx.commit().await?;
-    Ok(filed)
-}
-
-/// [`reminder_fired`] inside the caller's transaction: every series of the
-/// reminder in one transaction.
-pub(crate) async fn reminder_fired_in(tx: &mut SqliteConnection, reminder_id: i64, slot: NaiveDate) -> Result<Vec<Item>> {
-    let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM attention_series WHERE active AND reminder_id=? ORDER BY id",
-    )
-    .bind(reminder_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut filed = Vec::new();
-    let stamp = timestamp();
-    for id in ids {
-        let series = fetch(&mut *tx, &id).await?;
-        filed.extend(file(&mut *tx, &series, slot, None, &stamp).await?);
-        sqlx::query(
-            "UPDATE attention_series SET materialized_through=max(coalesce(materialized_through,''),?) WHERE id=?",
-        )
-        .bind(slot.to_string())
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    Ok(filed)
-}
-
 /// Holiday calendars of each series, for the listing's notes.
 pub(super) async fn calendars(db: &mut SqliteConnection) -> Result<std::collections::HashMap<String, Vec<String>>> {
     let rows: Vec<(String, String)> =
@@ -765,9 +730,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reminder_series_files_once_per_slot() {
+    async fn the_schedule_pass_never_files_a_reminder_series() {
         let (_dir, db) = ledger().await;
-        let series = add(
+        add(
             &db,
             NewSeries {
                 category: "Work".into(),
@@ -785,19 +750,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(reminder_fired(&db, 7, d("2026-12-01")).await.unwrap().is_empty());
-        let filed = reminder_fired(&db, 46, d("2026-12-01")).await.unwrap();
-        assert_eq!(filed.len(), 1);
-        assert_eq!(filed[0].due_at, None);
-        assert!(reminder_fired(&db, 46, d("2026-12-01")).await.unwrap().is_empty());
-        // Schedule passes never file reminder series.
+        // The reminders were removed (ADR-052, rounds 4 and 11): a series
+        // whose trigger is a reminder files nothing.
         assert!(materialize(&db, at("2027-01-05"), ZONE).await.unwrap().filed.is_empty());
-        // A paused series files nothing.
-        let fields = serde_json::json!({"expected_updated_at": series.updated_at, "active": false});
-        edit(&db, &series.id, serde_json::from_value(fields.clone()).unwrap(), &fields, at("2026-11-29"), ZONE)
-            .await
-            .unwrap();
-        assert!(reminder_fired(&db, 46, d("2027-01-01")).await.unwrap().is_empty());
     }
 
     #[tokio::test]

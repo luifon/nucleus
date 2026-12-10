@@ -57,18 +57,8 @@ pub(crate) enum Command {
         command: SeriesCommand,
     },
     /// File every scheduled occurrence that is due now. The homelab job runs
-    /// this every minute (the reminders tick in local mode).
+    /// this every minute; in local mode only this command runs it.
     Materialize,
-    /// File the tasks of the series of a reminder whose fire reached the
-    /// operator (the reminders tick).
-    #[command(hide = true)]
-    ReminderFired { reminder: i64, day: chrono::NaiveDate },
-    /// File the tasks of several reminder fires, from a JSON array of
-    /// `{"reminder": <id>, "day": "<YYYY-MM-DD>"}` on stdin (the reminders
-    /// tick, one call for all fires). Each fire is filed on its own; a
-    /// repeat of a fire files nothing new.
-    #[command(hide = true)]
-    ReminderFiredBatch,
     /// Holiday calendars used for deadline notes.
     Holiday {
         #[command(subcommand)]
@@ -139,7 +129,6 @@ impl Command {
             Command::Add
                 | Command::Edit { .. }
                 | Command::Import
-                | Command::ReminderFiredBatch
                 | Command::Series { command: SeriesCommand::Add | SeriesCommand::Edit { .. } }
         )
     }
@@ -148,7 +137,7 @@ impl Command {
     /// occurrence is filed once per day and part). They take no operation
     /// id; a caller that did not get an answer repeats them.
     pub(crate) fn repeat_safe(&self) -> bool {
-        matches!(self, Command::Materialize | Command::ReminderFired { .. } | Command::ReminderFiredBatch)
+        matches!(self, Command::Materialize)
     }
 
     /// The command's name, for the operation record.
@@ -164,8 +153,6 @@ impl Command {
             Command::Series { command: SeriesCommand::Add } => "series add",
             Command::Series { command: SeriesCommand::Edit { .. } } => "series edit",
             Command::Materialize => "materialize",
-            Command::ReminderFired { .. } => "reminder-fired",
-            Command::ReminderFiredBatch => "reminder-fired-batch",
             Command::Holiday { command: HolidayCommand::List { .. } } => "holiday list",
             Command::Holiday { command: HolidayCommand::Add { .. } } => "holiday add",
             Command::Holiday { command: HolidayCommand::Remove { .. } } => "holiday remove",
@@ -198,14 +185,6 @@ pub(crate) struct Env {
     pub op: Option<OpRequest>,
 }
 
-/// One fire for `reminder-fired-batch`.
-#[derive(serde::Deserialize, Serialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Fire {
-    pub reminder: i64,
-    pub day: chrono::NaiveDate,
-}
-
 /// Run `command` on a ledger. `stdin` is the request body of the commands
 /// that take one. A change runs in one transaction; with `env.op`, the
 /// operation is recorded in that transaction (`ops`).
@@ -231,17 +210,6 @@ pub(crate) async fn execute(db: &sqlx::SqlitePool, command: Command, stdin: &str
             return Ok(serde_json::to_value(item)?);
         }
         Command::Materialize => return Ok(serde_json::to_value(series::materialize(db, Utc::now(), zone).await?)?),
-        Command::ReminderFiredBatch => {
-            let fires: Vec<Fire> = parse(stdin)?;
-            let mut out = Vec::new();
-            for fire in fires {
-                out.push(match series::reminder_fired(db, fire.reminder, fire.day).await {
-                    Ok(filed) => serde_json::json!({"reminder": fire.reminder, "day": fire.day, "filed": filed.len()}),
-                    Err(e) => serde_json::json!({"reminder": fire.reminder, "day": fire.day, "error": format!("{e:#}")}),
-                });
-            }
-            return Ok(Value::Array(out));
-        }
         _ => {}
     }
     let body: Value = if stdin.trim().is_empty() { Value::Null } else { serde_json::from_str(stdin).unwrap_or(Value::String(stdin.into())) };
@@ -272,9 +240,6 @@ async fn change(conn: &mut sqlx::SqliteConnection, command: Command, stdin: &str
             }
             SeriesCommand::List => unreachable!("a read"),
         },
-        Command::ReminderFired { reminder, day } => {
-            serde_json::to_value(series::reminder_fired_in(conn, reminder, day).await?)?
-        }
         Command::Holiday { command } => match command {
             HolidayCommand::Add { calendar, day, name } => {
                 holidays::add_in(conn, &calendar, day, &name).await?;
@@ -288,8 +253,7 @@ async fn change(conn: &mut sqlx::SqliteConnection, command: Command, stdin: &str
         Command::List { .. }
         | Command::History { .. }
         | Command::Add
-        | Command::Materialize
-        | Command::ReminderFiredBatch => unreachable!("handled by execute"),
+        | Command::Materialize => unreachable!("handled by execute"),
     })
 }
 
@@ -322,10 +286,6 @@ async fn run_remote(remote: &Remote, command: Command, args: Vec<String>) -> Res
         Command::Materialize => bail!(
             "the homelab job files due recurring tasks every minute; there is nothing to run on the Mac"
         ),
-        command if command.repeat_safe() => {
-            let stdin = if command.takes_stdin() { stdin_text()? } else { String::new() };
-            remote.write_repeatable(&args, &stdin).await
-        }
         command => {
             let stdin = if command.takes_stdin() { stdin_text()? } else { String::new() };
             remote.write(&args, &stdin).await

@@ -4,6 +4,8 @@
 
 **2026-12-09:** ADR-054 gives the `calendars` widget a second source: with `NUCLEUS_HOME_CALENDAR_FILE` set, `GET /api/home/calendar` and `nucleus home calendar` read a delivered calendar file instead of running the reader app, and the tile shows the file's state, its time and the days it does not cover. With only `NUCLEUS_HOME_CALENDAR_APP` set the tile reads the app as described below.
 
+**2026-12-10:** ADR-052's eleventh round removed `needs-me reminder-fired` and `reminder-fired-batch`, which nothing had called since the fourth round, and the Mac's path that sent them to the homelab program. `materialize` is now the only change without an operation id. The text below about the reminders tick's filings describes the removed parts. A series whose trigger is a reminder is still stored, listed and edited, and files nothing. The ledger's tables are unchanged. Those two commands never carried an operation id, so the `operations` table holds no record of them.
+
 ## Decision
 
 A task for the operator is a concrete action the operator owns and will not

@@ -638,6 +638,34 @@ async fn operation_records_older_than_30_days_are_deleted() {
     assert_eq!(super::ops::status(&db, "new").await.unwrap()["outcome"], "applied");
 }
 
+/// ADR-052, round 11: `reminder-fired` and `reminder-fired-batch` are
+/// gone. They never took an operation id, but a record under such a name
+/// (or any command this program no longer has) is only data: the list
+/// still opens and reads, the record's status and pruning still work, and
+/// its id is not taken by a new change.
+#[tokio::test]
+async fn a_stored_operation_of_a_removed_command_does_not_stop_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_with(&db, new_item("Kept", "Home"), Some("kept"), Utc::now()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO operations(op_id, command, payload_sha256, result, requested_at, recorded_at)
+         VALUES ('fired', 'reminder-fired', 'x', '[]', '2026-12-01T08:00:00.000000Z', '2026-12-01T08:00:00.000000Z')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let db = open_at(&dir.path().join("attention.db")).await.unwrap();
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
+    assert_eq!(super::ops::status(&db, "fired").await.unwrap()["outcome"], "applied");
+    let error = add_with(&db, new_item("Other", "Home"), Some("fired"), Utc::now()).await.unwrap_err();
+    assert!(error.is::<super::ops::OperationReused>(), "{error:#}");
+    let now = at("2026-12-01T08:00:00Z") + super::ops::KEEP_FOR + TimeDelta::days(1);
+    assert_eq!(super::ops::prune(&db, now).await.unwrap(), 1);
+    assert_eq!(super::ops::status(&db, "fired").await.unwrap()["outcome"], "unknown");
+}
+
 // ── export for the moves ──────────────────────────────────────────────────
 
 /// The export copies committed rows that are still in the write-ahead log,

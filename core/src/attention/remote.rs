@@ -787,19 +787,6 @@ impl Remote {
         Ok(Added::Noted { path, message })
     }
 
-    /// A change that is repeat-safe by its own keys (the reminders tick):
-    /// no operation id; an unanswered call is simply repeated later.
-    pub async fn write_repeatable(&self, args: &[String], stdin: &str) -> Result<Value> {
-        let sent_at = now_text();
-        match self.call(args, stdin, self.call_timeout).await {
-            Call::Done(reply) => Ok(reply.result),
-            Call::Refused { message, .. } => Err(RefusedThere(message).into()),
-            Call::NotRun(why) => Err(Offline(why).into()),
-            Call::Failed(why) => Err(NotMade(why).into()),
-            Call::Unknown(why) => Err(self.not_confirmed(why, sent_at).await),
-        }
-    }
-
     /// Any change other than `add`, with a new operation id; see the module
     /// text for its outcomes.
     pub async fn write(&self, args: &[String], stdin: &str) -> Result<Value> {
