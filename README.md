@@ -1114,6 +1114,95 @@ serves the removed status route.
    and tests under `messaging/whatsapp/src`, so the code it runs is the
    same as at the end of round 9.
 
+### Install round 11 (2026-12-10)
+
+Parts the operator does not use were removed (ADR-052, eleventh round),
+and the Home calendar can read a delivered file (ADR-054). No job or unit
+changes. Do the steps below on each install, from the workspace root.
+
+- These commands are gone: `nucleus home calendar`, `nucleus home study`,
+  `nucleus home vault`, `nucleus sandbox doctor`, `nucleus needs-me
+  reminder-fired` and `nucleus needs-me reminder-fired-batch`. Each now
+  ends with the usual unknown-command answer. `nucleus home attention`
+  is unchanged.
+- In `.env`, delete `NUCLEUS_CONTAINERS_PUBLIC_URL`; nothing reads it.
+- `tools/cloudflared/` and `tools/netwatch/` are gone, and
+  `tools/cloudflared/*.yaml` is no longer ignored by Git. If your checkout
+  still has such a `.yaml` file, move it out of the checkout so that it
+  is never committed.
+- The `needs-me` program on the homelab need not be installed again for
+  this round: nothing sends it the two removed commands.
+
+1. **Install the new code.** Build and install the new binary, then
+   rebuild the web app (the Home calendar tile changed):
+
+   ```sh
+   ./tools/build.sh
+   (cd nucleus-dashboard/web && npm install && npm run build)
+   ```
+
+   If `NUCLEUS_DASHBOARD_WEB_DIST` is set, copy the new bundle into that
+   folder, as in step 2 of round 9.
+2. **Restart the dashboard job.** `build.sh` restarts a loaded or active
+   dashboard job, but before the web app is rebuilt. Restart it again.
+   Run only the block for your machine. Each block works in bash and in
+   zsh.
+
+   On a Mac (launchd):
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   launchctl kickstart -k "gui/$(id -u)/$prefix.nucleus-dashboard"
+   ```
+
+   On Linux (systemd user service). The unit is
+   `nucleus-dashboard.service`, or for another prefix that prefix with `.`
+   as `-`, then `-dashboard.service`:
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+   systemctl --user restart "$unit-dashboard.service"
+   ```
+3. **The WhatsApp bot needs no restart.** Round 11 changes nothing under
+   `messaging/whatsapp` (`git diff --stat 40c9f04a HEAD --
+   messaging/whatsapp` prints nothing), so the code it runs is the same
+   as at the end of round 10.
+4. **Check the dashboard.** The dashboard needs a moment after the
+   restart before it listens, so the check waits for it. It prints the
+   HTTP code of the Home page's calendar route and of the Usage page's
+   status route:
+
+   ```sh
+   for path in "/api/home/calendar?date=$(date +%F)&period=week" /usage/api/status; do
+     command curl -q -s --noproxy '*' -o /dev/null -w "%{http_code} $path\n" --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "http://127.0.0.1:8092$path"
+   done
+   ```
+
+   Both lines start with `200`. On an install whose `.env` sets neither
+   `NUCLEUS_HOME_CALENDAR_FILE` nor `NUCLEUS_HOME_CALENDAR_APP`, the
+   calendar line starts with `503`: that is the answer without a calendar
+   source. 8092 is the port in
+   `nucleus.toml.example`; if `[ports] nucleus_dashboard` names another
+   port, use that one. If a line starts with `000` after about 45
+   seconds, the dashboard is not answering: look at its job's log
+   (`memory/nucleus-dashboard.log`) and run step 2 again. Then reload
+   every dashboard tab opened before the restart.
+5. **Delete the frozen stores.** After the check, nothing reads
+   `memory/reminders.db`, `memory/session_index.db` or `memory/chat.db`
+   any more. Delete them with their journal files (the delete guard asks
+   to confirm, as for any delete):
+
+   ```sh
+   for db in reminders session_index chat; do
+     rm -f "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"
+   done
+   ```
+
+   The backups taken before keep their copies. On the Usage page, older
+   sessions that only these files named may show without a label once
+   `memory/usage.db` is built again; the labels it holds now stay.
+
 ### Remove retired settings
 
 Both installs no longer have the ADR-040 approval hooks; the script that
