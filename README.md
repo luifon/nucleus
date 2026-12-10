@@ -1249,7 +1249,12 @@ changes. Do the steps below on each install, from the workspace root.
    ```sh
    (
      command -v sqlite3 >/dev/null || { echo "STOPPED: sqlite3 is not installed. Install it, then run this step again. Nothing was copied or deleted."; exit 1; }
-     if pgrep -f '[n]ucleus backup run' >/dev/null; then echo "STOPPED: a backup is running. Wait until it ends, then run this step again. Nothing was copied or deleted."; exit 1; fi
+     backup_check() { # $1: what was done so far
+       min="$(date +%M)"; m=$(( ${min#0} % 15 ))
+       if [ "$m" -ge 12 ] || [ "$m" = 0 ]; then echo "STOPPED: the backup job wakes at :00, :15, :30 and :45, and that is less than 3 minutes away or less than 1 minute ago. Run this step again in a few minutes. $1"; exit 1; fi
+       if pgrep -f '[n]ucleus backup run' >/dev/null; then echo "STOPPED: a backup is running. Wait until it ends, then run this step again. $1"; exit 1; fi
+     }
+     backup_check "Nothing was copied or deleted."
      orphans=""
      for db in reminders session_index chat; do
        [ -f "memory/$db.db" ] && continue
@@ -1265,6 +1270,7 @@ changes. Do the steps below on each install, from the workspace root.
          { echo "STOPPED: the copy of memory/$db.db failed or did not pass its check. Nothing was deleted."; exit 1; }
        echo "memory/$db.db: copied to $dest/$db.db, quick_check ok"
      done
+     backup_check "Nothing was deleted; the copies are in $dest."
      for db in reminders session_index chat; do
        rm -f "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"
      done
@@ -1287,12 +1293,20 @@ changes. Do the steps below on each install, from the workspace root.
    - It needs the `sqlite3` command. macOS includes it; on Linux, install
      your distribution's `sqlite3` package. Without it the block stops
      before it copies or deletes anything.
-   - Do not run it while the backup job runs. The job wakes every 15
-     minutes (at :00, :15, :30 and :45) and backs up when `[backup] cron`
-     in `nucleus.toml` is due (default 05:30). A backup that has listed a
-     file which is then deleted records a failed copy and sends an alert.
-     The block stops when a `nucleus backup run` process is running; also
-     do not start it in the minutes before the `[backup] cron` time.
+   - The block must not delete while a backup runs: a backup that has
+     listed a file which is then deleted records a failed copy and sends
+     an alert. The backup job wakes every 15 minutes (at :00, :15, :30
+     and :45), backs up when `[backup] cron` in `nucleus.toml` is due
+     (default 05:30), and runs a missed slot at the next wake. So the
+     block checks twice, at the start and again right before the delete.
+     Each time it stops with a `STOPPED:` line when a `nucleus backup
+     run` process is running, or when the clock is less than 3 minutes
+     before a wake or less than 1 minute after one (the service manager
+     may start the job up to a minute late). A stop before the delete
+     keeps the copies. A backup that you start by hand does not follow
+     the wake times: only the process check catches it, and only when it
+     runs at the moment of a check. Do not start one while the block
+     runs.
    - The backup never deletes the copies. The folder is outside the
      workspace and outside the default `[backup] paths`, so the backup
      does not read it, and the backup's retention removes only old
