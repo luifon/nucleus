@@ -56,9 +56,9 @@ test("operator-only messages reach only the operator; replies stay in the writer
   assert.equal(await q(otherChat, "vault-check"), null);
   // A chat-engine reply to the other contact goes to that contact.
   assert.equal(await q(otherChat, "chat-reply"), otherChat);
-  // `reminders` is no longer an operator-only source (ADR-052, round 10):
-  // it is judged like any other reply source.
-  assert.equal(await q(otherChat, "reminders"), otherChat);
+  // `reminders` is a retired source (ADR-052, round 10) that stays
+  // operator-only for rows queued before its producer was removed.
+  assert.equal(await q(otherChat, "reminders"), null);
   // A vault check to whatsapp-dm (the first allowlist entry) reaches the operator.
   assert.equal(await q(OP, "vault-check"), `${OP}@s.whatsapp.net`);
   // A LID the live check no longer accepts: `dm` falls back to the phone.

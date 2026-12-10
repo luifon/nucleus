@@ -697,10 +697,6 @@ removal. Each removal is its own commit.
 - `NUCLEUS_PERSONA_DASHBOARD` in the persona tests of Rust and of the
   bot; those tests use the mail sweep's venue instead. No code read the
   key since the dashboard chat went (seventh round).
-- The `reminders` queue source in the bot's target policy. The reminders
-  went in the fourth round; a row with that source is judged like any
-  other reply source. `vault-check` and the work pipeline's sources stay
-  operator-only.
 - The delete guard's walk of `nucleus reminders add --condition` and
   `--fallback-cmd` (ADR-041 §7). A `nucleus` command is judged like any
   other command: a quoted argument is text, so
@@ -721,6 +717,12 @@ removal. Each removal is its own commit.
 - `[gmail] metabolism_cron` and `[gmail] killlist_auto_promote_threshold`.
   The inbox sweep reads both (`messaging/gmail/src/metabolize.rs`: the
   run window and the kill-list threshold), so they are in use.
+- The `reminders` queue source in the bot's target policy stays
+  operator-only. The reminders went in the fourth round, but the old
+  producer stored the operator's DM target of its time in the outbound
+  queue, and the drain still sends pending and in-flight rows. Such a row
+  goes only to the operator, never to another allowed contact. It is a
+  retired source, kept like the work pipeline's `work` and `intake`.
 - `tools/newsyslog/nucleus.conf.example` has no entry of its own for
   `memory/needs-you.log`. The file is matched only by the rule
   `memory/*.log`, which rotates every Nucleus log; it is unchanged. The
