@@ -821,6 +821,41 @@ the pinned tool the way the task runners do, through
 `Mechanism::program()`. The command sandbox the task runners use stays.
 Round 12 needs no install step of its own; it goes with the next install.
 
+2026-12-10, thirteenth round: a correction, and the removal of the items
+that `cargo check --workspace --all-targets` reported as unused.
+
+**Correction.** The eleventh and twelfth rounds' notes say that the task
+runners use the command sandbox. An ordinary `nucleus tasks` worker does
+not: its session is built from the windowed profile, whose runner has no
+command sandbox (`runner_sandbox` is unset). The command sandbox is used
+only by the windowless launch paths of the codex and opencode runners, and
+only for a session whose `runner_sandbox` is set. In this tree only tests
+set it: `SessionProfile::runner_sandbox` and `tasks::runner_sandbox` have
+no caller outside tests.
+
+**Removed.**
+
+- The unused import `anyhow::Context` in `runner::codex`.
+- In the tests of `sandbox::command`: `checkout_in`, the `Duration`
+  import, the field `Layout.checkout`, `connect_cmd` and
+  `connects_outside`. They were left without a user when an earlier round
+  removed the socket tests.
+- The variant `ScheduledOutcome::Stopped` of `vault-check`, which nothing
+  constructs.
+- The unused parameter `workspace_root` of `finish` in the inbox sweep
+  (`messaging/gmail`).
+
+The doc comment of `Mechanism::counts_for_merge` no longer names
+`CommandRun::sandboxed`, which no longer exists.
+
+**Kept on purpose.** Two warnings remain on Linux, and both items are used
+on macOS: the import `std::path::Path` in the backup job's HDD guard is
+used by its macOS-only probe, and the pattern `EOPNOTSUPP` in
+`vault::fsx::is_unsupported` has the same value as `ENOTSUP` on Linux but
+not on macOS.
+
+Round 13 needs no install step of its own; it goes with the next install.
+
 ## Consequences
 
 **At install after round 11.** The README section "Install round 11"
