@@ -113,7 +113,7 @@ pub async fn run(settings: &Settings, workspace_root: &Path) -> Result<()> {
     let tally = parse_tally(&raw).with_context(|| {
         format!("could not parse JARVIS tally from reply: {raw}")
     })?;
-    let Some(promoted) = finish(&pool, workspace_root, settings.gmail.killlist_auto_promote_threshold as i64, &tally, now).await? else {
+    let Some(promoted) = finish(&pool, settings.gmail.killlist_auto_promote_threshold as i64, &tally, now).await? else {
         return Ok(());
     };
     let _ = diary::record_observation(
@@ -136,7 +136,7 @@ pub async fn run(settings: &Settings, workspace_root: &Path) -> Result<()> {
 /// only while this node holds a control permit (ADR-049 S6). `None`: the
 /// permit ended; nothing more runs (no watermark, no diary entry). Else the
 /// number of senders promoted.
-async fn finish(pool: &sqlx::SqlitePool, workspace_root: &Path, threshold: i64, tally: &Tally, now: chrono::DateTime<Utc>) -> Result<Option<usize>> {
+async fn finish(pool: &sqlx::SqlitePool, threshold: i64, tally: &Tally, now: chrono::DateTime<Utc>) -> Result<Option<usize>> {
     // Promote candidates whose junk-hit counter has crossed the threshold.
     let mut promoted: Vec<String> = Vec::new();
     for sender in &tally.killlist_candidates {

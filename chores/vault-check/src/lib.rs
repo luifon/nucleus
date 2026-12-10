@@ -160,9 +160,6 @@ enum ScheduledOutcome {
     /// A previous process already completed this occurrence.
     AlreadyDone,
     Ran(CheckReport),
-    /// ADR-049 S6: the control permit ended before a unit; the claim stays
-    /// open and a later wake takes it over.
-    Stopped,
 }
 
 /// One scheduled wake: gate on the cron, claim the occurrence, run the

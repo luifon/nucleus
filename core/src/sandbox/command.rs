@@ -885,21 +885,11 @@ mod tests {
 
     use super::*;
 
-    /// A checkout one level inside temporary folder `d`, so the command
-    /// record beside it (`<checkout>.command`) is removed with `d`.
-    fn checkout_in(d: &tempfile::TempDir) -> PathBuf {
-        let c = d.path().join("checkout");
-        std::fs::create_dir_all(&c).unwrap();
-        c
-    }
-    use std::time::Duration;
-
     /// A layout outside the checkout: a workspace with its database and
     /// settings, a toolchain folder, another folder.
     struct Layout {
         _d: tempfile::TempDir,
         root: PathBuf,
-        checkout: PathBuf,
     }
 
     fn layout() -> Option<Layout> {
@@ -916,24 +906,7 @@ mod tests {
         std::fs::write(root.join("ws/nucleus.toml"), "SETTINGS").unwrap();
         std::fs::write(root.join("toolchain/tool.txt"), "TOOL").unwrap();
         std::fs::write(root.join("other/x.txt"), "OTHER").unwrap();
-        Some(Layout { checkout: root.join("checkout"), root, _d: d })
-    }
-
-    /// A shell command that connects to the unix socket `path` with
-    /// Python's `connect()` and prints `CONNECTED` (`nc -U -z` fails even
-    /// outside a sandbox, so it proves nothing).
-    fn connect_cmd(path: &Path) -> String {
-        format!(
-            "for p in /opt/homebrew/bin/python3 /usr/bin/python3; do if [ -x \"$p\" ]; then exec \"$p\" -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{}'); print('CONN'+'ECTED')\"; fi; done; echo NO-PYTHON; exit 7",
-            path.display()
-        )
-    }
-
-    /// The same connect outside any sandbox: the control that shows the
-    /// listener accepts.
-    fn connects_outside(path: &Path) -> bool {
-        let o = std::process::Command::new("/bin/sh").arg("-c").arg(connect_cmd(path)).output().unwrap();
-        String::from_utf8_lossy(&o.stdout).contains("CONNECTED")
+        Some(Layout { root, _d: d })
     }
 
     /// A pinned stand-in for bubblewrap (the command line is text).

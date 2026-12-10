@@ -16,7 +16,7 @@
 
 use super::{AgentRun, Operation, RunnerError, RunnerId, StartError, TurnMark, TurnWait};
 use crate::claude_session::SpawnOptions;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
