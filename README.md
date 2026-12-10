@@ -1040,11 +1040,12 @@ Also:
 Parts that no code used were removed (ADR-052, tenth round). No job or
 unit changes.
 
-- In `nucleus.toml`, delete `cron` under `[distiller]`, and the
-  `[distiller]` header when nothing else is under it. No code read it;
-  the distiller runs on its job's schedule. It loads with one warning
-  line (`warning: ignoring the removed [distiller] cron in nucleus.toml`)
-  until it is removed. `[gmail] metabolism_cron` and
+- In `nucleus.toml`, delete the `[distiller]` section with everything
+  under it (`cron`, or the older `model`). No code read it; the
+  distiller runs on its job's schedule. A file that still has the
+  section, even an empty one, loads with one warning line (`warning:
+  ignoring the removed [distiller] section in nucleus.toml`) until it is
+  removed. `[gmail] metabolism_cron` and
   `killlist_auto_promote_threshold` stay: the inbox sweep reads them.
 - A `[home] widgets` entry with `id = "system-lines"` is refused as an
   unknown widget id, as it was refused before as reserved; nothing

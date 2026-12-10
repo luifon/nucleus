@@ -889,6 +889,51 @@ struct TomlConfig {
     models: crate::models::ModelsConfig,
 }
 
+/// The sections removed from the settings. A file that still has one
+/// loads, with one warning line for it.
+const REMOVED_SECTIONS: [&str; 19] = [
+    "discord",
+    "approvals",
+    "sandbox",
+    "checked_output",
+    "instance",
+    "work",
+    "intake",
+    "nodes",
+    "swarm",
+    "vault_sync",
+    "skill_learner",
+    "reminders",
+    // ADR-052 sixth round: update generations and their install settings.
+    "generations",
+    "install",
+    // ADR-052 sixth round: the news fetcher and page.
+    "news",
+    // ADR-052 sixth round: the session index and its maintenance.
+    "session_search",
+    // ADR-052 eighth round: the Blocked list and its daily message; the
+    // warning also covers its [needs_you.texts] subtable.
+    "needs_you",
+    // ADR-052 ninth round: the dashboard's operator unlock (code,
+    // passkeys, device cookie and read mode).
+    "operator_auth",
+    // ADR-052 tenth round: no code read any [distiller] key; the
+    // distiller's schedule is its job in tools/jobs.toml. The warning
+    // covers an empty table and the older `model` key too.
+    "distiller",
+];
+
+/// The sections of `REMOVED_SECTIONS` that `value` still has, with their
+/// index there, in the order of the list.
+fn removed_sections_in(value: &toml::Value) -> Vec<(usize, &'static str)> {
+    REMOVED_SECTIONS
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, section)| value.get(*section).is_some())
+        .collect()
+}
+
 fn warn_retired_settings(text: &str) {
     let value: toml::Value = match toml::from_str(text) {
         Ok(v) => v,
@@ -896,37 +941,9 @@ fn warn_retired_settings(text: &str) {
         Err(_) => return,
     };
     use std::sync::Once;
-    static REMOVED_SECTIONS: [(&str, Once); 18] = [
-        ("discord", Once::new()),
-        ("approvals", Once::new()),
-        ("sandbox", Once::new()),
-        ("checked_output", Once::new()),
-        ("instance", Once::new()),
-        ("work", Once::new()),
-        ("intake", Once::new()),
-        ("nodes", Once::new()),
-        ("swarm", Once::new()),
-        ("vault_sync", Once::new()),
-        ("skill_learner", Once::new()),
-        ("reminders", Once::new()),
-        // ADR-052 sixth round: update generations and their install settings.
-        ("generations", Once::new()),
-        ("install", Once::new()),
-        // ADR-052 sixth round: the news fetcher and page.
-        ("news", Once::new()),
-        // ADR-052 sixth round: the session index and its maintenance.
-        ("session_search", Once::new()),
-        // ADR-052 eighth round: the Blocked list and its daily message; the
-        // warning also covers its [needs_you.texts] subtable.
-        ("needs_you", Once::new()),
-        // ADR-052 ninth round: the dashboard's operator unlock (code,
-        // passkeys, device cookie and read mode).
-        ("operator_auth", Once::new()),
-    ];
-    for (section, warn) in &REMOVED_SECTIONS {
-        if value.get(*section).is_some() {
-            warn.call_once(|| warn_line(format_args!("warning: ignoring the removed [{section}] section in nucleus.toml")));
-        }
+    static WARNED: [Once; REMOVED_SECTIONS.len()] = [const { Once::new() }; REMOVED_SECTIONS.len()];
+    for (index, section) in removed_sections_in(&value) {
+        WARNED[index].call_once(|| warn_line(format_args!("warning: ignoring the removed [{section}] section in nucleus.toml")));
     }
     if value.get("agents").and_then(toml::Value::as_table).is_some_and(|agents| {
         [
@@ -961,12 +978,6 @@ fn warn_retired_settings(text: &str) {
     if value.get("gmail").and_then(|gmail| gmail.get("classifier_model")).is_some() {
         static WARN: Once = Once::new();
         WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed [gmail] classifier_model in nucleus.toml")));
-    }
-    // ADR-052 tenth round: a key no code read; the distiller's schedule is
-    // its job in tools/jobs.toml.
-    if value.get("distiller").and_then(|distiller| distiller.get("cron")).is_some() {
-        static WARN: Once = Once::new();
-        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed [distiller] cron in nucleus.toml")));
     }
 
 }
@@ -1670,15 +1681,39 @@ mod legacy_settings_tests {
         assert!(!EXAMPLE.contains("[operator_auth]"));
     }
 
-    /// ADR-052 tenth round: an existing file with the removed `[distiller]
-    /// cron` (and the older `model` key) still loads. The warning line
-    /// itself is checked through the binary (`nucleus/tests/interlock_it.rs`).
-    #[test]
-    fn a_removed_distiller_cron_still_loads() {
-        let text = format!("{EXAMPLE}\n[distiller]\ncron = \"0 4 * * *\"\nmodel = \"x\"\n");
+    /// ADR-052 tenth round: an existing file with a removed `[distiller]`
+    /// table still loads, and the table gets the removed-section warning
+    /// whatever it holds. The warning line itself is checked through the
+    /// binary (`nucleus/tests/interlock_it.rs`).
+    fn assert_distiller_table_is_removed(table: &str) {
+        let text = format!("{EXAMPLE}\n[distiller]\n{table}");
         let cfg: TomlConfig = toml::from_str(&text).unwrap();
         assert!(!cfg.claude.binary.is_empty());
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let found: Vec<&str> = removed_sections_in(&value).into_iter().map(|(_, section)| section).collect();
+        assert_eq!(found, ["distiller"], "{table:?}");
         warn_retired_settings(&text);
+    }
+
+    #[test]
+    fn an_empty_distiller_table_is_a_removed_section() {
+        assert_distiller_table_is_removed("");
+    }
+
+    #[test]
+    fn a_model_only_distiller_table_is_a_removed_section() {
+        assert_distiller_table_is_removed("model = \"x\"\n");
+    }
+
+    #[test]
+    fn a_distiller_cron_table_is_a_removed_section() {
+        assert_distiller_table_is_removed("cron = \"0 4 * * *\"\n");
+    }
+
+    #[test]
+    fn the_example_has_no_removed_section() {
+        let value: toml::Value = toml::from_str(EXAMPLE).unwrap();
+        assert!(removed_sections_in(&value).is_empty());
         assert!(!EXAMPLE.contains("[distiller]"));
     }
 

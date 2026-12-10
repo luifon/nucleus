@@ -685,11 +685,13 @@ removal. Each removal is its own commit.
   The route now gets the JSON 404 of an unknown API path.
 - `Settings.public_urls.containers`. No Rust code read it. The `.env` key
   `NUCLEUS_CONTAINERS_PUBLIC_URL` stays: `tools/cloudflared/` uses it.
-- The `nucleus.toml` key `[distiller] cron`. No code read it; the
-  distiller's schedule is its job in `tools/jobs.toml`. It is removed from
-  `nucleus.toml.example` with its comment. A file that still has it loads
-  with one warning line: `warning: ignoring the removed [distiller] cron
-  in nucleus.toml`.
+- The `nucleus.toml` key `[distiller] cron`. No code read it, nor any
+  other `[distiller]` key; the distiller's schedule is its job in
+  `tools/jobs.toml`. It is removed from `nucleus.toml.example` with its
+  comment. A file that still has a `[distiller]` section, whatever it
+  holds (`cron`, the older `model`, or nothing), loads with one warning
+  line: `warning: ignoring the removed [distiller] section in
+  nucleus.toml`.
 - The reserved Home widget id `system-lines` and the dashboard's branch
   that skipped it. A `[home] widgets` entry that names it was refused
   as reserved; it is now refused as an unknown widget id, so the settings

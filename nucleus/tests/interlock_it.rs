@@ -39,7 +39,7 @@ fn retired_settings_are_ignored_with_one_warning_each() {
 
     let (code, out) = run(&ws, &["models", "show"]);
     assert_eq!(code, 0, "{out}");
-    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner", "reminders", "generations", "install", "news", "session_search", "needs_you", "operator_auth"] {
+    for section in ["approvals", "sandbox", "checked_output", "instance", "work", "intake", "swarm", "nodes", "vault_sync", "skill_learner", "reminders", "generations", "install", "news", "session_search", "needs_you", "operator_auth", "distiller"] {
         let warning = format!("warning: ignoring the removed [{section}] section in nucleus.toml");
         assert_eq!(out.matches(&warning).count(), 1, "{out}");
     }
@@ -55,8 +55,6 @@ fn retired_settings_are_ignored_with_one_warning_each() {
         "warning: ignoring the removed dashboard search settings in [vault_search]",
         "warning: ignoring the removed agent profile settings",
         "warning: ignoring the removed [gmail] classifier_model",
-        // ADR-052 tenth round.
-        "warning: ignoring the removed [distiller] cron in nucleus.toml",
     ] {
         assert_eq!(out.matches(warning).count(), 1, "{out}");
     }
