@@ -6945,6 +6945,11 @@ changed code. `npm run check:api` clean.
 
 ## Package C4: reading the weekly limit
 
+2026-12-10 (ADR-052, fourteenth round, second part): removed. The sessions
+Nucleus starts have no status line any more, `nucleus usage limit-reading`
+and the readings are gone; the file-tool deny rules of the session settings
+stay.
+
 ADR-049 §4.3 (the measurement), ruling D4.1 as changed by the coordinator,
 open fact O1 (`/tmp` report of 2026-11-19: `rate_limits.seven_day` with
 `used_percentage` 0–100 and `resets_at` in Unix seconds; `five_hour`
@@ -7497,6 +7502,9 @@ round, C1 with its fix round, C3) and carries the five commits of
   Claude Code subscription's reading.
 
 ## Package C5: the usage guard
+
+2026-12-10 (ADR-052, fourteenth round, second part): removed with the usage
+accounting; an old `usage_guard` key loads with one warning.
 
 ADR-049 §4.3, rulings D5.1–D5.4. Code: `core/src/usage/guard.rs`, the
 guard fact in `models::choose` (`Facts::guard`, `Chosen::Held`), the

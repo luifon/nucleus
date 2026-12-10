@@ -13,7 +13,7 @@ brain is your existing Claude subscription — no separate API billing.
 | Surface | What you get |
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (documents, status, usage) at `nucleus.<your-domain>`. See ADR-015/016/034. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (Home, documents) at `nucleus.<your-domain>`. See ADR-015/016. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 | **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 
 ## Architecture at a glance
@@ -479,7 +479,7 @@ nucleus/
 - `docs/ADR-027-adapter-circuit-breaker.md` — WhatsApp connection supervisor: close-reason taxonomy, backoff ladder, open-circuit alerts (proposed)
 - `docs/ADR-035-vault-search-and-vault-check.md` — FTS5 vault search (`vault-search` CLI, credential exclusions; the dashboard search was removed, ADR-052 fourth round) and the weekly deterministic `vault-check` report
 - `docs/ADR-032-repo-private-skills-tree.md` — operator-private skills in the gitignored `.nucleus/.claude/skills/`, loaded via `--add-dir`; rejected alternatives
-- `docs/ADR-034-usage-accounting.md` — token and estimated-cost accounting for every Claude Code and Codex session: parsing and dedupe rules, cost-state reconciliation, price table, project and Nucleus attribution, `/usage` surface
+- `docs/ADR-034-usage-accounting.md` — token and estimated-cost accounting for every Claude Code and Codex session: parsing and dedupe rules, cost-state reconciliation, price table, project and Nucleus attribution, `/usage` surface (removed 2026-12-10, ADR-052 fourteenth round, second part)
 - `docs/ADR-033-turn-engine-and-task-ledger.md` — WhatsApp turn engine (real end of turn, mid-turn messages, ack/progress, quoted replies via the queue, typed input everywhere, outbound idempotency and secret filter) + the background task ledger (`nucleus tasks`, per-chat scopes)
 - `docs/ADR-036-work-items-and-issue-pipeline.md` records the withdrawn work pipeline.
 - `docs/ADR-038-skill-suggestions-and-transcript-sweep.md` — skill suggestions and the transcript sweep (removed, ADR-052 fourth round)
@@ -542,10 +542,6 @@ tmux attach -t nucleus-tasks                        # watch the workers
 # Give the WhatsApp DM session context without a message from you (ADR-021/033)
 ./target/release/nucleus session-send --to whatsapp-dm --from main --message "<brief>"
 
-# Token and estimated-cost accounting, Claude Code + Codex (ADR-034).
-# The distiller refreshes daily; the dashboard /usage page refreshes on demand.
-./target/release/nucleus usage refresh                     # incremental; --full re-reads everything
-./target/release/nucleus usage report --days 30            # --vendor claude|codex, --top N
 # Find vault notes by content (ADR-035; the index refreshes on every run)
 ./target/release/nucleus vault-search "weekly review" --bucket 3-Projects
 # Structural vault report; --apply also moves empty Untitled files into the quarantine
@@ -559,7 +555,7 @@ tmux attach -t nucleus-tasks                        # watch the workers
 ./target/release/nucleus backup run                     # back up now (--check also verifies)
 ./target/release/nucleus backup guard                   # is the repository on the HDD? (exit 1 = no)
 ./target/release/nucleus backup snapshots
-./target/release/nucleus backup restore --to /tmp/nucleus-restore --path memory/usage.db --path .nucleus
+./target/release/nucleus backup restore --to /tmp/nucleus-restore --path memory/tasks.db --path .nucleus
 ./target/release/nucleus backup offsite status          # the homelab's off-site copy (ADR-039 amendment)
 tail -f memory/backup.log
 
@@ -1169,7 +1165,9 @@ changes. Do the steps below on each install, from the workspace root.
    messaging/whatsapp` prints nothing), so the code it runs is the same
    as at the end of round 10.
 4. **Check the dashboard.** Do not go on to step 5 until this check
-   passes. The dashboard needs a moment after the restart before it
+   passes. (2026-12-10: on a build with round 14, second part, the Usage
+   page's status route answers `404` and this check fails on that line;
+   use the check of "Install round 14, second part" instead.) The dashboard needs a moment after the restart before it
    listens, so the check waits for it. Run the block from the workspace
    root; it works in bash and in zsh:
 
