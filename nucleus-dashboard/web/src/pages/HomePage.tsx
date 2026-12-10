@@ -17,6 +17,7 @@ type WidgetProps = {
   timezone: string;
   refresh: number;
   settingsWarning: boolean;
+  settingNotes: string[];
   studyTitle: string;
   studyLinkLabel: string;
   vault: FetchState<VaultHome>;
@@ -54,7 +55,8 @@ function Home({ layout }: { layout: HomeLayout }) {
     const Widget = widgets[id];
     const colors = id === "calendars" ? layout.calendar_colors : layout.attention_colors;
     return <Widget key={id} filters={filters} colors={colors} timezone={layout.timezone} vault={vault}
-      refresh={refresh} settingsWarning={layout.warnings.includes(id)} studyTitle={layout.study_title} studyLinkLabel={layout.study_link_label} />;
+      refresh={refresh} settingsWarning={layout.warnings.includes(id)}
+      settingNotes={layout.notes.filter((note) => note.widget === id).map((note) => note.text)} studyTitle={layout.study_title} studyLinkLabel={layout.study_link_label} />;
   });
   return <div className="home-page">
     <div className="home-toolbar home-controls">

@@ -493,6 +493,7 @@ nucleus/
 - `docs/ADR-046-what-needs-you.md` — the withdrawn Blocked list of what waited on the operator (removed in ADR-052's eighth round)
 - `docs/ADR-047-multi-machine-nodes.md` records the replaced node and placement design.
 - `docs/ADR-052-reduction-after-external-agent-platform.md` — what was removed on 2026-12-05 and 2026-12-06 and why, what stays in Nucleus, and the plan for moving agent functions to a self-hosted multi-agent platform
+- `docs/ADR-054-calendar-from-a-delivered-file.md` — the Home calendar tile reads a calendar file delivered into the vault's hidden `.calendar` folder when `NUCLEUS_HOME_CALENDAR_FILE` (in `.env`, beside `NUCLEUS_HOME_CALENDAR_APP`) names its full view `calendar.json`; the file's states (fresh, late, old, none), the days it does not cover, and the agents' read script `calendar-feed/agent-skill/calendar/read.py`
 - `agents.toml` — the agent registry (single source of truth); add/remove an agent by editing it
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit
 - `CLAUDE.md` — workspace-level rules auto-loaded into every claude session

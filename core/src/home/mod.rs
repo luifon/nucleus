@@ -4,7 +4,9 @@ mod queue;
 pub use queue::{attention_home, attention_home_from, project_history, AttentionHome};
 mod vault;
 
-pub use calendar::{calendar, Calendar, CalendarPeriod, Reply};
+pub use calendar::{
+    calendar, Calendar, CalendarPeriod, CalendarProblem, CalendarSource, CalendarState, Reply,
+};
 pub use vault::{vault_home, VaultHome};
 
 use anyhow::{ensure, Context, Result};
@@ -81,6 +83,9 @@ impl HomeConfig {
 #[derive(Clone, Default)]
 pub struct Sources {
     pub calendar_app: Option<PathBuf>,
+    /// A delivered full view `calendar.json` (ADR-054); read in place of
+    /// the app when both are set.
+    pub calendar_file: Option<PathBuf>,
     pub attention_colors: BTreeMap<String, String>,
     pub calendar_colors: BTreeMap<String, String>,
     pub study_runtime: Option<PathBuf>,
@@ -93,6 +98,16 @@ pub struct Sources {
     pub wellbeing_note: Option<String>,
     pub project_repos: BTreeMap<String, PathBuf>,
     pub warnings: Vec<WidgetId>,
+    /// Settings that are valid but have no effect, named for the widget.
+    pub notes: Vec<SettingNote>,
+}
+
+/// A setting that is ignored, with the text that names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct SettingNote {
+    pub widget: WidgetId,
+    pub text: String,
 }
 
 impl Sources {
@@ -100,7 +115,9 @@ impl Sources {
         Self::from_settings(|key| std::env::var(key).ok())
     }
 
-    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
+    /// The sources from settings read by `get` (`from_env` reads the
+    /// environment); public so a route test can drive it without one.
+    pub fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
         let setting = |key| get(key).filter(|value| !value.trim().is_empty());
         fn json_setting<T: serde::de::DeserializeOwned + Default>(
             value: Option<String>,
@@ -124,9 +141,45 @@ impl Sources {
             }
         }
         let mut warnings = Vec::new();
+        let calendar_app =
+            setting("NUCLEUS_HOME_CALENDAR_APP").map(|value| crate::config::expand_home(&value));
+        let calendar_file =
+            setting("NUCLEUS_HOME_CALENDAR_FILE").map(|value| crate::config::expand_home(&value));
+        let mut notes = Vec::new();
+        // ADR-054: the setting names the full view's calendar.json. Another
+        // file is not read; the file source stays chosen and answers state
+        // `none` (`calendar::read_file` checks the name again).
+        if calendar_file
+            .as_deref()
+            .is_some_and(|file| !calendar::is_calendar_file(file))
+        {
+            tracing::warn!(
+                setting = "NUCLEUS_HOME_CALENDAR_FILE",
+                "not read: the file name must be calendar.json"
+            );
+            notes.push(SettingNote {
+                widget: WidgetId::Calendars,
+                text: "NUCLEUS_HOME_CALENDAR_FILE is not read: it must name a file called \
+                       calendar.json, so no calendar is shown."
+                    .into(),
+            });
+        }
+        if calendar_app.is_some() && calendar_file.is_some() {
+            tracing::warn!(
+                setting = "NUCLEUS_HOME_CALENDAR_APP",
+                "ignored: NUCLEUS_HOME_CALENDAR_FILE is set"
+            );
+            notes.push(SettingNote {
+                widget: WidgetId::Calendars,
+                text: "NUCLEUS_HOME_CALENDAR_APP is ignored: NUCLEUS_HOME_CALENDAR_FILE is set, \
+                       and the calendar is read from that file."
+                    .into(),
+            });
+        }
         Self {
-            calendar_app: setting("NUCLEUS_HOME_CALENDAR_APP")
-                .map(|value| crate::config::expand_home(&value)),
+            calendar_app,
+            calendar_file,
+            notes,
             study_runtime: setting("NUCLEUS_HOME_STUDY_RUNTIME")
                 .map(|value| crate::config::expand_home(&value)),
             study_reader: setting("NUCLEUS_HOME_STUDY_READER")
@@ -259,6 +312,59 @@ mod tests {
         assert_eq!(sources.warnings, [WidgetId::Projects, WidgetId::Calendars]);
         assert!(sources.calendar_colors.is_empty() && sources.project_repos.is_empty());
         assert_eq!(sources.attention_colors["Example"], "#fff");
+    }
+
+    #[test]
+    fn calendar_file_setting_wins_over_the_app_with_one_note() {
+        let both = Sources::from_settings(|key| match key {
+            "NUCLEUS_HOME_CALENDAR_APP" => Some("/example/Reader.app".into()),
+            "NUCLEUS_HOME_CALENDAR_FILE" => Some("/example/full/calendar.json".into()),
+            _ => None,
+        });
+        assert_eq!(
+            both.calendar_file.as_deref(),
+            Some(std::path::Path::new("/example/full/calendar.json"))
+        );
+        assert_eq!(both.notes.len(), 1);
+        assert_eq!(both.notes[0].widget, WidgetId::Calendars);
+        assert!(both.notes[0].text.contains("NUCLEUS_HOME_CALENDAR_APP is ignored"));
+        assert!(both.warnings.is_empty());
+
+        let app = Sources::from_settings(|key| {
+            (key == "NUCLEUS_HOME_CALENDAR_APP").then(|| "/example/Reader.app".into())
+        });
+        assert!(app.calendar_file.is_none() && app.notes.is_empty());
+        assert_eq!(
+            app.calendar_app.as_deref(),
+            Some(std::path::Path::new("/example/Reader.app"))
+        );
+    }
+
+    #[test]
+    fn a_calendar_file_setting_with_another_name_gets_a_note() {
+        for value in ["/example/full/other.json", "/example/full/", "/example/full/calendar.json.tmp"] {
+            let sources = Sources::from_settings(|key| {
+                (key == "NUCLEUS_HOME_CALENDAR_FILE").then(|| value.into())
+            });
+            // The file source stays chosen (it answers state none).
+            assert!(sources.calendar_file.is_some(), "{value}");
+            assert_eq!(sources.notes.len(), 1, "{value}");
+            assert_eq!(sources.notes[0].widget, WidgetId::Calendars);
+            assert!(sources.notes[0].text.contains("must name a file called calendar.json"));
+            assert!(sources.warnings.is_empty());
+        }
+        // With the app set too, the app is still ignored: two notes.
+        let both = Sources::from_settings(|key| match key {
+            "NUCLEUS_HOME_CALENDAR_APP" => Some("/example/Reader.app".into()),
+            "NUCLEUS_HOME_CALENDAR_FILE" => Some("/example/full/other.json".into()),
+            _ => None,
+        });
+        assert_eq!(both.notes.len(), 2);
+        // The right name gets no note.
+        let right = Sources::from_settings(|key| {
+            (key == "NUCLEUS_HOME_CALENDAR_FILE").then(|| "/example/full/calendar.json".into())
+        });
+        assert!(right.notes.is_empty());
     }
 
     #[test]

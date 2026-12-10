@@ -2,6 +2,8 @@
 
 **2026-12-07:** ADR-052's fourth round removed the reminders and their tick. A series whose trigger is a reminder files nothing any more. In remote mode the home server's sync job runs the schedule pass, as before; in local mode the pass now runs only with `nucleus needs-me materialize`. The `reminder-fired` commands are unchanged.
 
+**2026-12-09:** ADR-054 gives the `calendars` widget a second source: with `NUCLEUS_HOME_CALENDAR_FILE` set, `GET /api/home/calendar` and `nucleus home calendar` read a delivered calendar file instead of running the reader app, and the tile shows the file's state, its time and the days it does not cover. With only `NUCLEUS_HOME_CALENDAR_APP` set the tile reads the app as described below.
+
 ## Decision
 
 A task for the operator is a concrete action the operator owns and will not

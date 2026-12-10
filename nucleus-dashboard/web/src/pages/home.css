@@ -186,6 +186,21 @@
 .home-calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; margin: 7px 0; text-align: center; }
 .home-calendar-grid button { min-width: 0; padding: 2px 0 6px; position: relative; }
 .home-calendar-grid .home-outside-month { color: var(--home-muted); }
+/* A day the delivered calendar file does not cover (ADR-054): hatched and labelled, never an empty day. */
+.home-calendar-grid .home-not-delivered {
+  --home-hatch: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--home-line) 70%, transparent) 4px 5px);
+  color: var(--home-muted);
+  border-style: dashed;
+  background: var(--home-hatch);
+}
+/* The selected (pressed) day keeps its hatch over the pressed tint, in the week and the month grid. */
+.home-page .home-calendar-grid .home-not-delivered[aria-pressed=true] {
+  background: var(--home-hatch), color-mix(in srgb, var(--home-accent) 12%, var(--home-panel));
+}
+.home-page .home-calendar-grid .home-not-delivered-label { display: block; font-size: 8px; line-height: 1.1; overflow-wrap: anywhere; }
+.home-calendar-asof { margin: 4px 0 0; }
+/* A long failure reason scrolls inside three lines, so the controls, the grid and the agenda stay in the tile. */
+.home-page .home-calendar-problem { max-height: calc(3 * 1.45em + 12px); overflow-y: auto; overscroll-behavior: contain; }
 .home-markers { position: absolute; inset: auto 2px 2px; display: flex; justify-content: center; gap: 2px; height: 3px; overflow: hidden; pointer-events: none; }
 .home-markers span { flex: 0 1 3px; min-width: 2px; border-radius: 50%; }
 .home-agenda { margin-top: 4px; scrollbar-gutter: auto; }

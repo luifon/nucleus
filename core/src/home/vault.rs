@@ -466,6 +466,48 @@ mod tests {
         assert_eq!(paths, ["0-Inbox/kept.md"]);
     }
 
+    /// ADR-054: the delivered calendar lives in the vault's hidden
+    /// `.calendar` folder. The vault walk skips dot names, so neither the
+    /// index walk nor the recent-notes list ever sees those files.
+    #[tokio::test]
+    async fn the_hidden_calendar_folder_is_neither_walked_nor_a_recent_note() {
+        let vault = tempfile::tempdir().unwrap();
+        // A Markdown note in a numbered bucket inside the hidden folder. The
+        // walk assertion fails if the hidden folder is walked; the
+        // recent-notes list would also leave this note out by its own
+        // filters (top-level bucket, no dot parts), so it is a second guard.
+        for path in [
+            "0-Inbox/ordinary.md",
+            ".calendar/full/calendar.json",
+            ".calendar/busy/calendar.json",
+            ".calendar/0-Inbox/note.md",
+        ] {
+            let file = vault.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{\"version\":1}").unwrap();
+        }
+        let walk = scan::walk(vault.path(), &Exclusions::new(&[], "").unwrap()).unwrap();
+        let walked: Vec<_> = walk.files.iter().map(|file| file.rel.as_str()).collect();
+        assert_eq!(walked, ["0-Inbox/ordinary.md"]);
+        let today = NaiveDate::from_ymd_opt(2030, 1, 4).unwrap();
+        let config = HomeConfig {
+            widgets: vec![HomeWidget { id: WidgetId::RecentNotes, filters: vec![] }],
+            recent_exclude_folders: vec![],
+        };
+        let data = vault_home(
+            vault.path(),
+            vault.path(),
+            &Sources::default(),
+            &config,
+            today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
+            today,
+        )
+        .await
+        .unwrap();
+        let paths: Vec<_> = data.recent.iter().map(|note| note.path.as_str()).collect();
+        assert_eq!(paths, ["0-Inbox/ordinary.md"]);
+    }
+
     #[tokio::test]
     async fn area_links_resolve_when_the_folder_name_is_decomposed() {
         let vault = tempfile::tempdir().unwrap();

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "view": "busy",
+  "writtenAt": "2026-12-09T21:15:02Z",
+  "rangeStart": "2026-11-25T03:00:00Z",
+  "rangeEnd": "2027-01-24T03:00:00Z",
+  "timeZone": "Etc/GMT+3",
+  "lateAfterMinutes": 40,
+  "oldAfterMinutes": 1440,
+  "events": [
+    {"start": "2026-12-15T02:30:00Z", "end": "2026-12-15T03:30:00Z", "allDay": false, "tentative": true},
+    {"start": "2026-12-15T11:00:00Z", "end": "2026-12-15T11:30:00Z", "allDay": false, "tentative": false},
+    {"start": "2026-12-15T13:00:00Z", "end": "2026-12-15T13:45:00Z", "allDay": false, "tentative": false},
+    {"start": "2026-12-16T03:00:00Z", "end": "2026-12-17T03:00:00Z", "allDay": true, "tentative": false}
+  ]
+}

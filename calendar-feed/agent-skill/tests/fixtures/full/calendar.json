@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "view": "full",
+  "writtenAt": "2026-12-09T21:15:02Z",
+  "rangeStart": "2026-11-25T03:00:00Z",
+  "rangeEnd": "2027-01-24T03:00:00Z",
+  "timeZone": "Etc/GMT+3",
+  "lateAfterMinutes": 40,
+  "oldAfterMinutes": 1440,
+  "calendars": ["Work", "Home"],
+  "events": [
+    {
+      "title": "Budget review", "calendar": "Work",
+      "start": "2026-12-15T13:00:00Z", "end": "2026-12-15T13:45:00Z", "allDay": false,
+      "location": "Room 3", "link": null, "reply": "accepted",
+      "attendees": [{"name": "Ana Example", "email": "ana@example.com", "reply": "accepted"}]
+    },
+    {
+      "title": "Late call", "calendar": "Work",
+      "start": "2026-12-15T02:30:00Z", "end": "2026-12-15T03:30:00Z", "allDay": false,
+      "location": null, "link": "https://meet.example.com/abc", "reply": "pending",
+      "attendees": []
+    },
+    {
+      "title": "Planning", "calendar": "Work",
+      "start": "2026-12-15T11:00:00Z", "end": "2026-12-15T11:30:00Z", "allDay": false,
+      "location": null, "link": null, "reply": null, "attendees": []
+    },
+    {
+      "title": "Day off", "calendar": "Home",
+      "start": "2026-12-16T03:00:00Z", "end": "2026-12-17T03:00:00Z", "allDay": true,
+      "location": null, "link": null, "reply": null, "attendees": []
+    },
+    {
+      "title": "Edge of the range", "calendar": "Home",
+      "start": "2026-11-25T12:00:00Z", "end": "2026-11-25T13:00:00Z", "allDay": false,
+      "location": null, "link": null, "reply": null, "attendees": []
+    }
+  ]
+}

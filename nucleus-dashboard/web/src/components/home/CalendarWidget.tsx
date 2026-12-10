@@ -1,11 +1,76 @@
 import { useRef, useState } from "react";
 import { getHomeCalendar } from "@/lib/api/home";
+import type { Calendar } from "@/lib/api/generated/Calendar";
 import type { CalendarEvent } from "@/lib/api/generated/CalendarEvent";
 import type { CalendarReply } from "@/lib/api/generated/CalendarReply";
 import { useFetch, usePollWhile } from "@/lib/hooks";
 import { color, dateInput, displayDate, palette, SettingWarning, SourceError, Tile } from "./shared";
 
 const replies: Record<CalendarReply, string> = { pending: "not answered", accepted: "accepted", declined: "declined", tentative: "maybe" };
+
+const instant = { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const;
+
+/// The "as of" line of a delivered calendar file (ADR-054), and the Mac's
+/// failed read when there is one. Nothing for the live source.
+export function DeliveryNote({ feed, timezone }: { feed: Calendar; timezone: string }) {
+  if (feed.source !== "file") return null;
+  const when = feed.asOf ? displayDate(feed.asOf, timezone, instant) : null;
+  let line = null;
+  if (when && feed.writtenInFuture) {
+    line = <p className="home-warning home-calendar-asof" role="status">Calendar as of {when}: that time is in the future</p>;
+  } else if (when && feed.state === "fresh") {
+    line = <p className="home-muted home-calendar-asof">Calendar as of {when} (fresh)</p>;
+  } else if (when && (feed.state === "late" || feed.state === "old")) {
+    line = <p className="home-warning home-calendar-asof" role="status">Calendar from {when} ({feed.state})</p>;
+  }
+  return <>
+    {line}
+    {feed.problem && <Problem text={`The Mac could not read the calendar at ${displayDate(feed.problem.triedAt, timezone, instant)}: ${feed.problem.reason}`} />}
+  </>;
+}
+
+/// The failed read, at most three lines high: a longer reason scrolls in
+/// its box (focusable, for the keyboard) and is whole in the title.
+function Problem({ text }: { text: string }) {
+  return <p className="home-warning home-calendar-problem" role="status" title={text} tabIndex={0}>{text}</p>;
+}
+
+/// The week or month grid. A day the file does not cover is drawn as not
+/// delivered, never as an empty day.
+export function CalendarGrid({ feed, day, monthly, timezone, visible, tintFor, onSelect }: {
+  feed: Calendar; day: string; monthly: boolean; timezone: string;
+  visible: (event: CalendarEvent) => boolean; tintFor: (name: string) => string; onSelect: (date: string) => void;
+}) {
+  return <div className="home-calendar-grid">
+    {["M", "T", "W", "T", "F", "S", "S"].map((name, index) => <span key={index} className="home-muted">{name}</span>)}
+    {feed.days.map((entry) => {
+      const calendars = new Set(entry.events.map((index) => feed.events[index]).filter(visible).map(({ calendar }) => calendar));
+      const label = displayDate(entry.date, timezone, { weekday: "long", month: "long", day: "numeric" });
+      const classes = [
+        monthly && entry.date.slice(0, 7) !== day.slice(0, 7) ? "home-outside-month" : "",
+        entry.delivered ? "" : "home-not-delivered",
+      ].filter(Boolean).join(" ");
+      return <button className={classes}
+        key={entry.date} aria-pressed={day === entry.date}
+        aria-label={!entry.delivered ? `${label}, not delivered` : calendars.size ? `${label}, has events` : label}
+        onClick={() => onSelect(entry.date)}>
+        {Number(entry.date.slice(-2))}
+        {!entry.delivered && <small className="home-not-delivered-label">not delivered</small>}
+        <span className="home-markers" aria-hidden="true">
+          {[...calendars].map((name) => <span key={name} style={{ background: tintFor(name) }} />)}
+        </span>
+      </button>;
+    })}
+  </div>;
+}
+
+/// The text shown when the selected day lists no events.
+export function emptyDayText(feed: Calendar | undefined, day: string, failed: boolean) {
+  if (!feed) return failed ? "Calendar data unavailable." : "Loading calendar…";
+  if (feed.source === "file" && feed.state === "none") return "No calendar delivered";
+  if (feed.days.find((entry) => entry.date === day)?.delivered === false) return "Not delivered: this day is outside the delivered calendar.";
+  return "No meetings for this day.";
+}
 
 function periodKey(day: string, monthly: boolean) {
   const date = new Date(`${day}T00:00:00Z`);
@@ -14,8 +79,9 @@ function periodKey(day: string, monthly: boolean) {
   return date.toISOString().slice(0, 10);
 }
 
-export default function CalendarWidget({ filters, colors, timezone, refresh, settingsWarning }: {
+export default function CalendarWidget({ filters, colors, timezone, refresh, settingsWarning, settingNotes }: {
   filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number; settingsWarning?: boolean;
+  settingNotes?: string[];
 }) {
   const today = () => dateInput(new Date().toISOString(), timezone);
   const [day, setDay] = useState(today);
@@ -64,31 +130,22 @@ export default function CalendarWidget({ filters, colors, timezone, refresh, set
     </div>
   }>
     <SettingWarning active={settingsWarning} />
+    {settingNotes?.map((text) => <p key={text} className="home-warning" role="status">{text}</p>)}
     <SourceError error={state.error} retained={!!feed} />
+    {feed && <DeliveryNote feed={feed} timezone={timezone} />}
     <div className="home-controls">
       <button aria-label="Previous period" onClick={() => move(-1)}>‹</button>
       <span>{displayDate(day, timezone, { month: "short", year: "numeric" })}</span>
       <button aria-label="Next period" onClick={() => move(1)}>›</button>
       <button onClick={() => goTo(today())}>Today</button>
     </div>
-    <div className="home-calendar-grid">
-      {["M", "T", "W", "T", "F", "S", "S"].map((name, index) => <span key={index} className="home-muted">{name}</span>)}
-      {feed?.days.map((entry) => {
-        const calendars = new Set(entry.events.map((index) => feed.events[index]).filter(visible).map(({ calendar }) => calendar));
-        const label = displayDate(entry.date, timezone, { weekday: "long", month: "long", day: "numeric" });
-        return <button className={monthly && entry.date.slice(0, 7) !== day.slice(0, 7) ? "home-outside-month" : ""}
-          key={entry.date} aria-pressed={day === entry.date} aria-label={calendars.size ? `${label}, has events` : label}
-          onClick={() => goTo(entry.date)}>
-          {Number(entry.date.slice(-2))}
-          <span className="home-markers" aria-hidden="true">
-            {[...calendars].map((name) => <span key={name} style={{ background: tintFor(name) }} />)}
-          </span>
-        </button>;
-      })}
-    </div>
+    {feed ? <CalendarGrid feed={feed} day={day} monthly={monthly} timezone={timezone} visible={visible} tintFor={tintFor} onSelect={goTo} />
+      : <div className="home-calendar-grid">
+        {["M", "T", "W", "T", "F", "S", "S"].map((name, index) => <span key={index} className="home-muted">{name}</span>)}
+      </div>}
     <h3>{displayDate(day, timezone, { weekday: "long", day: "numeric", month: "short" })}</h3>
     <div className="home-scroll home-agenda" tabIndex={0} aria-label="Meetings">
-      {!events.length && <p className="home-muted">{feed ? "No meetings for this day." : state.error ? "Calendar data unavailable." : "Loading calendar…"}</p>}
+      {!events.length && <p className={feed?.state === "none" ? "home-warning" : "home-muted"}>{emptyDayText(feed, day, !!state.error)}</p>}
       {feed && events.map((index) => {
         const event = feed.events[index];
         const tint = tintFor(event.calendar);

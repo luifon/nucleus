@@ -35,6 +35,8 @@ pub struct HomeState {
 struct HomeLayout {
     widgets: Vec<home::HomeWidget>,
     warnings: Vec<home::WidgetId>,
+    /// Valid settings that have no effect, each named (ADR-054).
+    notes: Vec<home::SettingNote>,
     timezone: String,
     attention_colors: std::collections::BTreeMap<String, String>,
     calendar_colors: std::collections::BTreeMap<String, String>,
@@ -211,6 +213,7 @@ async fn layout(State(state): State<Arc<HomeState>>) -> Json<HomeLayout> {
     Json(HomeLayout {
         widgets: state.config.widgets.clone(),
         warnings: state.sources.warnings.clone(),
+        notes: state.sources.notes.clone(),
         timezone: nucleus_tz().to_string(),
         attention_colors: state.sources.attention_colors.clone(),
         calendar_colors: state.sources.calendar_colors.clone(),
@@ -420,6 +423,125 @@ mod tests {
         let (_, layout) = request(&app, "/api/home/layout", None).await;
         assert_eq!(layout["widgets"], json!([]));
         assert_eq!(layout["warnings"], json!(["calendars"]));
+    }
+
+    /// ADR-054: with both calendar settings the layout names the ignored
+    /// one once, and a missing delivered file is state `none`, not an error.
+    #[tokio::test]
+    async fn a_delivered_calendar_file_is_read_and_a_missing_one_is_state_none() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("full/calendar.json");
+        let app = router(Arc::new(HomeState {
+            config: home::HomeConfig { widgets: vec![], recent_exclude_folders: vec![] },
+            sources: home::Sources {
+                calendar_app: Some("/nonexistent/Reader.app".into()),
+                calendar_file: Some(file.clone()),
+                notes: vec![home::SettingNote {
+                    widget: home::WidgetId::Calendars,
+                    text: "NUCLEUS_HOME_CALENDAR_APP is ignored".into(),
+                }],
+                ..Default::default()
+            },
+            workspace: root.path().to_owned(),
+            vault: root.path().to_owned(),
+        }));
+        let (_, layout) = request(&app, "/layout", None).await;
+        assert_eq!(layout["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(layout["notes"][0]["widget"], "calendars");
+        let (status, calendar) = request(&app, "/calendar?date=2026-12-14&period=week", None).await;
+        assert_eq!(status, StatusCode::OK, "{calendar}");
+        assert_eq!(calendar["source"], "file");
+        assert_eq!(calendar["state"], "none");
+        assert_eq!(calendar["days"].as_array().unwrap().len(), 7);
+        assert!(calendar["days"].as_array().unwrap().iter().all(|day| day["delivered"] == false));
+    }
+
+    /// ADR-054, through the settings and the route: a delivered file and a
+    /// newer failed `status.json` (invented data). The asserted days do not
+    /// depend on the dashboard's zone (`NUCLEUS_TZ`, any offset from -12 to
+    /// +14 hours).
+    #[tokio::test]
+    async fn a_delivered_calendar_file_is_answered_through_the_route() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("full");
+        std::fs::create_dir_all(&folder).unwrap();
+        let stamp = |minutes_ago: i64| {
+            (Utc::now() - chrono::TimeDelta::minutes(minutes_ago))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let event = |title: &str, start: &str, end: &str| {
+            json!({
+                "title": title, "calendar": "Work", "start": start, "end": end, "allDay": false,
+                "location": "Room 3", "link": null, "reply": "accepted",
+                "attendees": [{"name": "Ana Example", "email": "ana@example.com", "reply": "accepted"}]
+            })
+        };
+        let written_at = stamp(5);
+        let tried_at = stamp(1);
+        std::fs::write(
+            folder.join("calendar.json"),
+            json!({
+                "version": 1, "view": "full", "writtenAt": written_at,
+                "rangeStart": "2026-11-25T03:00:00Z", "rangeEnd": "2026-12-17T12:00:00Z",
+                "timeZone": "Etc/GMT+3", "lateAfterMinutes": 40, "oldAfterMinutes": 1440,
+                "calendars": ["Work", "Home"],
+                "events": [
+                    event("Budget review", "2026-12-15T13:00:00Z", "2026-12-15T13:45:00Z"),
+                    event("After the range", "2026-12-19T13:00:00Z", "2026-12-19T14:00:00Z"),
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("status.json"),
+            json!({"version": 1, "triedAt": tried_at, "ok": false, "reason": "calendar access was refused"})
+                .to_string(),
+        )
+        .unwrap();
+        let file = folder.join("calendar.json");
+        let sources = home::Sources::from_settings(|key| match key {
+            "NUCLEUS_HOME_CALENDAR_FILE" => Some(file.display().to_string()),
+            "NUCLEUS_HOME_CALENDAR_APP" => Some("/nonexistent/Reader.app".into()),
+            _ => None,
+        });
+        let app = router(Arc::new(HomeState {
+            config: home::HomeConfig { widgets: vec![], recent_exclude_folders: vec![] },
+            sources,
+            workspace: root.path().to_owned(),
+            vault: root.path().to_owned(),
+        }));
+        let (_, layout) = request(&app, "/layout", None).await;
+        assert_eq!(layout["notes"].as_array().unwrap().len(), 1, "{layout}");
+        assert_eq!(layout["notes"][0]["widget"], "calendars");
+        let (status, calendar) = request(&app, "/calendar?date=2026-12-14&period=week", None).await;
+        assert_eq!(status, StatusCode::OK, "{calendar}");
+        assert_eq!(calendar["source"], "file");
+        assert_eq!(calendar["state"], "fresh");
+        assert_eq!(calendar["writtenInFuture"], false);
+        assert_eq!(calendar["asOf"], written_at.as_str());
+        assert_eq!(calendar["rangeStart"], "2026-11-25T03:00:00Z");
+        assert_eq!(calendar["rangeEnd"], "2026-12-17T12:00:00Z");
+        assert_eq!(calendar["calendars"], json!(["Work", "Home"]));
+        // Only the event on a delivered day; the other one is left out.
+        let events = calendar["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{calendar}");
+        assert_eq!(events[0]["title"], "Budget review");
+        assert_eq!(events[0]["attendees"][0]["name"], "Ana Example");
+        let days = calendar["days"].as_array().unwrap();
+        assert_eq!(days.len(), 7);
+        assert_eq!(days[0]["date"], "2026-12-14");
+        // 12-14 to 12-16 end before the range in every zone; 12-18 to
+        // 12-20 end after it in every zone; 12-17 depends on the zone.
+        assert!(days[..3].iter().all(|day| day["delivered"] == true), "{calendar}");
+        assert!(days[4..].iter().all(|day| day["delivered"] == false), "{calendar}");
+        assert!(days[4..].iter().all(|day| day["events"] == json!([])));
+        let listed: usize = days.iter().map(|day| day["events"].as_array().unwrap().len()).sum();
+        assert!(listed >= 1 && days.iter().all(|day| day["events"].as_array().unwrap().iter().all(|i| i == 0)));
+        assert_eq!(
+            calendar["problem"],
+            json!({"triedAt": tried_at, "reason": "calendar access was refused"})
+        );
     }
 
     #[tokio::test]
