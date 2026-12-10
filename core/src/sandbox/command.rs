@@ -9,7 +9,7 @@
 //!   key=value … <command>` (`sandbox-exec(1)`: "-p profile-string Specify
 //!   the profile to be used on the command line", "-D key=value Set the
 //!   profile parameter key to value").
-//! - Linux: bubblewrap (`bwrap`, the tool `nucleus sandbox doctor` checks):
+//! - Linux: bubblewrap (`bwrap`, found by [`mechanism`]):
 //!   `--unshare-all` and `--unshare-user` (new namespaces, the network among
 //!   them), `--disable-userns`, `--share-net` only when the repository allows
 //!   the network, `--die-with-parent`, `--new-session`, `--ro-bind` of the
@@ -646,55 +646,6 @@ pub fn read_path_refusal(entry: &Path, forbidden: &[PathBuf], home: &Path) -> Op
     None
 }
 
-/// `nucleus sandbox doctor`'s line for command sandboxing: whether a
-/// command sandbox can be set up and applies on this machine, and the fix
-/// when it does not.
-pub async fn doctor_line() -> (bool, String, Option<String>) {
-    let Some(m) = mechanism() else {
-        return (
-            false,
-            "no sandbox tool (macOS: /usr/bin/sandbox-exec; Linux: bwrap) — repository commands run only where allow_unsandboxed_commands is set".into(),
-            Some(if cfg!(target_os = "macos") { "/usr/bin/sandbox-exec is part of macOS; it is missing".into() } else { "install bubblewrap (Debian/Ubuntu: apt-get install bubblewrap; Fedora: dnf install bubblewrap)".into() }),
-        );
-    };
-    let dir = match tempfile::tempdir() {
-        Ok(d) => d,
-        Err(e) => return (false, format!("temporary folder: {e}"), None),
-    };
-    let checkout = dir.path().join("checkout");
-    if let Err(e) = std::fs::create_dir_all(&checkout) {
-        return (false, format!("{e}"), None);
-    }
-    let checkout = checkout.canonicalize().unwrap_or(checkout);
-    let private = match Private::new(&checkout) {
-        Ok(p) => p,
-        Err(e) => return (false, format!("{e:#}"), None),
-    };
-    match probe(&m, &checkout, &private.0, &CommandPolicy::default()).await {
-        Ok(()) => (true, format!("repository commands run sandboxed ({m:?}); writes outside the allowed folders were refused"), None),
-        Err(e) => {
-            let first_step = e.downcast_ref::<ProbeFailure>().is_some_and(|f| f.step == "create a file in the checkout");
-            let fix = match &m {
-                Mechanism::Seatbelt if first_step => "sandbox-exec did not start a command that may write its checkout: report this with the macOS version".to_string(),
-                Mechanism::Seatbelt => "sandbox-exec started but did not refuse a write outside the allowed folders: report this with the macOS version".to_string(),
-                Mechanism::Bwrap(pin) if first_step => format!(
-                    "bubblewrap ({}) did not run a command that may write its checkout. It needs unprivileged user namespaces \
-                     (kernel.unprivileged_userns_clone = 1 where that setting exists, user.max_user_namespaces > 0, no \
-                     AppArmor restriction of unprivileged user namespaces for bwrap) and --disable-userns (0.8.0 or later); \
-                     `{} --unshare-all --unshare-user --disable-userns --ro-bind / / --remount-ro / true` shows bubblewrap's own error",
-                    pin.path.display(),
-                    pin.path.display()
-                ),
-                Mechanism::Bwrap(pin) => format!(
-                    "bubblewrap ({}) started but a write outside the allowed folders was not refused: report this with the kernel and bubblewrap versions",
-                    pin.path.display()
-                ),
-            };
-            (false, format!("{e:#}"), Some(fix))
-        }
-    }
-}
-
 /// Environment inherited by a windowless task.
 pub const COMMAND_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
 
@@ -1097,14 +1048,6 @@ mod tests {
     fn connects_outside(path: &Path) -> bool {
         let o = std::process::Command::new("/bin/sh").arg("-c").arg(connect_cmd(path)).output().unwrap();
         String::from_utf8_lossy(&o.stdout).contains("CONNECTED")
-    }
-
-
-    #[tokio::test]
-    async fn the_doctor_reports_command_sandboxing() {
-        let (ok, detail, fix) = doctor_line().await;
-        assert_eq!(ok, mechanism().is_some(), "{detail}");
-        assert_eq!(fix.is_none(), ok);
     }
 
     /// A pinned stand-in for bubblewrap (the command line is text).

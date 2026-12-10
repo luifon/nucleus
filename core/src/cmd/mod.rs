@@ -8,7 +8,6 @@ pub mod attention;
 pub mod instance;
 pub mod models;
 pub mod secrets;
-pub mod sandbox;
 pub mod session_send;
 pub mod usage;
 pub mod vault_search;

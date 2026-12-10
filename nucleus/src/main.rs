@@ -41,7 +41,6 @@ Operator tools:
   needs-me <sub>        actions that need the operator (list|add|edit|…)
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
-  sandbox doctor        whether the command sandbox can be set up on this machine
 
 Install (tools/build.sh):
   stores <sub>          the workspace databases (migrate|pending|copy)
@@ -138,7 +137,6 @@ async fn run_main() -> Result<()> {
             | "needs-me"
             | "session-send"
             | "secrets"
-            | "sandbox"
             | "deploy"
             | "instance"
             | "models"
@@ -170,7 +168,6 @@ async fn run_main() -> Result<()> {
         "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
-        "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
         "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,
         "deploy" => deploy::run(sub).await,
         "instance" => nucleus_core::cmd::instance::run(sub).await,
