@@ -1168,26 +1168,61 @@ changes. Do the steps below on each install, from the workspace root.
    `messaging/whatsapp` (`git diff --stat 40c9f04a HEAD --
    messaging/whatsapp` prints nothing), so the code it runs is the same
    as at the end of round 10.
-4. **Check the dashboard.** The dashboard needs a moment after the
-   restart before it listens, so the check waits for it. It prints the
-   HTTP code of the Home page's calendar route and of the Usage page's
-   status route:
+4. **Check the dashboard.** Do not go on to step 5 until this check
+   passes. The dashboard needs a moment after the restart before it
+   listens, so the check waits for it. Run the block from the workspace
+   root; it works in bash and in zsh:
 
    ```sh
-   for route in "/api/home/calendar?date=$(date +%F)&period=week" /usage/api/status; do
-     command curl -q -s --noproxy '*' -o /dev/null -w "%{http_code} $route\n" --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "http://127.0.0.1:8092$route"
-   done
+   (
+     port=8092
+     cal="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; [ -n "$NUCLEUS_HOME_CALENDAR_FILE$NUCLEUS_HOME_CALENDAR_APP" ] && echo 200 || echo 503')"
+     get() { command curl -q -s --noproxy '*' --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "$@"; }
+     ok=yes
+     for check in "$cal /api/home/calendar?date=$(date +%F)&period=week" "200 /usage/api/status"; do
+       want="${check%% *}"
+       route="${check#* }"
+       code="$(get -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port$route")"
+       echo "$code $route (expected $want)"
+       [ "$code" = "$want" ] || ok=no
+     done
+     if get "http://127.0.0.1:$port/api/home/layout" | grep -qF '"notes":['; then
+       echo "new build: the Home layout has the notes field"
+     else
+       echo "not the new build: the Home layout has no notes field"
+       ok=no
+     fi
+     [ "$ok" = yes ] || { echo "CHECK FAILED: do not do step 5. Run steps 1 and 2 again, then this check; if it fails again, read memory/nucleus-dashboard.log."; exit 1; }
+     echo "Check passed: go on with step 5."
+   )
    ```
 
-   Both lines start with `200`. On an install whose `.env` sets neither
-   `NUCLEUS_HOME_CALENDAR_FILE` nor `NUCLEUS_HOME_CALENDAR_APP`, the
-   calendar line starts with `503`: that is the answer without a calendar
-   source. 8092 is the port in
+   It prints the HTTP code of the Home page's calendar route and of the
+   Usage page's status route, each with the code it expects. The
+   calendar route answers `200` when `.env` sets
+   `NUCLEUS_HOME_CALENDAR_FILE` or `NUCLEUS_HOME_CALENDAR_APP`, and `503`
+   when it sets neither: that is the answer without a calendar source.
+   The status route answers `200`.
+
+   Both routes also answer in the round 10 build, so the block checks the
+   build as well. Since this round the Home layout route
+   (`/api/home/layout`) answers with a `notes` field (ADR-054); the round
+   10 build has no such field. This proves that the dashboard answering
+   on the port runs a build that has this round's calendar change. It
+   does not prove that the build has every commit of this round, that the
+   web app was rebuilt, or which `nucleus` binary the commands use.
+
+   The block ends with `Check passed: go on with step 5.` and exit code 0
+   only when every line is as expected. Otherwise it ends with a line
+   that starts with `CHECK FAILED` and exit code 1. A code of `000` means
+   the dashboard did not answer, even after ten more tries a second
+   apart; a missing `notes` field with codes that are as expected means
+   the old dashboard still runs. curl also tries a `500` or `503` answer
+   again, so the calendar line takes about 10 seconds on an install
+   without a calendar source. 8092 is the port in
    `nucleus.toml.example`; if `[ports] nucleus_dashboard` names another
-   port, use that one. If a line starts with `000` after about 45
-   seconds, the dashboard is not answering: look at its job's log
-   (`memory/nucleus-dashboard.log`) and run step 2 again. Then reload
-   every dashboard tab opened before the restart.
+   port, set `port` to that one. After the check passes, reload every
+   dashboard tab opened before the restart.
 5. **Delete the frozen stores.** After the check, nothing reads
    `memory/reminders.db`, `memory/session_index.db` or `memory/chat.db`
    any more. Delete them with their journal files (the delete guard asks
