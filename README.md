@@ -1571,16 +1571,20 @@ root. Each block works in bash and in zsh. No step deletes a data file.
      code="${page##* }"
      if [ "$rc" = 0 ] && [ "$code" = 200 ]; then
        echo "$code / (expected 200)"
-       scripts="$(printf '%s\n' "$page" | grep -oE '/assets/[A-Za-z0-9._-]+\.js' | sort -u)"
-       [ -n "$scripts" ] || { echo "  the page names no script under /assets/"; ok=no; }
-       while IFS= read -r js; do
-         [ -n "$js" ] || continue
-         body="$(get -w ' %{http_code}' "http://127.0.0.1:$port$js")"; rc=$?
+       assets="$(printf '%s\n' "$page" | grep -oE '/assets/[A-Za-z0-9._-]+\.(js|css)' | sort -u)"
+       printf '%s\n' "$assets" | grep -q '\.js$' || { echo "  the page names no script under /assets/"; ok=no; }
+       while IFS= read -r asset; do
+         [ -n "$asset" ] || continue
+         body="$(get -w ' %{size_download} %{http_code}' "http://127.0.0.1:$port$asset")"; rc=$?
          code="${body##* }"
-         if [ "$rc" != 0 ] || [ "$code" != 200 ]; then echo "$code $js (expected 200; curl exit status $rc)"; ok=no; continue; fi
+         rest="${body% *}"
+         size="${rest##* }"
+         if [ "$rc" != 0 ] || [ "$code" != 200 ]; then echo "$code $asset (expected 200; curl exit status $rc)"; ok=no; continue; fi
+         if [ "$size" = 0 ]; then echo "$code $asset (expected 200 and content): it is empty"; ok=no; continue; fi
+         case "$asset" in *.css) echo "$code $asset (expected 200): $size bytes"; continue ;; esac
          old="$(printf '%s\n' "$body" | grep -oF -e 'usage/api' -e 'api/dashboard' -e '"/usage"' -e '"/status"' | sort -u | tr '\n' ' ')"
-         if [ -n "$old" ]; then echo "$code $js (expected 200): the old web app, it still has $old"; ok=no; else echo "$code $js (expected 200): the new web app"; fi
-       done <<< "$scripts"
+         if [ -n "$old" ]; then echo "$code $asset (expected 200): the old web app, it still has $old"; ok=no; else echo "$code $asset (expected 200): the new web app"; fi
+       done <<< "$assets"
      else
        echo "$code / (expected 200; curl exit status $rc): the dashboard does not serve its page"
        ok=no
@@ -1596,15 +1600,18 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    (the build before this round answers `200` on both, so these two lines
    also show that the new build runs), and `/api/health` and the Home
    layout route (`/api/home/layout`) answer `200`. Then it checks the web
-   app the dashboard serves: the page (`/`) answers `200`, and each
-   script the page names under `/assets/` answers `200` and contains
-   none of `usage/api`, `api/dashboard`, `"/usage"` and `"/status"` (the
-   old web app has all four). A line that says `the old web app` means
-   that the web app was not rebuilt, or not copied into the folder
+   app the dashboard serves: the page (`/`) answers `200` and names at
+   least one script under `/assets/`; each script and each stylesheet
+   the page names under `/assets/` answers `200` with a body that is not
+   empty; and each script contains none of `usage/api`,
+   `api/dashboard`, `"/usage"` and `"/status"` (the old web app has all
+   four). A line that says `the old web app` means that the web app was
+   not rebuilt, or not copied into the folder
    `NUCLEUS_DASHBOARD_WEB_DIST` names; a page that does not answer `200`
    (the dashboard answers `500` when the folder has no `index.html`, after
-   about ten seconds of tries) or a script that does not answer `200`
-   fails the check as well. The block ends with
+   about ten seconds of tries), and a script or stylesheet that does not
+   answer `200` (the dashboard answers `404` for a file missing under
+   `assets/`) or that `is empty`, fail the check as well. The block ends with
    `Check passed.` and exit code 0 only when every line is as expected;
    otherwise it ends with a line that starts with `CHECK FAILED` and exit
    code 1. A code of `000` means the dashboard did not answer, even after
