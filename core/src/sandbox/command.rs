@@ -77,12 +77,12 @@ impl Mechanism {
     }
 
     /// Whether a command that ran inside this sandbox, with `policy`,
-    /// counts as sandboxed for a merge by code (`CommandRun::sandboxed`):
+    /// counts as sandboxed for a merge by code:
     /// - macOS: no (review S-05). The command reaches launchd through its
     ///   bootstrap port, which no profile rule tried closes (see the notes,
     ///   "Package: sandboxed commands, fix round"); until the operator
     ///   decides on a test of it, a command on macOS runs inside the sandbox
-    ///   and is recorded as not sandboxed, so no merge by code rests on it.
+    ///   but does not count as sandboxed, so no merge by code rests on it.
     /// - Linux with the network on: no (review S-01): the host's abstract
     ///   unix sockets are reachable and no bubblewrap option closes them.
     /// - Linux with the network off: yes.
