@@ -1009,31 +1009,53 @@ fn is_retired_chat_persona_key(key: &str) -> bool {
     }
 }
 
-/// The set forms of `RETIRED_CHAT_PERSONA_KEY`, sorted. A key is set when
-/// it is in the process environment, which `dotenvy::dotenv()` fills from
-/// `.env`.
-fn retired_env_keys_set() -> Vec<String> {
-    let mut keys: Vec<String> = std::env::vars_os()
-        .filter_map(|(key, _)| key.into_string().ok())
-        .filter(|key| is_retired_chat_persona_key(key))
-        .collect();
-    keys.sort();
-    keys
+/// The `.env` key of the containers' public URL, read only by the
+/// removed `tools/cloudflared/` (ADR-052 eleventh round).
+const RETIRED_CONTAINERS_URL_KEY: &str = "NUCLEUS_CONTAINERS_PUBLIC_URL";
+
+/// One warning line for each retired `.env` setting among `keys`, the
+/// keys that are set: first the dashboard chat persona keys, sorted, on
+/// one line, then the containers' public URL.
+fn retired_env_warnings(keys: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut chat = Vec::new();
+    let mut containers = false;
+    for key in keys {
+        if is_retired_chat_persona_key(&key) {
+            chat.push(key);
+        } else if key == RETIRED_CONTAINERS_URL_KEY {
+            containers = true;
+        }
+    }
+    chat.sort();
+    let mut lines = Vec::new();
+    if !chat.is_empty() {
+        lines.push(format!(
+            "warning: ignoring the removed dashboard chat persona setting {} in .env",
+            chat.join(", ")
+        ));
+    }
+    if containers {
+        lines.push(format!(
+            "warning: ignoring the removed containers public URL setting {RETIRED_CONTAINERS_URL_KEY} in .env"
+        ));
+    }
+    lines
 }
 
-/// One warning line per process when the retired chat persona key is
-/// still set. The key is ignored; the load does not fail.
+/// The warning lines once per process when a retired key is still set.
+/// A key is set when it is in the process environment, which
+/// `dotenvy::dotenv()` fills from `.env`. The keys are ignored; the load
+/// does not fail.
 fn warn_retired_env() {
-    let keys = retired_env_keys_set();
-    if keys.is_empty() {
+    let lines = retired_env_warnings(std::env::vars_os().filter_map(|(key, _)| key.into_string().ok()));
+    if lines.is_empty() {
         return;
     }
     static WARN: std::sync::Once = std::sync::Once::new();
     WARN.call_once(|| {
-        warn_line(format_args!(
-            "warning: ignoring the removed dashboard chat persona setting {} in .env",
-            keys.join(", ")
-        ))
+        for line in &lines {
+            warn_line(format_args!("{line}"));
+        }
     });
 }
 
@@ -1734,7 +1756,43 @@ mod legacy_settings_tests {
 
 #[cfg(test)]
 mod retired_env_key_tests {
-    use super::is_retired_chat_persona_key;
+    use super::{is_retired_chat_persona_key, retired_env_warnings};
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|key| key.to_string()).collect()
+    }
+
+    /// ADR-052, eleventh round: the containers' public URL gives one
+    /// warning line of its own, after the chat persona line.
+    #[test]
+    fn the_retired_containers_url_key_gives_one_warning_line() {
+        let containers =
+            "warning: ignoring the removed containers public URL setting NUCLEUS_CONTAINERS_PUBLIC_URL in .env";
+        assert_eq!(
+            retired_env_warnings(keys(&["NUCLEUS_PUBLIC_URL", "NUCLEUS_CONTAINERS_PUBLIC_URL", "PATH"])),
+            vec![containers.to_string()]
+        );
+        assert_eq!(
+            retired_env_warnings(keys(&[
+                "NUCLEUS_CONTAINERS_PUBLIC_URL",
+                "NUCLEUS_PERSONA_CHAT_DM",
+                "NUCLEUS_PERSONA_CHAT",
+            ])),
+            vec![
+                "warning: ignoring the removed dashboard chat persona setting NUCLEUS_PERSONA_CHAT, NUCLEUS_PERSONA_CHAT_DM in .env"
+                    .to_string(),
+                containers.to_string(),
+            ]
+        );
+        for other in [
+            "NUCLEUS_PUBLIC_URL",
+            "NUCLEUS_CONTAINERS_PUBLIC_URL_X",
+            "NUCLEUS_CONTAINERS_PUBLIC",
+            "nucleus_containers_public_url",
+        ] {
+            assert!(retired_env_warnings(keys(&[other])).is_empty(), "{other}");
+        }
+    }
 
     /// The key and the scoped keys `resolve_persona` could build for it.
     #[test]
