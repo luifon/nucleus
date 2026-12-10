@@ -16,6 +16,11 @@
 > substitutions, and treat any service enumeration as superseded by
 > `agents.toml`.
 
+> **ADR-052, eleventh round (2026-12-10).** `tools/cloudflared/` was
+> removed, with its README and its `*.yaml.example` templates. The
+> Cloudflared phase (Phase 6) is no longer a plan. The text below still
+> names those files as it was written.
+
 ## Context
 
 Setting up Nucleus on a fresh machine today is a multi-step manual sequence
