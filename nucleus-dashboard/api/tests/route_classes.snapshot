@@ -2,9 +2,6 @@ grant GET /local-pages/{scope}/{grant}/{*path}
 open GET /api/health
 open GET /assets/{file}
 open GET /{page}
-read GET /api/dashboard/docker
-read GET /api/dashboard/health
-read GET /api/dashboard/tunnel
 read GET /api/home/attention
 read GET /api/home/attention/{id}/history
 read GET /api/home/calendar

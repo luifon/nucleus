@@ -32,8 +32,9 @@ pub struct Settings {
 }
 
 /// Public-facing URLs of the tunnel-fronted services Nucleus code reads.
-/// Optional — if a URL isn't set, that surface's tunnel health check is
-/// skipped and any cross-link to it is hidden in the UI.
+/// Optional. The dashboard reads `nucleus` as one of its own origins (ADR-053
+/// local pages); the status page's tunnel probe that also read it was removed
+/// (ADR-052, fourteenth round, second part).
 #[derive(Debug, Clone, Default)]
 pub struct PublicUrls {
     pub nucleus: Option<String>,

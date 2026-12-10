@@ -118,7 +118,7 @@ async fn every_route_answers_by_its_class() {
     let routes = table();
     // Every surface is mounted: each prefix appears.
     for prefix in [
-        "/api/health", "/usage/api", "/api/dashboard", "/api/home",
+        "/api/health", "/usage/api", "/api/home",
         "/documents/api",
         "/documents/files", "/api/local-pages", "/local-pages",
     ] {
@@ -126,6 +126,7 @@ async fn every_route_answers_by_its_class() {
     }
     assert!(!routes.iter().any(|e| e.path.starts_with("/operator")), "the unlock routes are gone");
     assert!(!routes.iter().any(|e| e.path.starts_with("/diary")), "the diary API is gone");
+    assert!(!routes.iter().any(|e| e.path.starts_with("/api/dashboard")), "the status page's API is gone");
     // The open routes are exactly these.
     let open: BTreeSet<(String, &str)> =
         routes.iter().filter(|e| e.class == Class::Open).map(|e| (e.path.clone(), e.method.as_str())).collect();
@@ -179,18 +180,26 @@ async fn every_route_answers_by_its_class() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
         assert!(body.contains("no such API route"), "{method} {path}: {body}");
     }
-    // So do the removed diary API routes (ADR-052, ninth round) and the
-    // status page's glances (tenth round).
-    for path in ["/diary/api/agents", "/diary/api/recent", "/diary/api/entry?path=x.md", "/api/dashboard/glances"] {
+    // So do the removed diary API routes (ADR-052, ninth round), the
+    // status page's glances (tenth round) and the status page's health and
+    // tunnel routes (fourteenth round, second part).
+    for path in [
+        "/diary/api/agents",
+        "/diary/api/recent",
+        "/diary/api/entry?path=x.md",
+        "/api/dashboard/glances",
+        "/api/dashboard/health",
+        "/api/dashboard/tunnel",
+    ] {
         let (status, body) = send(&app, "GET", path, "same-origin").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
         assert!(body.contains("no such API route"), "{path}: {body}");
     }
-    // `/operator` and `/diary` are unknown pages: the same answer as any
-    // other.
+    // `/operator`, `/diary` and `/status` are unknown pages: the same answer
+    // as any other.
     let unknown = send(&app, "GET", "/no-such-page", "same-origin").await;
     assert_eq!(unknown.0, StatusCode::OK);
-    for page in ["/operator", "/diary"] {
+    for page in ["/operator", "/diary", "/status"] {
         assert_eq!(send(&app, "GET", page, "same-origin").await, unknown, "{page}");
     }
     // The list (class read) gives a grant in the frame URL; the file route

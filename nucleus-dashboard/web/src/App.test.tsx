@@ -12,12 +12,12 @@ describe("sidebar", () => {
     expect(SIDEBAR_GROUPS).toEqual(["daily", "observability"]);
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
     expect(labels("daily")).toEqual(["home", "documents"]);
-    expect(labels("observability")).toEqual(["status", "usage"]);
+    expect(labels("observability")).toEqual(["usage"]);
   });
 
-  test("home and system status have separate routes", () => {
+  test("home is the root route; the status page is gone", () => {
     expect(ROUTES.find((route) => route.label === "home")?.path).toBe("/");
-    expect(ROUTES.find((route) => route.label === "status")?.path).toBe("/status");
+    expect(ROUTES.find((route) => route.label === "status")).toBeUndefined();
   });
 });
 
@@ -79,9 +79,17 @@ describe("local pages (ADR-053)", () => {
 });
 
 describe("registered screens", () => {
-  test.each([["/", "Loading home"], ["/status", ">status</h1>"]])("%s renders its own surface", (path, marker) => {
+  test.each([["/", "Loading home"]])("%s renders its own surface", (path, marker) => {
     const rendered = renderToStaticMarkup(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
     expect(rendered).toContain(marker);
+  });
+
+  // ADR-052 fourteenth round, second part: the status page is gone; its
+  // path is an unknown page like any other, and no link names it.
+  test("/status renders as any other unknown page", () => {
+    const render = (path: string) => renderToStaticMarkup(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
+    expect(render("/status")).toBe(render("/no-such-page"));
+    expect(render("/status")).not.toContain('href="/status"');
   });
 
   // ADR-052 ninth round: the operator access page is gone; its path is an
@@ -98,16 +106,4 @@ describe("registered screens", () => {
     expect(render("/diary")).toBe(render("/no-such-page"));
     expect(render("/diary")).not.toContain('href="/diary"');
   });
-});
-
-test("current status documentation points to the status route", () => {
-  for (const path of [
-    "../../api/src/handlers/dashboard.rs",
-    "./components/Tile.tsx",
-    "../../../docs/ADR-016-agent-registry-and-log-capture.md",
-  ]) {
-    const source = readFileSync(new URL(path, import.meta.url), "utf8");
-    expect(source, path).toContain("/status");
-    expect(source, path).not.toMatch(/on the \/ landing|on `\/`|the `\/` landing/);
-  }
 });

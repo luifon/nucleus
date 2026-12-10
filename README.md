@@ -230,7 +230,7 @@ npm run discover    # prints a QR code as PNG (opens in Preview) + ASCII
 Verify:
 ```bash
 launchctl list | grep "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
-curl http://127.0.0.1:8092/api/dashboard/health | jq   # the status page's health data
+curl http://127.0.0.1:8092/api/health | jq   # the dashboard answers
 
 # Optional: prove the Session machinery actually round-trips against your
 # claude install. Burns one ~15s claude turn.
@@ -501,7 +501,7 @@ nucleus/
 ## Operating cheatsheet
 
 ```bash
-# Service state at a glance: open http://127.0.0.1:8092/status, or
+# Service state at a glance
 ./tools/launchd/check.sh
 
 # Tail any service's log

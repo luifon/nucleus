@@ -10,7 +10,6 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import StatusPage from "./pages/StatusPage";
 import HomePage from "./pages/HomePage";
 import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
@@ -34,13 +33,12 @@ export const SIDEBAR_GROUPS: readonly SidebarGroup[] = ["daily", "observability"
 
 // ADR-015 — sidebar route inventory, in sidebar order within each group.
 // Icons mirror the Iconize convention from ADR-014.
+// The status page was removed (ADR-052, fourteenth round, second part).
 const HOME_PATH = "/";
-const STATUS_PATH = "/status";
 
 export const ROUTES: RouteEntry[] = [
   { path: HOME_PATH,    label: "home", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
-  { path: STATUS_PATH,   label: "status",    icon: Activity,        group: "observability", impl: "scaffolded" },
   { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
 ];
 
@@ -91,7 +89,6 @@ export default function App() {
           <ErrorBoundary key={location.pathname}>
             <Routes>
               <Route path={HOME_PATH} element={<HomePage />} />
-              <Route path={STATUS_PATH} element={<StatusPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
               <Route path="/usage" element={<UsagePage />} />
               <Route path={localPagePath(":slug")} element={<LocalPage />} />
