@@ -1223,20 +1223,63 @@ changes. Do the steps below on each install, from the workspace root.
    `nucleus.toml.example`; if `[ports] nucleus_dashboard` names another
    port, set `port` to that one. After the check passes, reload every
    dashboard tab opened before the restart.
-5. **Delete the frozen stores.** After the check, nothing reads
-   `memory/reminders.db`, `memory/session_index.db` or `memory/chat.db`
-   any more. Delete them with their journal files (the delete guard asks
-   to confirm, as for any delete):
+5. **Keep a copy, then delete the frozen stores.** After the check
+   passes, nothing reads `memory/reminders.db`, `memory/session_index.db`
+   or `memory/chat.db` any more. The scheduled backup has them only in
+   the snapshots taken before the delete, and its retention removes
+   those snapshots in time. So the block below first copies each file
+   into a new folder `~/nucleus-retired-stores/round-11-<date>-<time>/`,
+   then checks each copy, and deletes the three files with their journal
+   files only when every copy passed. Run it from the workspace root; it
+   works in bash and in zsh (the delete guard asks to confirm, as for any
+   delete):
 
    ```sh
-   for db in reminders session_index chat; do
-     rm -f "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"
-   done
+   (
+     command -v sqlite3 >/dev/null || { echo "STOPPED: sqlite3 is not installed. Install it, then run this step again. Nothing was copied or deleted."; exit 1; }
+     if pgrep -f '[n]ucleus backup run' >/dev/null; then echo "STOPPED: a backup is running. Wait until it ends, then run this step again. Nothing was copied or deleted."; exit 1; fi
+     dest="$HOME/nucleus-retired-stores/round-11-$(date +%Y%m%d-%H%M%S)"
+     mkdir -p "$dest" || exit 1
+     for db in reminders session_index chat; do
+       if [ ! -f "memory/$db.db" ]; then echo "memory/$db.db: not present, skipped"; continue; fi
+       sqlite3 "memory/$db.db" ".backup '$dest/$db.db'" &&
+         [ "$(sqlite3 "$dest/$db.db" 'PRAGMA quick_check')" = ok ] ||
+         { echo "STOPPED: the copy of memory/$db.db failed or did not pass its check. Nothing was deleted."; exit 1; }
+       echo "memory/$db.db: copied to $dest/$db.db, quick_check ok"
+     done
+     for db in reminders session_index chat; do
+       rm -f "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"
+     done
+     if rmdir "$dest" 2>/dev/null; then echo "Done: none of the three files was present."; else echo "Done: the files are deleted; the copies are in $dest."; fi
+   )
    ```
 
-   The backups taken before keep their copies. On the Usage page, older
-   sessions that only these files named may show without a label once
-   `memory/usage.db` is built again; the labels it holds now stay.
+   - The copy uses SQLite's online backup (`.backup`), which reads one
+     consistent state of the database even while another process reads
+     it. `PRAGMA quick_check` must answer `ok` for every copy. A file that
+     does not exist on this install is skipped. When a copy fails, the
+     block stops before it deletes anything, and the files stay.
+   - It needs the `sqlite3` command. macOS includes it; on Linux, install
+     your distribution's `sqlite3` package. Without it the block stops
+     before it copies or deletes anything.
+   - Do not run it while the backup job runs. The job wakes every 15
+     minutes (at :00, :15, :30 and :45) and backs up when `[backup] cron`
+     in `nucleus.toml` is due (default 05:30). A backup that has listed a
+     file which is then deleted records a failed copy and sends an alert.
+     The block stops when a `nucleus backup run` process is running; also
+     do not start it in the minutes before the `[backup] cron` time.
+   - The backup never deletes the copies. The folder is outside the
+     workspace and outside the default `[backup] paths`, so the backup
+     does not read it, and the backup's retention removes only old
+     snapshots in its repository; `tools/build.sh` prunes only
+     `memory/backups/pre-install-*`. Keep the folder as long as you may
+     want these labels or reminders. To have it in every later snapshot
+     as well, add `"~/nucleus-retired-stores"` to `[backup] paths` in
+     `nucleus.toml`.
+
+   On the Usage page, older sessions that only these files named may show
+   without a label once `memory/usage.db` is built again; the labels it
+   holds now stay.
 
 ### Remove retired settings
 
