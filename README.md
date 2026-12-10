@@ -1719,8 +1719,13 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    scheduled backup: as long as `memory/gmail.db` and `memory/usage.db`
    are there, it finds them like any SQLite file under `memory/` and
    copies each with SQLite's online backup, for which it opens the file
-   for reading and writing. Their data is kept and is in every backup.
-   Their side files may not stay: when the backup's connection closes, SQLite
+   for reading and writing. Their data stays in the database files. A
+   backup has a database's copy only when that copy succeeds: when the
+   read-write copy of one fails (for example in a read-only folder with
+   a leftover `-wal` file and no `-shm` file), the backup records the
+   failure (`SQLite copy failed:` and the database's path), leaves that
+   database and its `-wal`, `-shm` and `-journal` files out, and still
+   saves a snapshot without them. Their side files may not stay: when the backup's connection closes, SQLite
    may move what a leftover `-wal` file holds into the database file and
    delete the `-wal` and `-shm` files. The committed rows stay in the
    database file.

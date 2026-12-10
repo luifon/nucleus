@@ -1013,8 +1013,15 @@ exception: the scheduled backup still finds `memory/usage.db` and
 `memory/gmail.db` like any SQLite file under `memory/`
 (`chores/backup/src/plan.rs`, `find_databases`) and copies each with
 SQLite's online backup, opening the file for reading and writing
-(`chores/backup/src/sqlite.rs`, `snapshot`). Their data is kept and is
-in every backup. Their `-wal` and `-shm` side files may not stay: when
+(`chores/backup/src/sqlite.rs`, `snapshot`). Their data stays in the
+database files. A backup has a database's copy only when that copy
+succeeds: when the read-write copy of one fails (for example in a
+read-only folder with a leftover `-wal` file and no `-shm` file), the
+backup records the failure (`SQLite copy failed:` and the database's
+path), leaves that database and its `-wal`, `-shm` and `-journal` files
+out of the snapshot, and still saves a snapshot without them
+(`chores/backup/src/lib.rs`, `plan::exclude_file`). Their `-wal` and
+`-shm` side files may not stay: when
 the backup's connection closes, SQLite may move what a leftover `-wal`
 file holds into the database file and delete both side files. The
 committed rows stay in the database file. The backup code is unchanged.
