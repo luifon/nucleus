@@ -8,16 +8,19 @@ import App, { LocalPagesNav, ROUTES, SIDEBAR_GROUPS } from "./App";
 import type { LocalPageView } from "./lib/api";
 
 describe("sidebar", () => {
-  test("two groups in order: daily, observability", () => {
-    expect(SIDEBAR_GROUPS).toEqual(["daily", "observability"]);
+  // ADR-052 fourteenth round, second part: the "observability" group went
+  // with the status and usage pages.
+  test("one group: daily", () => {
+    expect(SIDEBAR_GROUPS).toEqual(["daily"]);
     const labels = (g: string) => ROUTES.filter((r) => r.group === g).map((r) => r.label);
     expect(labels("daily")).toEqual(["home", "documents"]);
-    expect(labels("observability")).toEqual(["usage"]);
+    expect(ROUTES.map((r) => r.label)).toEqual(["home", "documents"]);
   });
 
-  test("home is the root route; the status page is gone", () => {
+  test("home is the root route; the status and usage pages are gone", () => {
     expect(ROUTES.find((route) => route.label === "home")?.path).toBe("/");
     expect(ROUTES.find((route) => route.label === "status")).toBeUndefined();
+    expect(ROUTES.find((route) => route.label === "usage")).toBeUndefined();
   });
 });
 
@@ -84,12 +87,13 @@ describe("registered screens", () => {
     expect(rendered).toContain(marker);
   });
 
-  // ADR-052 fourteenth round, second part: the status page is gone; its
-  // path is an unknown page like any other, and no link names it.
-  test("/status renders as any other unknown page", () => {
-    const render = (path: string) => renderToStaticMarkup(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
-    expect(render("/status")).toBe(render("/no-such-page"));
-    expect(render("/status")).not.toContain('href="/status"');
+  // ADR-052 fourteenth round, second part: the status and usage pages are
+  // gone; each path is an unknown page like any other, and no link names it.
+  test.each(["/status", "/usage"])("%s renders as any other unknown page", (path) => {
+    const render = (p: string) => renderToStaticMarkup(<MemoryRouter initialEntries={[p]}><App /></MemoryRouter>);
+    expect(render(path)).toBe(render("/no-such-page"));
+    expect(render(path)).not.toContain(`href="${path}"`);
+    expect(render(path)).not.toContain(">observability</div>");
   });
 
   // ADR-052 ninth round: the operator access page is gone; its path is an

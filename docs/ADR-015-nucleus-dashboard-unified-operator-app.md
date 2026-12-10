@@ -16,7 +16,10 @@ Amended 2026-12-09 (ADR-052, tenth round): the status page's empty glances
 route (`/api/dashboard/glances`) and its "recent" tile were removed.
 Amended 2026-12-10 (ADR-052, fourteenth round, second part): the status page
 (`/status`) with its health, container and tunnel tiles and its
-`/api/dashboard` routes was removed; `/api/health` stays.
+`/api/dashboard` routes was removed; `/api/health` stays. The usage page
+(`/usage`) and its `/usage/api` routes were removed in the same round, with
+the sidebar's "observability" group. The dashboard serves Home, documents
+and the local pages.
 
 > **Updated by [[ADR-016]] (2026-05-24).** Two surfaces below were built then
 > **deleted**, so read the surface + route tables with these substitutions:

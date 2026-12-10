@@ -83,19 +83,9 @@ pub async fn build_app(settings: &Settings, web_dist: &std::path::Path) -> Resul
     // every route's class decides its check (`route_policy`).
     let mut app = Router::new().nest("/api", infra_routes());
 
-    // Usage accounting (ADR-034) — read-only over memory/usage.db; refresh
-    // spawns `nucleus usage refresh` (the DB's single writer). Always
-    // mounted: before the first refresh the endpoints report "no data".
-    let scheduled_agents = nucleus_core::agents::Registry::load_from(workspace_root.join("agents.toml"))
-        .map(|r| {
-            r.enabled()
-                .filter(|a| a.launch == nucleus_core::agents::Launch::LaunchdCron)
-                .map(|a| a.name.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    let usage_state = Arc::new(handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents));
-    app = app.nest(handlers::usage::PREFIX, handlers::usage::router(usage_state));
+    // The usage page and its `/usage/api` routes were removed (ADR-052,
+    // fourteenth round, second part); those paths get the JSON 404 of an
+    // unknown API path.
 
     // The Obsidian vault root, for Home. Tilde-expand the
     // configured vault_path since the config loader does not do it.

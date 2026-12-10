@@ -118,7 +118,7 @@ async fn every_route_answers_by_its_class() {
     let routes = table();
     // Every surface is mounted: each prefix appears.
     for prefix in [
-        "/api/health", "/usage/api", "/api/home",
+        "/api/health", "/api/home",
         "/documents/api",
         "/documents/files", "/api/local-pages", "/local-pages",
     ] {
@@ -127,6 +127,7 @@ async fn every_route_answers_by_its_class() {
     assert!(!routes.iter().any(|e| e.path.starts_with("/operator")), "the unlock routes are gone");
     assert!(!routes.iter().any(|e| e.path.starts_with("/diary")), "the diary API is gone");
     assert!(!routes.iter().any(|e| e.path.starts_with("/api/dashboard")), "the status page's API is gone");
+    assert!(!routes.iter().any(|e| e.path.starts_with("/usage")), "the usage page's API is gone");
     // The open routes are exactly these.
     let open: BTreeSet<(String, &str)> =
         routes.iter().filter(|e| e.class == Class::Open).map(|e| (e.path.clone(), e.method.as_str())).collect();
@@ -149,12 +150,6 @@ async fn every_route_answers_by_its_class() {
             Class::Read => assert_eq!(status, StatusCode::FORBIDDEN, "{} {} cross-site: {body}", e.method.as_str(), e.path),
             Class::Open => assert!(!body.contains("no such API route"), "{}: {status} {body}", e.path),
             Class::Grant => assert!(grant_refusal(status, &body), "{} without a grant: {status} {body}", e.path),
-        }
-        // `/usage/api/refresh` starts the current executable (here the test
-        // binary) as its child: its handler is not run here. Its same-origin
-        // answer (202) is checked in `handlers::usage`'s tests.
-        if e.path == "/usage/api/refresh" {
-            continue;
         }
         // Same-origin, no cookie: every read route reaches its handler.
         let (status, body) = request(&app, e, "same-origin").await;
@@ -181,25 +176,30 @@ async fn every_route_answers_by_its_class() {
         assert!(body.contains("no such API route"), "{method} {path}: {body}");
     }
     // So do the removed diary API routes (ADR-052, ninth round), the
-    // status page's glances (tenth round) and the status page's health and
-    // tunnel routes (fourteenth round, second part).
-    for path in [
-        "/diary/api/agents",
-        "/diary/api/recent",
-        "/diary/api/entry?path=x.md",
-        "/api/dashboard/glances",
-        "/api/dashboard/health",
-        "/api/dashboard/tunnel",
+    // status page's glances (tenth round), and the status page's health and
+    // tunnel routes and the usage page's routes (fourteenth round, second
+    // part).
+    for (method, path) in [
+        ("GET", "/diary/api/agents"),
+        ("GET", "/diary/api/recent"),
+        ("GET", "/diary/api/entry?path=x.md"),
+        ("GET", "/api/dashboard/glances"),
+        ("GET", "/api/dashboard/health"),
+        ("GET", "/api/dashboard/tunnel"),
+        ("GET", "/usage/api/status"),
+        ("GET", "/usage/api/summary"),
+        ("GET", "/usage/api/limits"),
+        ("POST", "/usage/api/refresh"),
     ] {
-        let (status, body) = send(&app, "GET", path, "same-origin").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
-        assert!(body.contains("no such API route"), "{path}: {body}");
+        let (status, body) = send(&app, method, path, "same-origin").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+        assert!(body.contains("no such API route"), "{method} {path}: {body}");
     }
-    // `/operator`, `/diary` and `/status` are unknown pages: the same answer
-    // as any other.
+    // `/operator`, `/diary`, `/status` and `/usage` are unknown pages: the
+    // same answer as any other.
     let unknown = send(&app, "GET", "/no-such-page", "same-origin").await;
     assert_eq!(unknown.0, StatusCode::OK);
-    for page in ["/operator", "/diary", "/status"] {
+    for page in ["/operator", "/diary", "/status", "/usage"] {
         assert_eq!(send(&app, "GET", page, "same-origin").await, unknown, "{page}");
     }
     // The list (class read) gives a grant in the frame URL; the file route
@@ -235,22 +235,8 @@ async fn every_route_answers_by_its_class() {
     // keeps its own policy (`frame-ancestors 'self'`).
     for e in &routes {
         let path = concrete(&e.path);
-        let mut req = Request::builder().method(e.method.as_str()).uri(&path).header("host", "localhost");
-        // A request without either origin header reaches a read route's
-        // handler, and the usage refresh's handler starts the current
-        // executable (here the test binary) and writes
-        // `memory/usage-refresh.log`. Sent cross-site, it is refused before
-        // the handler, and the refusal's frame headers are checked. The
-        // accepted refresh's (202) are checked with a stub refresh command
-        // in `handlers::usage`'s test `the_accepted_refresh_forbids_every_frame`.
-        let refresh = e.path == "/usage/api/refresh";
-        if refresh {
-            req = req.header("sec-fetch-site", "cross-site");
-        }
+        let req = Request::builder().method(e.method.as_str()).uri(&path).header("host", "localhost");
         let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
-        if refresh {
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{} {path}", e.method.as_str());
-        }
         let h = resp.headers();
         let policies: Vec<&str> = h.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap()).collect();
         if path.starts_with("/local-pages/") {
@@ -261,10 +247,6 @@ async fn every_route_answers_by_its_class() {
             assert!(!policies.is_empty() && policies.iter().all(|p| p.ends_with("frame-ancestors 'none'")), "{path}: {policies:?}");
         }
     }
-    // No request of this test ran the usage refresh's handler: it opens
-    // this log before it starts its child.
-    let refresh_log = ws.join("memory/usage-refresh.log");
-    assert!(!refresh_log.exists(), "the usage refresh ran: {} was written", refresh_log.display());
 
     eprintln!("routes by class: read {}, open {}, grant {}", counts[0], counts[1], counts[2]);
     for e in &routes {

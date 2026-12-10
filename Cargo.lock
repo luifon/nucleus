@@ -1720,7 +1720,6 @@ dependencies = [
  "axum",
  "base64",
  "chrono",
- "futures",
  "libc",
  "nucleus-core",
  "ring",
