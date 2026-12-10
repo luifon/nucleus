@@ -21,6 +21,10 @@
 > Cloudflared phase (Phase 6) is no longer a plan. The text below still
 > names those files as it was written.
 
+> **ADR-052, round 14 (2026-12-10).** The `gmail-metabolism` job, its
+> agent entry and its settings were removed with the inbox sweep. The
+> text below still lists it as it was written.
+
 ## Context
 
 Setting up Nucleus on a fresh machine today is a multi-step manual sequence

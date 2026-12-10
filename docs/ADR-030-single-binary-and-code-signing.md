@@ -56,6 +56,11 @@ to nine subcommands; each service crate is a library exposing
 | `session-search` | `nucleus_core::cmd::session_search` |
 | `session-send` | `nucleus_core::cmd::session_send` |
 
+(2026-12-10: the table is as of this ADR. ADR-052 removed `gmail-metabolism`
+and `messaging/gmail` in its round 14, after earlier rounds had removed
+`reminders`, `skill-gap-learner`, `discord`, `news-fetcher` and
+`session-search`; `nucleus --help` lists the current subcommands.)
+
 This was already the repo's pattern in miniature: `chores/reminders` shipped a
 library so the dashboard could import `reminders::store`.
 

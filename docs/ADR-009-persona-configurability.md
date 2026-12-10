@@ -140,6 +140,10 @@ ADR-052's seventh round. A `.env` that still sets it (or a scoped form
 warning line. `.env.example` no longer ships it. (`NUCLEUS_PERSONA_DISCORD`
 went earlier, with the Discord venue in the third round.)
 
+2026-12-10: the Gmail venue was removed with the inbox sweep in ADR-052's
+round 14. No code reads `NUCLEUS_PERSONA_GMAIL` any more, and
+`.env.example` no longer ships it; WhatsApp is the one venue left.
+
 The operator can:
 
 - **Unify** — keep all four pointing at the same name (collapse to one

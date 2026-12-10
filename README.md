@@ -33,7 +33,6 @@ brain is your existing Claude subscription — no separate API billing.
    WhatsApp ←─┐                      │
               │  ┌───────────────────▼──────┐
               │  │ distiller (daily)        │ ← claude session
-              │  │ gmail-metabolism         │
               │  └──────────────────────────┘
               │   (all agents declared in agents.toml — ADR-016)
               │
@@ -75,18 +74,9 @@ reaper keeps the tmux server tidy.
 - **claude CLI** — installed and authenticated against your Claude account.
   This is the brain. Verify with `claude --version`; then `claude` in a fresh
   shell to confirm the TUI loads (Ctrl+C to exit).
-- **Claude.ai connectors enabled** — Nucleus relies on two account-level
-  MCP integrations that you enable at [claude.ai](https://claude.ai)
-  under Settings → Connectors (NOT via this repo's
-  `.claude/settings.json`, which only covers Claude Code marketplace
-  plugins):
-  - **Gmail** — required for the daily inbox metabolism + label-based
-    triage (ADR-007). Tools: `mcp__claude_ai_Gmail__*`.
-
-  These auth against your personal Google account through Claude.ai
-  and stay there — the tokens never enter this repo. Without them
-  enabled, `gmail-metabolism` fails at run
-  time with an MCP-unavailable error.
+- **No Claude.ai connector is needed.** The inbox sweep, the last part
+  that used one (Gmail, ADR-007), was removed in ADR-052's round 14
+  (2026-12-10).
 - **A Cloudflare tunnel** (optional, but nucleus-dashboard expects to be
   reachable via a subdomain; you can also just hit `localhost:8092` if you
   don't care about remote access).
@@ -433,8 +423,7 @@ nucleus/
 ├── agents.toml             agent registry — single source of truth (ADR-016)
 ├── core/                   shared Rust lib — claude wrapper, config, memory, diary, agents, runlog, …
 ├── messaging/
-│   ├── whatsapp/           WhatsApp bot (TS, Baileys, whisper.cpp)
-│   └── gmail/              gmail-metabolism — inbox triage via JARVIS persona (ADR-007)
+│   └── whatsapp/           WhatsApp bot (TS, Baileys, whisper.cpp)
 ├── nucleus-dashboard/      unified operator app (ADR-015) — axum API + React SPA;
 │                           subsumes the old dashboard/, chat/ and news/api/ crates
 │                           (the chat was removed in ADR-052, seventh round)
@@ -456,7 +445,7 @@ nucleus/
 - `docs/ADR-005a-braindump-review.md` — brain-dump review-before-apply (WhatsApp, in-band)
 - `docs/ADR-005b-whatsapp-dm-mode.md` — WhatsApp DM mode: operator-only conversational channel
 - `docs/ADR-006-reminders.md` — reminders (removed, ADR-052 fourth round)
-- `docs/ADR-007-gmail-calendar-via-mcp.md` — Gmail + Calendar via Claude.ai MCP (JARVIS persona)
+- `docs/ADR-007-gmail-calendar-via-mcp.md` — Gmail + Calendar via Claude.ai MCP (removed: the calendar half in ADR-052's fourth round, the inbox sweep in its round 14)
 - `docs/ADR-008-skills.md` — procedural memory via Claude Code's native `SKILL.md` mechanism (its reminders `system_prompt` extension was removed, ADR-052 fourth round)
 - `docs/ADR-009-persona-configurability.md` — venue→persona mapping via `NUCLEUS_PERSONA_<VENUE>`; venue names in code, persona names in config
 - `docs/ADR-010-setup-wizard.md` — guided one-shot Nucleus install (proposed)
@@ -512,7 +501,6 @@ tail -f memory/nucleus-dashboard.log
 tmux attach -t nucleus-whatsapp          # detach: Ctrl-b d
 # One-shot scheduled jobs only have a tmux session while they're running:
 tmux attach -t nucleus-distiller          # daily distillation pass
-tmux attach -t nucleus-gmail              # gmail metabolism (was nucleus-jarvis)
 
 # Reload a specific service after a code change
 ./tools/build.sh && ./tools/launchd/install.sh --jobs whatsapp
@@ -522,7 +510,6 @@ tmux attach -t nucleus-gmail              # gmail metabolism (was nucleus-jarvis
 
 # Manually trigger a scheduled job (re-uses the launchd-configured environment)
 launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.distiller       # daily pass (prunes diaries + writes memory/vault)
-launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.gmail-metabolism
 
 # Force a stuck per-chat session to respawn fresh (next message cold-spawns,
 # but with --resume so prior turns are still there)
@@ -1051,6 +1038,8 @@ unit changes.
   ignoring the removed [distiller] section in nucleus.toml`) until it is
   removed. `[gmail] metabolism_cron` and
   `killlist_auto_promote_threshold` stay: the inbox sweep reads them.
+  (2026-12-10: round 14 removed the inbox sweep and the whole `[gmail]`
+  section; see "Install round 14".)
 - A `[home] widgets` entry with `id = "system-lines"` is refused as an
   unknown widget id, as it was refused before as reserved; nothing
   changes for a file that loads today.

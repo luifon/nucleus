@@ -118,6 +118,9 @@ for scheduled agents the launchd exit code carries it; for fires the diary +
   affordance moved onto agent tiles).
 - **ADR-009 follow-ups completed.** `nucleus-jarvis` → `nucleus-gmail`;
   `/remember` footer signs with the resolved persona `display_name`.
+  (2026-12-10, ADR-052 round 14: the `gmail-metabolism` agent and its
+  `nucleus-gmail` session were removed from the registry with the inbox
+  sweep.)
 - **Dead cruft removed.** `dashboard.db` + its never-firing migration; the
   stale `obsidian-chat` diary directory.
 
