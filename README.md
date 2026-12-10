@@ -1486,7 +1486,25 @@ root. Each block works in bash and in zsh. No step deletes a data file.
          ok=no
        fi
      done
-     [ "$ok" = yes ] || { echo "CHECK FAILED: run steps 1 and 4 again, then this check; if it fails again, read memory/nucleus-dashboard.log."; exit 1; }
+     page="$(get -w ' %{http_code}' "http://127.0.0.1:$port/")"; rc=$?
+     code="${page##* }"
+     if [ "$rc" = 0 ] && [ "$code" = 200 ]; then
+       echo "$code / (expected 200)"
+       scripts="$(printf '%s\n' "$page" | grep -oE '/assets/[A-Za-z0-9._-]+\.js' | sort -u)"
+       [ -n "$scripts" ] || { echo "  the page names no script under /assets/"; ok=no; }
+       while IFS= read -r js; do
+         [ -n "$js" ] || continue
+         body="$(get -w ' %{http_code}' "http://127.0.0.1:$port$js")"; rc=$?
+         code="${body##* }"
+         if [ "$rc" != 0 ] || [ "$code" != 200 ]; then echo "$code $js (expected 200; curl exit status $rc)"; ok=no; continue; fi
+         old="$(printf '%s\n' "$body" | grep -oF -e 'usage/api' -e 'api/dashboard' -e '"/usage"' -e '"/status"' | sort -u | tr '\n' ' ')"
+         if [ -n "$old" ]; then echo "$code $js (expected 200): the old web app, it still has $old"; ok=no; else echo "$code $js (expected 200): the new web app"; fi
+       done <<< "$scripts"
+     else
+       echo "$code / (expected 200; curl exit status $rc): the dashboard does not serve its page"
+       ok=no
+     fi
+     [ "$ok" = yes ] || { echo "CHECK FAILED: run steps 1 and 4 again (with the copy of step 1 when NUCLEUS_DASHBOARD_WEB_DIST is set), then this check; if it fails again, read memory/nucleus-dashboard.log."; exit 1; }
      echo "Check passed."
    )
    ```
@@ -1496,7 +1514,16 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    route answer `404` with the dashboard's JSON error `no such API route`
    (the build before this round answers `200` on both, so these two lines
    also show that the new build runs), and `/api/health` and the Home
-   layout route (`/api/home/layout`) answer `200`. The block ends with
+   layout route (`/api/home/layout`) answer `200`. Then it checks the web
+   app the dashboard serves: the page (`/`) answers `200`, and each
+   script the page names under `/assets/` answers `200` and contains
+   none of `usage/api`, `api/dashboard`, `"/usage"` and `"/status"` (the
+   old web app has all four). A line that says `the old web app` means
+   that the web app was not rebuilt, or not copied into the folder
+   `NUCLEUS_DASHBOARD_WEB_DIST` names; a page that does not answer `200`
+   (the dashboard answers `500` when the folder has no `index.html`, after
+   about ten seconds of tries) or a script that does not answer `200`
+   fails the check as well. The block ends with
    `Check passed.` and exit code 0 only when every line is as expected;
    otherwise it ends with a line that starts with `CHECK FAILED` and exit
    code 1. A code of `000` means the dashboard did not answer, even after
