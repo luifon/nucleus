@@ -1179,18 +1179,26 @@ changes. Do the steps below on each install, from the workspace root.
      cal="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; case "$NUCLEUS_HOME_CALENDAR_FILE$NUCLEUS_HOME_CALENDAR_APP" in *[![:space:]]*) echo 200 ;; *) echo 503 ;; esac')"
      get() { command curl -q -s --noproxy '*' --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 "$@"; }
      ok=yes
+     report() { # code route expected curl-exit-status
+       if [ "$4" = 0 ]; then echo "$1 $2 (expected $3)"; else echo "$1 $2 (expected $3; curl exit status $4)"; ok=no; fi
+       [ "$1" = "$3" ] || ok=no
+     }
      for check in "$cal /api/home/calendar?date=$(date +%F)&period=week" "200 /usage/api/status"; do
        want="${check%% *}"
        route="${check#* }"
-       code="$(get -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port$route")"
-       echo "$code $route (expected $want)"
-       [ "$code" = "$want" ] || ok=no
+       code="$(get -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port$route")"; rc=$?
+       report "$code" "$route" "$want" "$rc"
      done
-     if get "http://127.0.0.1:$port/api/home/layout" | grep -qF '"notes":['; then
-       echo "new build: the Home layout has the notes field"
-     else
-       echo "not the new build: the Home layout has no notes field"
-       ok=no
+     layout="$(get -w ' %{http_code}' "http://127.0.0.1:$port/api/home/layout")"; rc=$?
+     code="${layout##* }"
+     report "$code" /api/home/layout 200 "$rc"
+     if [ "$code" = 200 ] && [ "$rc" = 0 ]; then
+       if printf '%s\n' "$layout" | grep -qF '"notes":['; then
+         echo "new build: the Home layout has the notes field"
+       else
+         echo "not the new build: the Home layout has no notes field"
+         ok=no
+       fi
      fi
      [ "$ok" = yes ] || { echo "CHECK FAILED: do not do step 5. Run steps 1 and 2 again, then this check; if it fails again, read memory/nucleus-dashboard.log."; exit 1; }
      echo "Check passed: go on with step 5."
@@ -1207,8 +1215,9 @@ changes. Do the steps below on each install, from the workspace root.
 
    Both routes also answer in the round 10 build, so the block checks the
    build as well. Since this round the Home layout route
-   (`/api/home/layout`) answers with a `notes` field (ADR-054); the round
-   10 build has no such field. This proves that the dashboard answering
+   (`/api/home/layout`) answers `200` with a `notes` field (ADR-054); the
+   round 10 build has no such field. The block prints the layout route's
+   code too, and looks for the field only in a `200` answer. This proves that the dashboard answering
    on the port runs a build that has this round's calendar change. It
    does not prove that the build has every commit of this round, that the
    web app was rebuilt, or which `nucleus` binary the commands use.
@@ -1217,8 +1226,10 @@ changes. Do the steps below on each install, from the workspace root.
    only when every line is as expected. Otherwise it ends with a line
    that starts with `CHECK FAILED` and exit code 1. A code of `000` means
    the dashboard did not answer, even after ten more tries a second
-   apart; a missing `notes` field with codes that are as expected means
-   the old dashboard still runs. curl also tries a `500` or `503` answer
+   apart. A line that ends with `curl exit status` and a number means
+   the request failed or the answer broke off; that line fails the
+   check even when its code is as expected. A missing `notes` field with
+   codes that are as expected means the old dashboard still runs. curl also tries a `500` or `503` answer
    again, so the calendar line takes about 10 seconds on an install
    without a calendar source. 8092 is the port in
    `nucleus.toml.example`; if `[ports] nucleus_dashboard` names another
