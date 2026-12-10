@@ -1111,21 +1111,10 @@ serves the removed status route.
    and tests under `messaging/whatsapp/src`, so the code it runs is the
    same as at the end of round 9.
 
-### Remove installed ADR-040 hooks
+### Remove retired settings
 
-Run these commands to remove the approvals hooks.
-
-```sh
-tools/hooks/uninstall-approvals.sh --dry-run
-tools/hooks/uninstall-approvals.sh
-```
-
-If the installation used a separate Claude settings file, repeat both
-commands with `--settings /absolute/path/to/settings.json` for that file.
-Repeat for any checkout with its own Git hook path. Restart open Claude Code
-sessions to load the updated hooks. If the script reports a custom pre-push
-invocation, remove that invocation from the indicated file while preserving
-the surrounding commands.
+Both installs no longer have the ADR-040 approval hooks; the script that
+removed them was deleted in ADR-052's eleventh round.
 
 Remove the legacy `[approvals]`, `[sandbox]`, `[checked_output]`,
 `[[service]]`, `[instance]` and `[[models.level]]` sections from
