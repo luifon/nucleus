@@ -856,7 +856,72 @@ not on macOS.
 
 Round 13 needs no install step of its own; it goes with the next install.
 
+## Round 14 (2026-12-10)
+
+On 2026-12-10 the operator decided that the inbox sweep is removed from
+Nucleus: the job, its code and its settings. A sweep of that mailbox is
+wanted later on the external agent platform, not in Nucleus. Each part was
+checked with a search of the tree and with the compiler before its
+removal. Each removal is its own commit.
+
+**Removed.**
+
+- The `messaging/gmail` crate and `nucleus gmail-metabolism`, with its
+  kill-list commands (`killlist add`, `killlist list`).
+- `memory/gmail.db` from the store registry and from `nucleus stores
+  migrate`. An install that still has the file starts, and `nucleus
+  stores pending`, `copy` and `migrate` pass over it, as they pass over
+  the stores retired in earlier rounds; the code neither opens nor
+  deletes it (test `the_removed_inbox_sweep_store_is_left_in_place`).
+- The `gmail-metabolism` job in `tools/jobs.toml` with its launchd plist
+  and its systemd service and timer templates, and its `agents.toml`
+  entry (tmux session `nucleus-gmail`, persona venue `gmail`).
+- The `[gmail]` settings (`GmailConfig`, `substitute_gmail`) and, from
+  the templates, the `.env` keys `NUCLEUS_GMAIL_ACCOUNT` and
+  `NUCLEUS_PERSONA_GMAIL`. A `nucleus.toml` that still has `[gmail]`
+  loads with one line, `warning: ignoring the removed [gmail] section in
+  nucleus.toml`; it replaces the two warnings for the older removed keys
+  `calendar_default_duration_min` and `classifier_model`. No code reads
+  the two `.env` keys any more, and no warning names them.
+- `SessionProfile::one_shot_mcp`, the session profile only the sweep
+  used.
+
+**Kept on purpose.**
+
+- The weekly vault check (`vault-check`) is not removed in this round. It
+  moves to the external agent platform first, and is removed from Nucleus
+  only after it has run there once with a correct result.
+- `SpawnOptions::allowed_tools` and its `--allowed-tools` argument: the
+  argument builder, the no-tools guard and their tests use it. No profile
+  sets it now.
+- `config::resolve_persona`: `nucleus instance check` resolves the
+  WhatsApp personas with it. Its tests use `gmail` as an example venue
+  name; the code accepts any name. The WhatsApp bot's persona tests do
+  the same and are not changed (no change under `messaging/whatsapp`).
+- `memory/gmail.db` and `memory/gmail-metabolism.log` stay on disk.
+  Nothing reads them, and neither the code nor the install step deletes
+  them. Whether the sender list in `gmail.db` is kept for a later sweep is
+  the operator's decision.
+
+**What the operator loses.** The inbox sweep (the job woke hourly;
+`[gmail] metabolism_cron` decided when it ran, by default daily at 05:00):
+the labels, the trash of kill-list senders and of clear junk, the
+automatic kill-list promotion and the diary line, and the kill-list
+command. Nucleus no longer labels or trashes mail in that mailbox; until
+the external agent platform runs a sweep, nothing does.
+
+The README section "Install round 14" lists the steps.
+
 ## Consequences
+
+**At install after round 14.** The README section "Install round 14"
+lists the steps to install the new binary, to stop and remove the
+`gmail-metabolism` job, and the settings to delete. `memory/gmail.db` and
+`memory/gmail-metabolism.log` stay on disk. The `[gmail]` section is
+deleted only after the new binary is installed, because the previous
+binary refuses a `nucleus.toml` without it. The WhatsApp bot needs no
+restart; the dashboard's code does not change, and `tools/build.sh`
+restarts its job as at every install.
 
 **At install after round 11.** The README section "Install round 11"
 lists the setting to delete, the steps to install and check the new code,
@@ -942,17 +1007,21 @@ with 4,239 lines added and 62,139 lines removed
 
 | ADR | Status line after this round |
 | --- | --- |
+| ADR-001 | Amended 2026-12-10 (round 14): slice S10 (ADR-007) is removed: the calendar half in the fourth round, the inbox sweep in round 14. |
 | ADR-004 | Amended 2026-12-09 (ninth round): the dashboard's diary page and its API were removed; the diaries, their writers and the distiller are unchanged. |
 | ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
+| ADR-007 | Withdrawn 2026-12-10 (round 14): the inbox sweep, its job, its store registration and the `[gmail]` settings were removed; the calendar half had gone in the fourth round. `memory/gmail.db` stays on disk, unopened. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
+| ADR-009 | Amended 2026-12-10 (round 14): the Gmail venue and `NUCLEUS_PERSONA_GMAIL` were removed; WhatsApp is the one venue. |
 | ADR-012 | Withdrawn 2026-12-08 (seventh round). The canvas was removed with the dashboard chat. |
 | ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. Amended 2026-12-09 (ninth round): the operator access page and the browser unlock were removed (every read route refuses a cross-site request; no route needs an unlock), and the diary page with its API and the status page's diary glance. Amended 2026-12-09 (tenth round): the status page's empty glances route and its tile were removed. |
-| ADR-016 | Amended 2026-12-09 (tenth round): the unread `[distiller] cron` setting was removed; it loads with one warning. |
+| ADR-016 | Amended 2026-12-09 (tenth round): the unread `[distiller] cron` setting was removed; it loads with one warning. Amended 2026-12-10 (round 14): the `gmail-metabolism` agent was removed from the registry. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
 | ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. |
 | ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. |
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
 | ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. Amended 2026-12-08 (eighth round): the unused Rust compaction lock was removed; the bot's lock and `tools/restart-bots.sh` are unchanged. |
+| ADR-030 | Amended 2026-12-10 (round 14): `gmail-metabolism` (`messaging/gmail`) is no longer a subcommand of the binary. |
 | ADR-031 | Withdrawn 2026-12-07 (sixth round). The news fetcher and page were removed. |
 | ADR-034 | Amended 2026-12-10 (eleventh round): the label reads of `chat.db`, `session_index.db` and `reminders.db` were removed; labels already in `usage.db` stay. |
 | ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
