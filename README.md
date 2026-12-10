@@ -1071,14 +1071,22 @@ serves the removed status route.
    folder, as in step 2 of round 9.
 2. **Restart the dashboard job.** `build.sh` restarts a loaded or active
    dashboard job, but before the web app is rebuilt. Restart it again,
-   with the commands of step 2 of round 9. From the workspace root:
+   with the commands of step 2 of round 9. Run only the block for your
+   machine, from the workspace root. Each block works in bash and in zsh.
+
+   On a Mac (launchd):
 
    ```sh
    prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
-   # Mac:
    launchctl kickstart -k "gui/$(id -u)/$prefix.nucleus-dashboard"
-   # Linux: nucleus-dashboard.service, or for another prefix that prefix
-   # with . as -, then -dashboard.service
+   ```
+
+   On Linux (systemd user service). The unit is
+   `nucleus-dashboard.service`, or for another prefix that prefix with `.`
+   as `-`, then `-dashboard.service`:
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
    unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
    systemctl --user restart "$unit-dashboard.service"
    ```
