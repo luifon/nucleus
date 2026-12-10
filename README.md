@@ -1094,15 +1094,15 @@ serves the removed status route.
    restart before it listens, so the check waits for it:
 
    ```sh
-   curl -s --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8092/api/dashboard/glances
+   curl -q -s --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8092/api/dashboard/glances
    ```
 
    It prints `{"error":"no such API route: /api/dashboard/glances"}`.
    8092 is the port in `nucleus.toml.example`; if `[ports]
    nucleus_dashboard` names another port, use that one. If it prints
-   `{}`, the old binary still runs: repeat steps 1 and 2. If it still
-   prints nothing, the dashboard is not listening: look at its job's log
-   (`memory/nucleus-dashboard.log`) and run step 2 again.
+   `{}`, the old binary still runs: repeat steps 1 and 2. If it prints
+   nothing after about 45 seconds, the dashboard is not answering: look
+   at its job's log (`memory/nucleus-dashboard.log`) and run step 2 again.
 
    Then reload every dashboard tab opened before the restart.
 4. **The WhatsApp bot needs no restart.** `build.sh` does not restart it;
