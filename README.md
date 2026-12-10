@@ -1334,6 +1334,104 @@ changes. Do the steps below on each install, from the workspace root.
    without a label once `memory/usage.db` is built again; the labels it
    holds now stay.
 
+### Install round 14 (2026-12-10)
+
+The inbox sweep was removed (ADR-052, round 14): the `gmail-metabolism`
+job, `nucleus gmail-metabolism` with its kill-list commands, the
+`[gmail]` settings and the `.env` keys `NUCLEUS_GMAIL_ACCOUNT` and
+`NUCLEUS_PERSONA_GMAIL`. Do the steps below in this order on each
+install, from the workspace root. Each block works in bash and in zsh.
+
+1. **Install the new code.** Build and install the new binary:
+
+   ```sh
+   ./tools/build.sh
+   ```
+
+   The web app does not change in this round; it need not be rebuilt.
+   `build.sh` restarts the dashboard job as at every install; the
+   dashboard's code does not change, so it needs no other restart
+   (`git diff --stat 4f690a53 HEAD -- nucleus-dashboard` prints nothing).
+2. **Stop and remove the job.** Run only the block for your machine. On
+   a machine that never had the job, each block ends without an error.
+
+   On a Mac (launchd). The job's label is `<prefix>.gmail-metabolism`,
+   and its plist is `~/Library/LaunchAgents/<prefix>.gmail-metabolism.plist`
+   (`<prefix>` is `NUCLEUS_LAUNCHD_PREFIX` from `.env`, default
+   `dev.nucleus`):
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   launchctl bootout "gui/$(id -u)/$prefix.gmail-metabolism" 2>/dev/null || true
+   rm -f "$HOME/Library/LaunchAgents/$prefix.gmail-metabolism.plist"
+   ```
+
+   On Linux (systemd user units). The units are
+   `nucleus-gmail-metabolism.timer` and `nucleus-gmail-metabolism.service`,
+   or for another prefix that prefix with `.` as `-` in place of
+   `nucleus`, in `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/`:
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+   for u in "$unit-gmail-metabolism.timer" "$unit-gmail-metabolism.service"; do
+     systemctl --user disable --now "$u" 2>/dev/null || true
+     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$u"
+   done
+   systemctl --user daemon-reload
+   ```
+
+   The installers do the same with a check that the files are theirs:
+   `./tools/launchd/install.sh --remove-job gmail-metabolism` or
+   `./tools/systemd/install.sh --remove-job gmail-metabolism` (preview
+   with `--dry-run`). If a sweep was running when the job stopped, its
+   tmux session may be left: `tmux kill-session -t nucleus-gmail
+   2>/dev/null || true` closes it.
+3. **Check that the job is gone.** On a Mac:
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   launchctl print "gui/$(id -u)/$prefix.gmail-metabolism"
+   ```
+
+   It prints `Could not find service` and the label. On Linux:
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+   systemctl --user status "$unit-gmail-metabolism.timer" "$unit-gmail-metabolism.service"
+   ```
+
+   It prints `Unit … could not be found.` for both units. Then, on
+   either machine:
+
+   ```sh
+   ./target/release/nucleus gmail-metabolism
+   ```
+
+   It prints the command list, which no longer names `gmail-metabolism`,
+   and ends with `Error: unknown command: gmail-metabolism`.
+4. **Delete the settings.** Do this only after step 1: the previous
+   binary does not load a `nucleus.toml` without `[gmail]`.
+   - In `nucleus.toml`, delete the `[gmail]` section with everything
+     under it (`metabolism_cron`, `killlist_auto_promote_threshold`, or
+     the older `calendar_default_duration_min` and `classifier_model`).
+     Until then the file loads with one warning line: `warning: ignoring
+     the removed [gmail] section in nucleus.toml`.
+   - In `.env`, delete `NUCLEUS_GMAIL_ACCOUNT` and
+     `NUCLEUS_PERSONA_GMAIL`. Nothing reads them any more, and no warning
+     names them.
+5. **Files that stay.** `memory/gmail.db` (the sender list and the
+   sweep's progress mark) and `memory/gmail-metabolism.log` stay on disk.
+   Nothing reads them, `nucleus stores` passes over `gmail.db`, and this
+   step deletes neither: whether the sender list is kept for a later
+   sweep on the external agent platform is decided later. On the Mac the
+   log rotation (`memory/*.log`) may still rotate the log file.
+6. **The WhatsApp bot needs no restart.** Round 14 changes nothing under
+   `messaging/whatsapp`: `git diff --stat 4f690a53 HEAD --
+   messaging/whatsapp` prints nothing, so the code it runs is the same
+   as at the end of round 13.
+
 ### Remove retired settings
 
 Both installs no longer have the ADR-040 approval hooks; the script that
