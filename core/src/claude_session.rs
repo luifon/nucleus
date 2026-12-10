@@ -441,8 +441,7 @@ impl Session {
     }
 
     /// The Claude Code run, or the named "unsupported" error for callers
-    /// that need its window and transcript (the task worker, the node
-    /// daemon, `SessionProfile::run_one_shot`).
+    /// that need its window and transcript (the task worker).
     pub fn require_window(&self) -> Result<(&str, &Path)> {
         match &self.run {
             Run::ClaudeCode(r) => Ok((&r.tmux_target, &r.transcript_path)),

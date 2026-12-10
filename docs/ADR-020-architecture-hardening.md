@@ -8,6 +8,9 @@ Correction 2026-12-09: the TypeScript `SessionPool` no longer existed then;
 ADR-033 removed it. The WhatsApp bot's `ChatEngine`
 (`messaging/whatsapp/src/chat_engine.ts`) keeps one actor per chat and runs
 the daily compaction, and it is unchanged.
+Amended 2026-12-10 (ADR-052, round 14): `SessionProfile::run_one_shot` and
+`OneShotOutcome` (item 2) were removed; their last two callers, the inbox
+sweep and the usage probe, went in that round. The profiles stay.
 
 **Builds on / touches:**
 - [[ADR-006]] — reminders: the tick lock gains a heartbeat; the fire paths

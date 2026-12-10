@@ -15,9 +15,7 @@
 //!   no setter.
 
 use crate::claude::PermissionMode;
-use crate::claude_session::{
-    AskOptions, Session, SpawnOptions, transcript_ends_with_clean_reply_async,
-};
+use crate::claude_session::{AskOptions, Session, SpawnOptions};
 use crate::config::ClaudeConfig;
 use crate::runner::RunnerId;
 use anyhow::{Context, Result};
@@ -255,8 +253,8 @@ impl SessionProfile {
     }
 
     /// The options a profile resolved to. Test-only: production call sites
-    /// go through [`Self::spawn`] / [`Self::run_one_shot`] so the daily-session
-    /// wiring can't be skipped.
+    /// go through [`Self::spawn`] so the daily-session wiring can't be
+    /// skipped.
     #[cfg(test)]
     pub fn into_parts(self) -> (SpawnOptions, AskOptions) {
         (self.spawn, self.ask)
@@ -313,45 +311,9 @@ impl SessionProfile {
         Ok((session, self.ask))
     }
 
-    /// spawn → ask → close, with the forensics handles a caller needs
-    /// afterwards. The standard shape for every one-shot fire.
-    pub async fn run_one_shot(self, message: &str) -> Result<OneShotOutcome> {
-        let label = self.spawn.agent_label.clone().unwrap_or_default();
-        let (mut session, ask) = self
-            .spawn()
-            .await
-            .with_context(|| format!("spawning one-shot session ({label})"))?;
-        let raw = session.ask(message, ask).await;
-        let session_id = session.session_id().to_string();
-        // Capture before close(); the transcript persists after the tmux
-        // window dies, so the caller can inspect how the session ended.
-        // Profiles start Claude Code sessions, which have one.
-        let transcript_path = match session.require_window() {
-            Ok((_, t)) => t.to_path_buf(),
-            Err(e) => {
-                let _ = session.close().await;
-                return Err(e);
-            }
-        };
-        let _ = session.close().await;
-        let reply = raw.with_context(|| format!("one-shot ask() failed ({label})"))?;
-        let ended_clean = transcript_ends_with_clean_reply_async(&transcript_path).await;
-        Ok(OneShotOutcome { reply, session_id, transcript_path, ended_clean })
-    }
-}
-
-/// Outcome of [`SessionProfile::run_one_shot`].
-pub struct OneShotOutcome {
-    pub reply: String,
-    pub session_id: String,
-    pub transcript_path: PathBuf,
-    /// `transcript_ends_with_clean_reply` — the narration-leak guard.
-    /// Callers forwarding unattended output to an audience MUST check
-    /// this: a session cut off mid-action hands back a stale internal
-    /// line ("Let me click…") as `reply`, and forwarding that posts the
-    /// model's monologue under the operator's identity (a daily-report fire,
-    /// 2026-05-25 and 2026-05-26).
-    pub ended_clean: bool,
+    // `run_one_shot` (spawn → ask → close) and its `OneShotOutcome` were
+    // removed in ADR-052 round 14: their two callers, the inbox sweep and
+    // the usage probe, were removed in the round's two parts.
 }
 
 #[cfg(test)]

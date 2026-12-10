@@ -1032,6 +1032,13 @@ The README section "Install round 14" lists the install steps of both
 parts, the check, the settings to delete and the files that stay. This
 part changes no job or unit; the WhatsApp bot needs no restart.
 
+**The merge of the two parts.** `SessionProfile::run_one_shot` and its
+`OneShotOutcome` had two callers, the inbox sweep and the usage probe.
+Each part removed one and kept the helper for the other; with both
+removed nothing calls it, so it went with the merge. The profiles, their
+`spawn` and `transcript_ends_with_clean_reply_async` (`Session::ended_clean`
+uses it) stay.
+
 ## Consequences
 
 **At install after round 14.** The README section "Install round 14"
@@ -1142,7 +1149,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. Amended 2026-12-09 (ninth round): the operator access page and the browser unlock were removed (every read route refuses a cross-site request; no route needs an unlock), and the diary page with its API and the status page's diary glance. Amended 2026-12-09 (tenth round): the status page's empty glances route and its tile were removed. Amended 2026-12-10 (fourteenth round, second part): the status page and the usage page with their routes were removed; the dashboard serves Home, documents and the local pages. |
 | ADR-016 | Amended 2026-12-09 (tenth round): the unread `[distiller] cron` setting was removed; it loads with one warning. Amended 2026-12-10 (round 14): the `gmail-metabolism` agent was removed from the registry. Amended 2026-12-10 (fourteenth round, second part): the `/status` page, which summarized the agents, was removed. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
-| ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. |
+| ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. Amended 2026-12-10 (round 14): `SessionProfile::run_one_shot` and `OneShotOutcome` were removed; their last callers went in the round's two parts. |
 | ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. Amended 2026-12-10 (fourteenth round, second part): its status line no longer says the usage accounting reads `session_index.db`. |
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
 | ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. Amended 2026-12-08 (eighth round): the unused Rust compaction lock was removed; the bot's lock and `tools/restart-bots.sh` are unchanged. |
