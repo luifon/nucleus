@@ -1242,9 +1242,14 @@ changes. Do the steps below on each install, from the workspace root.
    those snapshots in time. So the block below first copies each file
    into a new folder `~/nucleus-retired-stores/round-11-<date>-<time>/`,
    then checks each copy, and deletes the three files with their journal
-   files only when every copy passed. Run it from the workspace root; it
-   works in bash and in zsh (the delete guard asks to confirm, as for any
-   delete):
+   files only when every copy passed and you confirm. Before the delete
+   it lists the files it will delete and the copy folder, and asks
+   `Delete these files? [y/N]`. It reads the answer from the terminal
+   (`/dev/tty`) and deletes only on `y` or `yes`; any other answer
+   deletes nothing, keeps the copies and ends with exit code 1. The
+   block asks this itself, so it asks in any terminal. Without a
+   terminal to ask in (for example in a script run by a service), it
+   deletes nothing. Run it from the workspace root; it works in bash and in zsh:
 
    ```sh
    (
@@ -1270,6 +1275,17 @@ changes. Do the steps below on each install, from the workspace root.
          { echo "STOPPED: the copy of memory/$db.db failed or did not pass its check. Nothing was deleted."; exit 1; }
        echo "memory/$db.db: copied to $dest/$db.db, quick_check ok"
      done
+     if rmdir "$dest" 2>/dev/null; then echo "Done: none of the three files was present. Nothing was deleted."; exit 0; fi
+     echo "The copies are in $dest. These files will be deleted:"
+     for db in reminders session_index chat; do
+       for f in "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"; do [ ! -e "$f" ] || echo "  $f"; done
+     done
+     printf 'Delete these files? [y/N] '
+     read -r answer </dev/tty || answer=""
+     case "$answer" in
+       y|yes) ;;
+       *) echo "Nothing was deleted; the copies are in $dest."; exit 1 ;;
+     esac
      backup_check "Nothing was deleted; the copies are in $dest."
      for db in reminders session_index chat; do
        rm -f "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"
@@ -1279,7 +1295,7 @@ changes. Do the steps below on each install, from the workspace root.
        for f in "memory/$db.db" "memory/$db.db-wal" "memory/$db.db-shm"; do [ ! -e "$f" ] || left="$left $f"; done
      done
      [ -z "$left" ] || { echo "FAILED: these files could not be deleted and are still there:$left. The copies are in $dest."; exit 1; }
-     if rmdir "$dest" 2>/dev/null; then echo "Done: none of the three files was present."; else echo "Done: the files are deleted; the copies are in $dest."; fi
+     echo "Done: the files are deleted; the copies are in $dest."
    )
    ```
 
