@@ -1056,6 +1056,44 @@ unit changes.
 - The status page has no "recent" tile. Until the web app is rebuilt (as
   in step 2 of round 9), an old bundle shows that tile without data.
 
+Then put the new code in place. Until then the running dashboard still
+serves the removed status route.
+
+1. **Install the new code.** Build and install the new binary
+   (`./tools/build.sh`), then rebuild the web app:
+
+   ```sh
+   (cd nucleus-dashboard/web && npm install && npm run build)
+   ```
+
+   If `NUCLEUS_DASHBOARD_WEB_DIST` is set, copy the new bundle into that
+   folder, as in step 2 of round 9.
+2. **Restart the dashboard job.** `build.sh` restarts a loaded or active
+   dashboard job, but before the web app is rebuilt. Restart it again,
+   with the commands of step 2 of round 9. From the workspace root:
+
+   ```sh
+   prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+   # Mac:
+   launchctl kickstart -k "gui/$(id -u)/$prefix.nucleus-dashboard"
+   # Linux: nucleus-dashboard.service, or for another prefix that prefix
+   # with . as -, then -dashboard.service
+   unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+   systemctl --user restart "$unit-dashboard.service"
+   ```
+
+   Reload every dashboard tab opened before the restart.
+3. **Check the removed route.** Run
+   `curl -s http://127.0.0.1:8092/api/dashboard/glances`. It prints
+   `{"error":"no such API route: /api/dashboard/glances"}`. 8092 is the
+   port in `nucleus.toml.example`; if `[ports] nucleus_dashboard` names
+   another port, use that one. If it prints `{}`, the old binary still
+   runs: repeat steps 1 and 2.
+4. **The WhatsApp bot needs no restart.** `build.sh` does not restart it;
+   it runs the code it loaded at its start. Round 10 changes only comments
+   and tests under `messaging/whatsapp/src`, so the code it runs is the
+   same as at the end of round 9.
+
 ### Remove installed ADR-040 hooks
 
 Run these commands to remove the approvals hooks.
