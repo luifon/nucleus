@@ -9,7 +9,6 @@ pub mod instance;
 pub mod models;
 pub mod secrets;
 pub mod session_send;
-pub mod usage;
 pub mod vault_search;
 pub mod vault_sync;
 pub mod tasks;

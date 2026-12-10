@@ -212,3 +212,28 @@ fn the_needs_you_command_is_removed() {
     }
     assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
 }
+
+/// ADR-052 fourteenth round, second part: `nucleus usage` is gone, the
+/// status line command `usage limit-reading` included; the binary answers
+/// each as an unknown command, writes nothing and does not list it.
+#[test]
+fn the_usage_command_is_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap();
+    for args in [
+        &["usage", "refresh"][..],
+        &["usage", "report", "--days", "30"],
+        &["usage", "limits"],
+        &["usage", "limit-reading", "--workspace", "/nonexistent"],
+        &["usage", "--help"],
+    ] {
+        let (code, out) = run(&ws, args);
+        assert_ne!(code, 0, "{args:?}: {out}");
+        assert!(out.contains("unknown command: usage"), "{args:?}: {out}");
+    }
+    let (code, help) = run(&ws, &["--help"]);
+    assert_eq!(code, 0, "{help}");
+    assert!(!help.contains("usage <sub>"), "{help}");
+    assert!(!help.contains("token and cost"), "{help}");
+    assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
+}
