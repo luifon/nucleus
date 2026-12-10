@@ -324,8 +324,8 @@ pub struct SpawnOptions {
     pub disallowed_tools: Vec<String>,
     /// Tool patterns pre-approved without prompting the auto-mode
     /// classifier — passed through as `--allowed-tools`. Use for MCP
-    /// tools the persona is expected to call repeatedly (e.g.
-    /// `mcp__claude_ai_Google_Calendar__create_event` for JARVIS).
+    /// tools a session is expected to call repeatedly. No profile sets it
+    /// since the inbox sweep was removed (ADR-052 round 14).
     pub allowed_tools: Vec<String>,
     /// Extra dirs claude is allowed to touch (`--add-dir`).
     pub add_dirs: Vec<PathBuf>,

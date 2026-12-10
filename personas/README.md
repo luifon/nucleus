@@ -7,7 +7,7 @@ committed — whatever fits the operator's privacy posture.
 
 ## How it works
 
-Each conversational venue (WhatsApp, Gmail) reads
+Each conversational venue (since ADR-052's round 14 only WhatsApp) reads
 a `NUCLEUS_PERSONA_<VENUE>` env var from `.env`. The value is a slug
 (e.g. `assistant`, `robot`) that resolves to `personas/<slug>.md` at
 spawn time. The helper `nucleus_core::config::resolve_persona()`
@@ -49,11 +49,10 @@ content for Claude.
    come from `CLAUDE.md`, which is auto-loaded into every session.
 3. Set the venue's env var in `.env`:
    - `NUCLEUS_PERSONA_WHATSAPP=<slug>`
-   - `NUCLEUS_PERSONA_GMAIL=<slug>`
 4. Restart the affected bot(s) so the new persona resolves.
 
-The same slug can be reused across venues for a unified voice, or each
-venue can point at its own.
+The same slug can be reused across contexts for a unified voice, or each
+context can point at its own (see the overrides below).
 
 ## Shipped templates
 

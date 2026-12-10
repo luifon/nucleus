@@ -13,8 +13,6 @@
 //!   cannot reach `Session::spawn` through a profile without the configured
 //!   security posture. There's an `extend_disallowed_tools` (add-only), but
 //!   no setter.
-//! - MCP-gated sessions take their `allowed_tools` as a constructor
-//!   argument, so "gated" can't be constructed ungated.
 
 use crate::claude::PermissionMode;
 use crate::claude_session::{
@@ -32,7 +30,7 @@ pub struct ProfileContext<'a> {
     pub workspace_root: &'a Path,
     /// `settings.claude` — permission_mode + disallowed_tools.
     pub claude: &'a ClaudeConfig,
-    /// Venue-based tmux session name (Rule 7), e.g. `nucleus-gmail`.
+    /// Venue-based tmux session name (Rule 7), e.g. `nucleus-distiller`.
     pub tmux_session: &'a str,
     /// Registry agent name for the run-log (ADR-016).
     pub agent_label: &'a str,
@@ -118,16 +116,6 @@ impl SessionProfile {
             },
             daily_key: None,
         }
-    }
-
-    /// One-shot gated on specific MCP tools (gmail metabolism, calendar
-    /// fire). = agentic + `--allowed-tools` pre-approval. The list is a
-    /// required argument, not an override, so "MCP-gated" can't be
-    /// constructed ungated.
-    pub fn one_shot_mcp(ctx: &ProfileContext, allowed_tools: Vec<String>) -> Self {
-        let mut p = Self::one_shot_agentic(ctx);
-        p.spawn.allowed_tools = allowed_tools;
-        p
     }
 
     /// One-shot with no tools at all: a model reads the message and answers
@@ -393,7 +381,6 @@ mod tests {
         for profile in [
             SessionProfile::one_shot_utility(&ctx),
             SessionProfile::one_shot_agentic(&ctx),
-            SessionProfile::one_shot_mcp(&ctx, vec!["mcp__x__y".into()]),
         ] {
             let (spawn, ask) = profile.into_parts();
             assert!(ask.await_turn_complete, "one-shots must be end_turn-gated");
