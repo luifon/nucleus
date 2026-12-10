@@ -1056,9 +1056,10 @@ uses it) stay.
 ## Consequences
 
 **At install after round 14.** The README section "Install round 14"
-covers both parts in one run on each machine: the steps to install the
-new binary and rebuild the web app, to stop and remove the
-`gmail-metabolism` job, to restart and check the dashboard (the removed
+covers both parts in one run on each machine: the steps to stop and
+remove the `gmail-metabolism` job (first: on Linux the job check at the
+end of `tools/build.sh` fails while its units are installed), to install
+the new binary and rebuild the web app, to restart and check the dashboard (the removed
 Usage and Status routes answer `404`), to check that `nucleus
 gmail-metabolism` and `nucleus usage` are unknown commands, and the
 settings to delete (`[gmail]`, `[usage]` and `usage_guard`, each a

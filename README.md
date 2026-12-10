@@ -1349,30 +1349,14 @@ The terminal session runs the steps below once on each machine (a Mac
 with launchd, Linux with systemd), in this order, from the workspace
 root. Each block works in bash and in zsh. No step deletes a data file.
 
-1. **Install the new code.** Build and install the new binary, then
-   rebuild the web app (the Usage and Status pages left it):
-
-   ```sh
-   (
-     ./tools/build.sh || { rc=$?; echo "FAILED: the binary install (./tools/build.sh) ended with exit status $rc. The web app was not rebuilt. Read the lines above, fix the cause, then run this step again."; exit 1; }
-     cd nucleus-dashboard/web || { echo "FAILED: there is no folder nucleus-dashboard/web: run this block from the workspace root."; exit 1; }
-     npm install || { rc=$?; echo "FAILED: npm install ended with exit status $rc. The binary is installed; the web app was not rebuilt. Run this step again."; exit 1; }
-     npm run build || { rc=$?; echo "FAILED: the web build (npm run build) ended with exit status $rc. The binary is installed; the web app is not rebuilt. Run this step again."; exit 1; }
-     echo "Done: the new binary is installed and the web app is rebuilt."
-   )
-   ```
-
-   Each part runs only when the part before it succeeded. The block ends
-   with `Done:` and exit code 0, or with one line that starts with
-   `FAILED:`, names the part that failed, and exit code 1. Do not go on
-   with step 2 after a `FAILED:` line.
-
-   If `NUCLEUS_DASHBOARD_WEB_DIST` is set (in `.env` or in the dashboard
-   job's environment), the dashboard serves that folder instead: after
-   the block ends with `Done:`, copy the new bundle into it,
-   `cp -R nucleus-dashboard/web/dist/. <that folder>/`. The check in step
-   5 fails when the dashboard still serves the old bundle.
-2. **Stop and remove the inbox-sweep job.** Run only the block for your
+1. **Stop and remove the inbox-sweep job.** This step comes before the
+   install (step 3): on Linux, `tools/build.sh` ends with the job check
+   (`tools/systemd/check.sh`), which fails while the inbox-sweep units
+   are installed with their timer disabled or with a failed last sweep,
+   so the install would stop there every time. The removal uses only
+   this checkout's job installer, which this round does not change, and
+   the binary installed now (the build before this round); it does not
+   need the new binary. Run only the block for your
    machine. Each block hands the job to the job installer
    (`--remove-job gmail-metabolism`), which checks the files and the
    loaded job before it stops or deletes anything. To see first what it
@@ -1421,7 +1405,8 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    error and that unit's file stays. Then it reloads the user manager.
 
    With a custom `NUCLEUS_LAUNCHD_PREFIX`, either installer reads the
-   names from `target/release/nucleus`, which step 1 installed. If the
+   names from the installed `target/release/nucleus`; the build before
+   this round gives the same names as the new one. If the
    installer refuses a file as unowned (an older installer wrote it
    without the ownership marker), it changed nothing: decide by reading
    the file, as for the service watch at the start of "Remove features
@@ -1429,7 +1414,7 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    job stopped, its tmux session may be left: `tmux kill-session -t
    nucleus-gmail` closes it (it answers `can't find session` when there
    is none).
-3. **Check that the job is gone.** On a Mac:
+2. **Check that the job is gone.** On a Mac:
 
    ```sh
    (
@@ -1444,7 +1429,7 @@ root. Each block works in bash and in zsh. No step deletes a data file.
        *) echo "launchctl print ended with exit status $rc: the state of $label is not known"; ok=no ;;
      esac
      if [ -e "$plist" ] || [ -L "$plist" ]; then echo "still there: $plist"; ok=no; else echo "no file: $plist"; fi
-     [ "$ok" = yes ] || { echo "CHECK FAILED: the inbox-sweep job is not gone. Run step 2 again and read its lines."; exit 1; }
+     [ "$ok" = yes ] || { echo "CHECK FAILED: the inbox-sweep job is not gone. Run step 1 again and read its lines."; exit 1; }
      echo "Check passed: the inbox-sweep job is gone."
    )
    ```
@@ -1465,7 +1450,7 @@ root. Each block works in bash and in zsh. No step deletes a data file.
        else echo "still known to the user manager: $u (LoadState=$load, ActiveState=$active)"; ok=no; fi
        if [ -e "$dir/$u" ] || [ -L "$dir/$u" ]; then echo "still there: $dir/$u"; ok=no; fi
      done
-     [ "$ok" = yes ] || { echo "CHECK FAILED: the inbox-sweep units are not gone. Run step 2 again and read its lines."; exit 1; }
+     [ "$ok" = yes ] || { echo "CHECK FAILED: the inbox-sweep units are not gone. Run step 1 again and read its lines."; exit 1; }
      echo "Check passed: the inbox-sweep units are gone."
    )
    ```
@@ -1476,6 +1461,30 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    code 1. A `launchctl` or `systemctl` command that fails (for example
    `Failed to connect to bus`) fails the check too: it does not count as
    a job that is gone.
+3. **Install the new code.** Do this only after the check in step 2
+   passed. Build and install the new binary, then rebuild the web app
+   (the Usage and Status pages left it):
+
+   ```sh
+   (
+     ./tools/build.sh || { rc=$?; echo "FAILED: the binary install (./tools/build.sh) ended with exit status $rc. The web app was not rebuilt. Read the lines above, fix the cause, then run this step again."; exit 1; }
+     cd nucleus-dashboard/web || { echo "FAILED: there is no folder nucleus-dashboard/web: run this block from the workspace root."; exit 1; }
+     npm install || { rc=$?; echo "FAILED: npm install ended with exit status $rc. The binary is installed; the web app was not rebuilt. Run this step again."; exit 1; }
+     npm run build || { rc=$?; echo "FAILED: the web build (npm run build) ended with exit status $rc. The binary is installed; the web app is not rebuilt. Run this step again."; exit 1; }
+     echo "Done: the new binary is installed and the web app is rebuilt."
+   )
+   ```
+
+   Each part runs only when the part before it succeeded. The block ends
+   with `Done:` and exit code 0, or with one line that starts with
+   `FAILED:`, names the part that failed, and exit code 1. Do not go on
+   with step 4 after a `FAILED:` line.
+
+   If `NUCLEUS_DASHBOARD_WEB_DIST` is set (in `.env` or in the dashboard
+   job's environment), the dashboard serves that folder instead: after
+   the block ends with `Done:`, copy the new bundle into it,
+   `cp -R nucleus-dashboard/web/dist/. <that folder>/`. The check in step
+   5 fails when the dashboard still serves the old bundle.
 4. **Restart the dashboard job.** `build.sh` restarts a loaded or active
    dashboard job, but before the web app is rebuilt. Restart it again.
    Run only the block for your machine.
@@ -1535,7 +1544,7 @@ root. Each block works in bash and in zsh. No step deletes a data file.
        echo "$code / (expected 200; curl exit status $rc): the dashboard does not serve its page"
        ok=no
      fi
-     [ "$ok" = yes ] || { echo "CHECK FAILED: run steps 1 and 4 again (with the copy of step 1 when NUCLEUS_DASHBOARD_WEB_DIST is set), then this check; if it fails again, read memory/nucleus-dashboard.log."; exit 1; }
+     [ "$ok" = yes ] || { echo "CHECK FAILED: run steps 3 and 4 again (with the copy of step 3 when NUCLEUS_DASHBOARD_WEB_DIST is set), then this check; if it fails again, read memory/nucleus-dashboard.log."; exit 1; }
      echo "Check passed."
    )
    ```
@@ -1579,7 +1588,7 @@ root. Each block works in bash and in zsh. No step deletes a data file.
      if [ "$rc" != 0 ]; then printf '%s\n' "$listing"; echo "FAILED: ./target/release/nucleus --help ended with exit status $rc."; exit 1; fi
      printf '%s\n' "$listing" | grep -q '^Usage: nucleus ' || { printf '%s\n' "$listing"; echo "FAILED: ./target/release/nucleus --help did not print the command list."; exit 1; }
      left="$(printf '%s\n' "$listing" | grep -E '^[[:space:]]+(gmail-metabolism|usage)([[:space:]]|$)')"
-     if [ -n "$left" ]; then printf '%s\n' "$left"; echo "FAILED: ./target/release/nucleus still lists the commands above: it is the build before this round. Run step 1 again."; exit 1; fi
+     if [ -n "$left" ]; then printf '%s\n' "$left"; echo "FAILED: ./target/release/nucleus still lists the commands above: it is the build before this round. Run step 3 again."; exit 1; fi
      echo "Check passed: the command list names neither gmail-metabolism nor usage."
    )
    ```
@@ -1591,7 +1600,7 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    the list. The new build answers either command with the usual
    unknown-command answer (`Error: unknown command: gmail-metabolism`,
    `Error: unknown command: usage`, exit status 1).
-7. **Delete the settings.** Do this only after step 1: the previous
+7. **Delete the settings.** Do this only after step 3: the previous
    binary does not load a `nucleus.toml` without `[gmail]`.
    - In `nucleus.toml`, delete the `[gmail]` section with everything
      under it (`metabolism_cron`, `killlist_auto_promote_threshold`, or
