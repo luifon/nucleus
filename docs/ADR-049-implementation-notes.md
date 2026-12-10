@@ -3950,6 +3950,7 @@ records the corrections and the runs that verified them.
   was observed (`touch`'s status, whether the file exists on the host).
   Test (every platform, with pinned stand-ins for bubblewrap):
   `the_probe_needs_a_write_inside_and_refusals_outside`.
+  2026-12-10 (ADR-052, twelfth round): `TOUCH_PATHS`, `ProbeFailure`, the probe and its test are gone.
 - **CA certificates.** `sandbox::command::CERT_READ` binds, when it
   exists, the folder the CA files under `/etc` point into:
   `/var/lib/ca-certificates` on openSUSE (`/etc/ssl/ca-bundle.pem` and

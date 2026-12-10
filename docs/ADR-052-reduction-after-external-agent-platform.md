@@ -813,6 +813,14 @@ one commit.
 sessions that only the deleted files named may show without a label once
 `usage.db` is built again.
 
+2026-12-10, twelfth round: the sandbox probe that this round left without
+a caller is removed: `sandbox::command::probe`, `touch_inside`,
+`TOUCH_PATHS`, `ProbeFailure` and `Private`, with the probe's test. The
+test of review S-08 (`a_changed_sandbox_tool_is_never_started`) now starts
+the pinned tool the way the task runners do, through
+`Mechanism::program()`. The command sandbox the task runners use stays.
+Round 12 needs no install step of its own; it goes with the next install.
+
 ## Consequences
 
 **At install after round 11.** The README section "Install round 11"
