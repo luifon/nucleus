@@ -1353,13 +1353,25 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    rebuild the web app (the Usage and Status pages left it):
 
    ```sh
-   ./tools/build.sh
-   (cd nucleus-dashboard/web && npm install && npm run build)
+   (
+     ./tools/build.sh || { rc=$?; echo "FAILED: the binary install (./tools/build.sh) ended with exit status $rc. The web app was not rebuilt. Read the lines above, fix the cause, then run this step again."; exit 1; }
+     cd nucleus-dashboard/web || { echo "FAILED: there is no folder nucleus-dashboard/web: run this block from the workspace root."; exit 1; }
+     npm install || { rc=$?; echo "FAILED: npm install ended with exit status $rc. The binary is installed; the web app was not rebuilt. Run this step again."; exit 1; }
+     npm run build || { rc=$?; echo "FAILED: the web build (npm run build) ended with exit status $rc. The binary is installed; the web app is not rebuilt. Run this step again."; exit 1; }
+     echo "Done: the new binary is installed and the web app is rebuilt."
+   )
    ```
 
+   Each part runs only when the part before it succeeded. The block ends
+   with `Done:` and exit code 0, or with one line that starts with
+   `FAILED:`, names the part that failed, and exit code 1. Do not go on
+   with step 2 after a `FAILED:` line.
+
    If `NUCLEUS_DASHBOARD_WEB_DIST` is set (in `.env` or in the dashboard
-   job's environment), the dashboard serves that folder instead: copy the
-   new bundle into it, `cp -R nucleus-dashboard/web/dist/. <that folder>/`.
+   job's environment), the dashboard serves that folder instead: after
+   the block ends with `Done:`, copy the new bundle into it,
+   `cp -R nucleus-dashboard/web/dist/. <that folder>/`. The check in step
+   5 fails when the dashboard still serves the old bundle.
 2. **Stop and remove the inbox-sweep job.** Run only the block for your
    machine. On a machine that never had the job, each block ends without
    an error.
