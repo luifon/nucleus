@@ -227,7 +227,7 @@ mod tests {
         for s in ["tasks.db-wal", "tasks.db-shm", "tasks.db-journal"] {
             assert_eq!(access(s), Some(Access::SignerRead), "{s}");
         }
-        for s in ["backup_offsite.db", "swarm.db", "machine_state.db", "chore_state_machine.db", "swarm.db-wal", "usage.db-shm"] {
+        for s in ["backup_offsite.db", "swarm.db", "machine_state.db", "chore_state_machine.db", "swarm.db-wal", "chore_state_machine.db-shm"] {
             assert_eq!(access(s), Some(Access::Private), "{s}");
         }
         for s in ["node.log", "authorization-epoch.json", ".tasks.db.place-00", "tasks.db.recv-1", "generations.lock"] {

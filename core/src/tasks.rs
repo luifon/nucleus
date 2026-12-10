@@ -181,7 +181,7 @@ pub struct Task {
     /// `read-only` or `code`.
     pub profile: String,
     /// The agent profile the worker session runs as (ADR-042): its label
-    /// for the run log and usage attribution (ADR-016, ADR-034). `None`:
+    /// for the run log (ADR-016). `None`:
     /// the generic `tasks` label.
     pub agent_label: Option<String>,
 
@@ -288,7 +288,7 @@ pub struct NewTask {
 /// The agent profile of a task's worker (ADR-042 §3.6, §7).
 #[derive(Debug, Clone)]
 pub struct TaskAgent {
-    /// The run-log and usage label (`engineer-<name>`): a lowercase
+    /// The run-log label (`engineer-<name>`): a lowercase
     /// kebab-case name.
     pub label: String,
     /// Text appended to the worker's system prompt (the profile's
@@ -1501,7 +1501,7 @@ async fn note_answered(pool: &SqlitePool, task_id: &str, chunk: &str, requested:
 }
 
 /// The model named by the first assistant record in `chunk` (a transcript
-/// part), as the usage reader reads it (`usage::claude`).
+/// part).
 fn answered_model(chunk: &str) -> Option<String> {
     chunk.lines().find_map(|l| {
         if !l.contains("\"assistant\"") {

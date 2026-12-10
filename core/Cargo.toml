@@ -31,7 +31,6 @@ figment = { workspace = true }
 dotenvy = { workspace = true }
 uuid = { workspace = true }
 regex = { workspace = true }
-memchr = "2"
 libc = "0.2"
 reqwest = { workspace = true }
 # ADR-049 S5: the clone route takes over its connection (HTTP upgrade).

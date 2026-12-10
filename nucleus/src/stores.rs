@@ -277,7 +277,6 @@ async fn migrate(root: &Path) -> Result<()> {
         core::chore_state::open_machine(root)
     );
     store!(core::tasks::SCHEMA, core::tasks::open(root));
-    store!(core::usage::schema::SCHEMA, core::usage::open(root));
     store!(core::vault::check::SCHEMA, core::vault::check::open(root));
     store!(core::vault::index::SCHEMA, async {
         Ok(core::vault::index::Writer::open(root).await?.pool().clone())
@@ -423,12 +422,51 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir(root.join("memory")).unwrap();
-        for db in ["memory/intake.db", "memory/work.db", "memory/news.db", "memory/session_index.db", "memory/chat.db"] {
+        for db in ["memory/intake.db", "memory/work.db", "memory/news.db", "memory/session_index.db", "memory/chat.db", "memory/usage.db"] {
             std::fs::write(root.join(db), b"archived data").unwrap();
         }
         migrate(root).await.unwrap();
-        for db in ["memory/intake.db", "memory/work.db", "memory/news.db", "memory/session_index.db", "memory/chat.db"] {
+        for db in ["memory/intake.db", "memory/work.db", "memory/news.db", "memory/session_index.db", "memory/chat.db", "memory/usage.db"] {
             assert_eq!(std::fs::read(root.join(db)).unwrap(), b"archived data");
         }
+    }
+
+    /// ADR-052 fourteenth round, second part: `memory/usage.db` as an older
+    /// build left it (a real database with its own ledger, whose versions
+    /// this build does not know, and its journal files) is not a store of
+    /// this build. `migrate`, `pending` and `copy` run without an error and
+    /// leave the files as they were; nothing is copied.
+    #[tokio::test]
+    async fn a_usage_db_left_by_an_older_build_is_not_a_store() {
+        core::migrate::install_registry(crate::schemas::ALL);
+        assert!(crate::schemas::ALL.iter().all(|s| s.db != "memory/usage.db"));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("memory")).unwrap();
+        let usage = root.join("memory/usage.db");
+        {
+            let c = Connection::open(&usage).unwrap();
+            c.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, 'usage', 'then'), (2, 'limit readings', 'then'), (900, 'newer', 'then');
+                 CREATE TABLE usage_rows (key TEXT PRIMARY KEY, tokens INTEGER);
+                 INSERT INTO usage_rows VALUES ('a', 1);",
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("memory/usage.db-wal"), b"").unwrap();
+        std::fs::write(root.join("memory/usage.db-shm"), b"shm").unwrap();
+        let files = ["memory/usage.db", "memory/usage.db-wal", "memory/usage.db-shm"];
+        let before: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(root.join(f)).unwrap()).collect();
+
+        migrate(root).await.unwrap();
+        let changes = pending(root, crate::schemas::ALL).unwrap();
+        assert!(changes.is_empty(), "every store is current and usage.db is not listed");
+        let dir = root.join("memory/backups/pre-install-test");
+        assert!(copy(root, &changes, &dir).unwrap().is_empty());
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing is copied");
+
+        let after: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(root.join(f)).unwrap()).collect();
+        assert_eq!(after, before, "usage.db and its journal files are unchanged");
     }
 }

@@ -10,7 +10,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const OUTPUT_MAX_BYTES: usize = 256 * 1024;
 pub const HOME_DIR: &str = "opencode-home";
-pub const USAGE_DIR: &str = "memory/opencode-run-usage";
 /// V2's core is itself plugins. No package plugin, discovery, MCP, remote
 /// configuration, update, web tool, or other provider is enabled. See the
 /// per-id source/effect table in the C7 implementation notes.

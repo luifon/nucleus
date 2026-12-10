@@ -79,11 +79,11 @@ setup_sandbox
 seed_installed
 stub_check
 mkdir -p "$REPO/memory"; printf 'abc1234\n' > "$REPO/memory/installed-commit"
-FAKE_PENDING="memory/tasks.db 7 -> 8,memory/usage.db 3 -> 4" run_script "$BUILD" --no-job-check
+FAKE_PENDING="memory/tasks.db 7 -> 8,memory/vault_index.db 3 -> 4" run_script "$BUILD" --no-job-check
 assert_eq "$RC" 0
 set_dir="$(copy_sets)"
 assert_matches "$set_dir" "^pre-install-[0-9]{8}-[0-9]{6}$"
-assert_eq "$(cd "$REPO/memory/backups/$set_dir" && ls -1 | xargs)" "PREVIOUS_COMMIT tasks.db usage.db"
+assert_eq "$(cd "$REPO/memory/backups/$set_dir" && ls -1 | xargs)" "PREVIOUS_COMMIT tasks.db vault_index.db"
 assert_eq "$(cat "$REPO/memory/backups/$set_dir/PREVIOUS_COMMIT")" "abc1234"
 assert_contains "$OUT" "databases this build changes:"
 assert_contains "$OUT" "memory/tasks.db 7 -> 8"

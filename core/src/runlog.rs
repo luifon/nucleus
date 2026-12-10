@@ -162,22 +162,6 @@ fn project_root(workspace: &Path) -> PathBuf {
     workspace.join("fixture-claude-projects")
 }
 
-/// Session id → agent, from every agent's `runs.jsonl` (usage
-/// attribution, ADR-034).
-pub fn load_agent_map(workspace_root: &Path) -> std::collections::HashMap<String, String> {
-    let mut agents = std::collections::HashMap::new();
-    let Ok(dirs) = std::fs::read_dir(workspace_root.join("memory/logs")) else { return agents };
-    for dir in dirs.flatten() {
-        let Ok(content) = std::fs::read_to_string(dir.path().join("runs.jsonl")) else { continue };
-        for row in content.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
-            if let (Some(id), Some(agent)) = (row["session_id"].as_str(), row["agent"].as_str()) {
-                agents.insert(id.to_owned(), agent.to_owned());
-            }
-        }
-    }
-    agents
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,20 +192,6 @@ mod tests {
             ok: None,
             claude_version: None,
         }
-    }
-
-    #[test]
-    fn the_agent_map_reads_every_agents_run_log() {
-        let ws = tmp_workspace();
-        record_start(&ws, &row("s-1", "/t1")).unwrap();
-        let mut other = row("s-2", "/t2");
-        other.agent = "whatsapp".into();
-        record_start(&ws, &other).unwrap();
-        let map = load_agent_map(&ws);
-        assert_eq!(map.get("s-1").map(String::as_str), Some("test-agent"));
-        assert_eq!(map.get("s-2").map(String::as_str), Some("whatsapp"));
-        assert!(load_agent_map(&ws.join("missing")).is_empty());
-        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

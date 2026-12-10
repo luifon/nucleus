@@ -12,7 +12,6 @@
 //! - [`runlog`] — per-agent run-log index over Claude transcripts (ADR-016).
 //! - [`skills`] — shared SKILL.md discovery/parse/validate (ADR-008/017).
 //! - [`timestamp`] — the canonical sortable text form for stored timestamps.
-//! - [`usage`] — token and estimated-cost accounting over transcripts (ADR-034).
 //! - [`vault`] — vault search index and vault check over the Obsidian vault (ADR-035).
 
 pub mod agent_msg;
@@ -36,7 +35,6 @@ pub mod pinned_tool;
 pub mod command_output;
 pub mod memory;
 pub mod memory_files;
-pub mod memdir;
 pub mod migrate;
 pub mod models;
 /// Structural source scans for the invariant tests (S3-08).
@@ -58,7 +56,6 @@ pub mod session_settings;
 pub mod skills;
 pub mod tasks;
 pub mod timestamp;
-pub mod usage;
 pub mod vault;
 pub mod turn_tracker;
 pub mod whatsapp_queue;

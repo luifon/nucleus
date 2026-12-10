@@ -98,9 +98,9 @@ fn the_example_table_is_valid() {
 /// source outside this module names a model id. Exempt: this module and
 /// its tests, every test (files named `tests.rs` or `*.test.ts(x)`, files
 /// under a `tests/` folder, and the part of a Rust file from its first
-/// `#[cfg(test)]` on, where its test module is), and the usage pricing
-/// table (`core/src/usage/pricing.rs`), whose rows are prices per model as
-/// the vendors publish them, not a choice of model.
+/// `#[cfg(test)]` on, where its test module is). (The usage pricing table,
+/// once exempt, was removed with the usage accounting, ADR-052 fourteenth
+/// round, second part.)
 /// A model id: a full id of a vendor, or a Claude Code alias given to
 /// `--model` (review C2-06).
 fn model_id() -> regex::Regex {
@@ -234,14 +234,13 @@ fn text_findings(rel: &str, text: &str) -> Vec<String> {
 }
 
 /// The repository-wide rule (review C2-06): no production source outside
-/// the pricing table names a model. Rust files are parsed and only their
+/// this module names a model. Rust files are parsed and only their
 /// `#[cfg(test)]` items are left out; TypeScript, shell and JavaScript
 /// scripts, `*.example` templates and `tools/jobs.toml` are read whole,
 /// except test files.
 #[test]
 fn no_source_outside_the_table_names_a_model() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let exempt = ["core/src/usage/pricing.rs"];
     let skip_dirs = ["target", "node_modules", ".git", "dist", "generated", ".nucleus", "memory", "docs"];
     let mut found = Vec::new();
     let mut scanned = 0;
@@ -259,7 +258,7 @@ fn no_source_outside_the_table_names_a_model() {
                 continue;
             }
             let rel = p.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
-            if name == "tests.rs" || name.contains(".test.") || name.ends_with(".d.ts") || exempt.contains(&rel.as_str()) {
+            if name == "tests.rs" || name.contains(".test.") || name.ends_with(".d.ts") {
                 continue;
             }
             let rust = name.ends_with(".rs");
