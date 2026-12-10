@@ -1450,8 +1450,11 @@ root. Each block works in bash and in zsh. No step deletes a data file.
    the file, as for the service watch at the start of "Remove features
    retired by ADR-052", not by a script. If a sweep was running when the
    job stopped, its tmux session may be left: `tmux kill-session -t
-   nucleus-gmail` closes it (it answers `can't find session` when there
-   is none).
+   '=nucleus-gmail'` closes it. The `=` makes tmux accept only a session
+   of exactly that name, never another session whose name starts with
+   it (such as `nucleus-gmail-notes`); keep the quotes, which zsh needs
+   for a word that starts with `=`. When there is no such session, tmux
+   answers `can't find session`.
 2. **Check that the job is gone.** On a Mac:
 
    ```sh
