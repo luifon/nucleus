@@ -2,6 +2,8 @@
 
 **Status:** Accepted (2026-09-24) — Implemented (2026-09-24)
 
+**2026-12-10:** ADR-052's eleventh round stopped the label reads of the frozen stores `chat.db`, `session_index.db` and `reminders.db`, and the refresh of `reminders_meta` from `reminders.db`. The label sources are now `discord.db`, `whatsapp.db`, `jobs.db`, the run logs and `tasks.db`. Labels, reminder ids and `reminders_meta` rows already in `usage.db` stay; a session that only the frozen stores named shows without a label when `usage.db` is built again. The text below describes the earlier sources.
+
 **Builds on / touches:**
 - [[ADR-015]] — the dashboard gains a `/usage` surface in the observability group.
 - [[ADR-016]] — agent labels come from the run-log (`memory/logs/<agent>/runs.jsonl`); the registry's `launchd-cron` agents are the scheduled jobs on the recurring-cost table.

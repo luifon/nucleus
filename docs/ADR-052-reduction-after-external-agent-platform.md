@@ -684,7 +684,8 @@ removal. Each removal is its own commit.
   wire type `Glances`, the status page's "recent" tile and its polling.
   The route now gets the JSON 404 of an unknown API path.
 - `Settings.public_urls.containers`. No Rust code read it. The `.env` key
-  `NUCLEUS_CONTAINERS_PUBLIC_URL` stays: `tools/cloudflared/` uses it.
+  `NUCLEUS_CONTAINERS_PUBLIC_URL` stays: `tools/cloudflared/` uses it
+  (2026-12-10, eleventh round: both removed).
 - The `nucleus.toml` key `[distiller] cron`. No code read it, nor any
   other `[distiller]` key; the distiller's schedule is its job in
   `tools/jobs.toml`. It is removed from `nucleus.toml.example` with its
@@ -745,7 +746,79 @@ shows the "recent" tile, which had nothing to show. An operator who ran
 `tools/syncthing/setup.sh` before keeps the `nucleus-news-feed` share
 until he removes it; nothing writes it.
 
+## Eleventh round (2026-12-10)
+
+The tenth round left out the parts whose live use was still being asked
+of the operator. The operator's answers of 2026-12-09, read on both
+installs, say that the parts below are not used. Each was checked again
+with a search of the tree before its removal. Each removal is its own
+commit. The round starts with the calendar file work of ADR-054, merged as
+one commit.
+
+**Removed.**
+
+- `nucleus home calendar`, `nucleus home study` and `nucleus home vault`,
+  the terminal versions of the Home feeds. Nothing called them: the
+  Obsidian plugin runs `nucleus needs-me`, the reader app and a study
+  script directly, and the Home page uses the dashboard's `/api/home`
+  routes, which stay with the `home` library.
+- The personas `personas/alfred.md` and `personas/jarvis.md`. Neither
+  install's settings choose them. `assistant`, `robot` and the
+  `.example` templates stay.
+- `nucleus needs-me reminder-fired` and `reminder-fired-batch`, the Mac's
+  path that sent them to the homelab program, and
+  `series::reminder_fired`. Nothing called them since the fourth round.
+  They never carried an operation id, so no record in the ledger's
+  `operations` table names them; a test shows that a record under a
+  removed command name would still leave the list readable. A series
+  whose trigger is a reminder is still stored and files nothing. The
+  ledger's tables are unchanged.
+- `tools/hooks/uninstall-approvals.sh`, its test and the README steps
+  that ran it. Both installs no longer have the ADR-040 hooks.
+- `nucleus sandbox doctor`, the `sandbox::doctor` module and
+  `sandbox::command::doctor_line`. Nobody runs it and nothing calls it.
+  The command sandbox itself (`RunnerSandbox`, `COMMAND_MARKER`,
+  `new_token`) stays: the task runners use it. `sandbox::command::probe`
+  and `Private` now have no caller outside their tests.
+- The usage code's label reads of the frozen stores: `chat.db`,
+  `session_index.db` and `reminders.db`, and the refresh of
+  `reminders_meta` from `reminders.db`. The other label sources
+  (`discord.db`, `whatsapp.db`, `jobs.db`, the run logs, `tasks.db`) stay.
+  The `usage.db` schema is unchanged; labels, reminder ids and
+  `reminders_meta` rows already in it stay. The code does not delete the
+  three files; the README section "Install round 11" deletes them on each
+  install.
+- `tools/cloudflared/` and `tools/netwatch/` with their tests, the
+  `.gitignore` lines and the backup path for `tools/cloudflared/*.yaml`,
+  the `.env` key `NUCLEUS_CONTAINERS_PUBLIC_URL`, and the tunnel section
+  of `tools/healthcheck.sh`. No install runs a tunnel from these files or
+  runs the network watchdog. The backup path `~/.cloudflared` stays: it is
+  a credential location, not a repository file.
+
+**Kept on purpose.**
+
+- `nucleus home attention`. An operator-local producer outside the
+  repository may still read it; whether it does is being asked of the
+  operator. It goes in a later round if the answer is no.
+- `tools/caddy/dns-point.sh`. `tools/caddy/install.sh` does not call it,
+  but it is the rollback that points the dashboard back at the Mac
+  fallback, which stays.
+- The Status page with its tunnel probe, the Usage page and the focus
+  timer, until the operator answers whether they are still opened.
+- The bot's `work_inbound` table: the terminal session's WhatsApp watch
+  reads it.
+- `tools/launchd/check.sh --start` is not changed in this round.
+
+**What the operator loses.** Nothing in use. On the Usage page, older
+sessions that only the deleted files named may show without a label once
+`usage.db` is built again.
+
 ## Consequences
+
+**At install after round 11.** The README section "Install round 11"
+lists the setting to delete, the steps to install and check the new code,
+and the frozen stores to delete after the check. No job or unit changes;
+the WhatsApp bot needs no restart.
 
 **At install after round 10.** The README section "Remove round 10
 settings" lists the setting to delete. No job or unit changes.
@@ -833,6 +906,7 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
 | ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. Amended 2026-12-08 (eighth round): the unused Rust compaction lock was removed; the bot's lock and `tools/restart-bots.sh` are unchanged. |
 | ADR-031 | Withdrawn 2026-12-07 (sixth round). The news fetcher and page were removed. |
+| ADR-034 | Amended 2026-12-10 (eleventh round): the label reads of `chat.db`, `session_index.db` and `reminders.db` were removed; labels already in `usage.db` stay. |
 | ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
 | ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. Amended 2026-12-08 (eighth round): off-site problems are no longer on a standing list; the alerts and `nucleus backup offsite report` stay. |
@@ -847,8 +921,9 @@ with 4,239 lines added and 62,139 lines removed
 | ADR-047 | Replaced 2026-12-06. Node placement and the vault sync service were removed in round 2. |
 | ADR-048 | Withdrawn 2026-12-06. The earlier majority-election prototype had already been rolled back. |
 | ADR-049 | Replaced 2026-12-06. The swarm, role checks and forwarding were removed in round 2. |
-| ADR-051 | Amended 2026-12-09 (tenth round): the reserved Home widget id `system-lines` was removed; a settings file that names it is refused as an unknown id. |
+| ADR-051 | Amended 2026-12-09 (tenth round): the reserved Home widget id `system-lines` was removed; a settings file that names it is refused as an unknown id. Amended 2026-12-10 (eleventh round): `nucleus home calendar`, `study` and `vault` and `needs-me reminder-fired` and `reminder-fired-batch` were removed; `nucleus home attention` stays. |
 | ADR-053 | Amended 2026-12-09 (ninth round): the dashboard sets and reads no sign-in cookie any more (the `__Host-` names, the development names and the expiry of the old names were removed with the unlock); the local pages, their grants and their frame rules are unchanged. |
+| ADR-054 | Amended 2026-12-10 (eleventh round): `nucleus home calendar` was removed; the dashboard route reads the delivered file as before. |
 
 2026-12-09, ninth round: ADR-036, ADR-043, ADR-045, ADR-046, ADR-047 and
 ADR-049, and the implementation notes of ADR-043, ADR-045, ADR-046,
