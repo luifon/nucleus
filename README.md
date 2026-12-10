@@ -734,7 +734,8 @@ The `Skill` hook is gone from the repository's `.claude/settings.json`
 and from the settings Nucleus gives its sessions; restart open Claude
 Code sessions in this checkout to drop it. `memory/reminders.db` stays:
 usage accounting still reads it to name the sessions of past reminder
-fires. `memory/skill_learner.db`, the reminders and learner logs, lock
+fires (2026-12-10, round 11: not any more; see "Install round 11").
+`memory/skill_learner.db`, the reminders and learner logs, lock
 files and diaries are no longer written; keep them with the backed-up
 state or move them to the Trash.
 
@@ -819,7 +820,8 @@ were removed (ADR-052, sixth round).
   `memory/authorization-epoch.{json,lock}`. Remove them by hand after the
   new build runs well. `memory/news.db`, `memory/news-fetcher.log` and
   `memory/session_index.db` stay on disk; no code writes them
-  (`session_index.db` is still read for usage labels).
+  (`session_index.db` is still read for usage labels; 2026-12-10,
+  round 11: not any more, see "Install round 11").
 - The notch widget's news feed folder is no longer written.
   `tools/syncthing/setup.sh` (vault sync) still creates the news feed
   folder (2026-12-09, round 10: it no longer does; see "Remove round 10
@@ -841,7 +843,8 @@ the `nucleus-dashboard` job stays and keeps its unit.
   script of yours that passes it must drop it.
 - Files that stay: `memory/chat.db` stays on disk and in the backups;
   no Nucleus feature writes it, and usage accounting still reads its
-  session labels. The scheduled backup opens it for its copy and may fold
+  session labels (2026-12-10, round 11: not any more; see "Install
+  round 11"). The scheduled backup opens it for its copy and may fold
   a leftover WAL file into it; the data does not change.
   The chat's diary (`memory/diaries/chat/`) stays and the diary page
   shows it (2026-12-09: the diary page was removed; the files stay). `memory/compaction/chat.lock` exists only if the dashboard

@@ -98,7 +98,7 @@ async fn fixture() -> Fixture {
         &[user(T0, &wt), assistant("msg-w", "2026-09-02T10:00:00Z", "claude-sonnet-5", 100, 0, 0, 50, None)],
     );
 
-    // Nucleus reminder fire, in the workspace.
+    // A session of a removed reminder fire, in the workspace.
     let ws_s = ws.to_string_lossy().into_owned();
     write_lines(
         &projects.join(project::encode_cwd(&ws_s)).join("s-fire.jsonl"),
@@ -113,16 +113,39 @@ async fn fixture() -> Fixture {
         r#"{"run_id":"r1","agent":"distiller","session_id":"s-distill"}"#.to_string() + "\n",
     )
     .unwrap();
-    let rpool = crate::db::open(&ws.join("memory/reminders.db")).await.unwrap();
-    for sql in [
-        "CREATE TABLE reminders (id INTEGER PRIMARY KEY, body TEXT NOT NULL, title TEXT, cron TEXT, status TEXT, created_by TEXT, system_prompt TEXT)",
-        "CREATE TABLE reminder_fires (id INTEGER PRIMARY KEY, reminder_id INTEGER, fired_at TEXT, channel TEXT, success INTEGER, msg_id TEXT)",
-        "INSERT INTO reminders VALUES (7, '', 'Daily digest', '0 8 * * *', 'pending', 'user', 'run the digest')",
-        "INSERT INTO reminder_fires VALUES (1, 7, '2026-09-03T08:00:00Z', 'discord-home', 1, 'skill-fire:s-fire|silent')",
+    // The frozen stores of removed parts, still on disk: none of them is
+    // read for labels any more (ADR-052, eleventh round).
+    for (file, statements) in [
+        (
+            "reminders.db",
+            &[
+                "CREATE TABLE reminders (id INTEGER PRIMARY KEY, body TEXT NOT NULL, title TEXT, cron TEXT, status TEXT, created_by TEXT, system_prompt TEXT)",
+                "CREATE TABLE reminder_fires (id INTEGER PRIMARY KEY, reminder_id INTEGER, fired_at TEXT, channel TEXT, success INTEGER, msg_id TEXT)",
+                "INSERT INTO reminders VALUES (7, '', 'Daily digest', '0 8 * * *', 'pending', 'user', 'run the digest')",
+                "INSERT INTO reminder_fires VALUES (1, 7, '2026-09-03T08:00:00Z', 'discord-home', 1, 'skill-fire:s-fire|silent')",
+            ][..],
+        ),
+        (
+            "chat.db",
+            &[
+                "CREATE TABLE obsidian_chats (id INTEGER PRIMARY KEY, claude_session_id TEXT)",
+                "INSERT INTO obsidian_chats VALUES (1, 's-wt')",
+            ][..],
+        ),
+        (
+            "session_index.db",
+            &[
+                "CREATE TABLE indexed_sessions (session_id TEXT PRIMARY KEY, agent TEXT)",
+                "INSERT INTO indexed_sessions VALUES ('s-main', 'indexed-agent')",
+            ][..],
+        ),
     ] {
-        sqlx::query(sql).execute(&rpool).await.unwrap();
+        let frozen = crate::db::open(&ws.join("memory").join(file)).await.unwrap();
+        for sql in statements {
+            sqlx::query(sql).execute(&frozen).await.unwrap();
+        }
+        frozen.close().await;
     }
-    rpool.close().await;
 
     // Codex thread in beta, plus a subagent thread of it.
     let codex = base.join("codex/2026/09/01");
@@ -257,13 +280,21 @@ async fn end_to_end_refresh() {
         4
     );
 
-    // Nucleus labels.
-    let (agent, rid): (String, i64) =
-        sqlx::query_as("SELECT agent, reminder_id FROM sessions WHERE session_id='s-fire'").fetch_one(&pool).await.unwrap();
-    assert_eq!((agent.as_str(), rid), ("reminders-fire", 7));
+    // Nucleus labels: the run log labels s-distill; the frozen stores
+    // (reminders.db, chat.db, session_index.db) label nothing.
     let n = query::nucleus(&pool, 0, &fx.ws.to_string_lossy(), query::VendorFilter::All).await.unwrap();
     assert!(n.agents.iter().any(|a| a.agent == "distiller"));
-    assert_eq!(n.reminders[0].title.as_deref(), Some("Daily digest"));
+    assert!(n.reminders.is_empty());
+    for sid in ["s-fire", "s-wt", "s-main"] {
+        let (agent, rid): (Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT agent, reminder_id FROM sessions WHERE session_id=?")
+                .bind(sid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((agent, rid), (None, None), "{sid}");
+    }
+    assert_eq!(scalar_i(&pool, "SELECT COUNT(*) FROM reminders_meta").await, 0);
 
     // Views run on the data.
     let sum = query::summary(&pool, 0, query::VendorFilter::All).await.unwrap();
@@ -343,6 +374,52 @@ async fn end_to_end_refresh() {
 }
 
 // ─── lock ───────────────────────────────────────────────────────────────────
+
+/// ADR-052, eleventh round: a label and reminder id that a frozen store
+/// gave before stay in usage.db, and so do the rows of `reminders_meta`,
+/// whether the frozen files are on disk or deleted.
+#[tokio::test]
+async fn labels_from_the_frozen_stores_stay_when_the_files_go() {
+    let fx = fixture().await;
+    refresh(&fx.ws, &fx.cfg, RefreshOptions::default()).await.unwrap();
+    let pool = open(&fx.ws).await.unwrap();
+    for sql in [
+        "UPDATE sessions SET agent='reminders-fire', label_source='reminder-fire', reminder_id=7 WHERE session_id='s-fire'",
+        "UPDATE sessions SET agent='indexed-agent', label_source='session-index' WHERE session_id='s-main'",
+        "INSERT INTO reminders_meta (reminder_id, title, cron, status, created_by) VALUES (7, 'Daily digest', '0 8 * * *', 'pending', 'user')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let read = |pool: SqlitePool| async move {
+        let rows: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT session_id, agent, reminder_id FROM sessions WHERE session_id IN ('s-fire','s-main') ORDER BY session_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let meta: Option<String> =
+            sqlx::query_scalar("SELECT title FROM reminders_meta WHERE reminder_id=7").fetch_optional(&pool).await.unwrap().flatten();
+        let n = query::nucleus(&pool, 0, "", query::VendorFilter::All).await.unwrap();
+        pool.close().await;
+        (rows, meta, n.reminders.len())
+    };
+    let want = (
+        vec![
+            ("s-fire".to_string(), Some("reminders-fire".to_string()), Some(7)),
+            ("s-main".to_string(), Some("indexed-agent".to_string()), None),
+        ],
+        Some("Daily digest".to_string()),
+        1,
+    );
+    refresh(&fx.ws, &fx.cfg, RefreshOptions::default()).await.unwrap();
+    assert_eq!(read(open(&fx.ws).await.unwrap()).await, want);
+    for file in ["reminders.db", "chat.db", "session_index.db"] {
+        std::fs::remove_file(fx.ws.join("memory").join(file)).unwrap();
+    }
+    refresh(&fx.ws, &fx.cfg, RefreshOptions::default()).await.unwrap();
+    assert_eq!(read(open(&fx.ws).await.unwrap()).await, want);
+}
 
 #[tokio::test]
 async fn refresh_is_refused_while_another_holds_the_lock_and_never_steals_it() {
