@@ -132,9 +132,8 @@ cat <<EOF
 
 This machine's device ID (give it to the peer's run):  $MY_ID
 Put the API key in .env as NUCLEUS_SYNCTHING_API_KEY (it is in Syncthing's
-config.xml; GUI → Settings → API Key), and in nucleus.toml set
-[vault_sync] enabled = true, folder_id = "nucleus-vault" and the peer under
-[[vault_sync.peers]] (tools/deploy/nucleus.*.toml.example).
+config.xml; GUI → Settings → API Key). On Linux, tools/systemd/check.sh
+then checks that Syncthing runs.
 The tailnet policy must allow TCP and UDP 22000 between the two machines
 (docs/ADR-047-implementation-notes.md, "Tailnet policy").
 EOF
