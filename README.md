@@ -1090,14 +1090,21 @@ serves the removed status route.
    unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
    systemctl --user restart "$unit-dashboard.service"
    ```
+3. **Check the removed route.** The dashboard needs a moment after the
+   restart before it listens, so the check waits for it:
 
-   Reload every dashboard tab opened before the restart.
-3. **Check the removed route.** Run
-   `curl -s http://127.0.0.1:8092/api/dashboard/glances`. It prints
-   `{"error":"no such API route: /api/dashboard/glances"}`. 8092 is the
-   port in `nucleus.toml.example`; if `[ports] nucleus_dashboard` names
-   another port, use that one. If it prints `{}`, the old binary still
-   runs: repeat steps 1 and 2.
+   ```sh
+   curl -s --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8092/api/dashboard/glances
+   ```
+
+   It prints `{"error":"no such API route: /api/dashboard/glances"}`.
+   8092 is the port in `nucleus.toml.example`; if `[ports]
+   nucleus_dashboard` names another port, use that one. If it prints
+   `{}`, the old binary still runs: repeat steps 1 and 2. If it still
+   prints nothing, the dashboard is not listening: look at its job's log
+   (`memory/nucleus-dashboard.log`) and run step 2 again.
+
+   Then reload every dashboard tab opened before the restart.
 4. **The WhatsApp bot needs no restart.** `build.sh` does not restart it;
    it runs the code it loaded at its start. Round 10 changes only comments
    and tests under `messaging/whatsapp/src`, so the code it runs is the
