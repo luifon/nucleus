@@ -102,15 +102,29 @@ fn direct_hub<'a>(
         .chain(generic)
         .map(|name| name.to_lowercase())
         .collect::<Vec<_>>();
-    names.into_iter().flat_map(move |name| {
+    // A folder's list note may carry a name of its own, "<words> index" (the vault's naming rule of
+    // 2026-12-10, so that a note is not one of many named `index`). It counts after every exact name.
+    let list_note = {
         let prefix = prefix.clone();
         files.iter().copied().filter(move |file| {
             file.rel
                 .strip_prefix(&prefix)
                 .is_some_and(|rel| !rel.contains('/'))
-                && stem(&file.rel).to_lowercase() == name
+                && stem(&file.rel).to_lowercase().ends_with(" index")
         })
-    })
+    };
+    names
+        .into_iter()
+        .flat_map(move |name| {
+            let prefix = prefix.clone();
+            files.iter().copied().filter(move |file| {
+                file.rel
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rel| !rel.contains('/'))
+                    && stem(&file.rel).to_lowercase() == name
+            })
+        })
+        .chain(list_note)
 }
 
 fn folder_names(walk: &scan::Walk, bucket: &str) -> Vec<String> {
@@ -535,6 +549,37 @@ mod tests {
         assert_eq!(
             data.areas[0].note.as_ref().unwrap().path,
             "4-Areas/Café/overview.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_note_named_after_its_folder_is_the_hub() {
+        let vault = tempfile::tempdir().unwrap();
+        let area = vault.path().join("4-Areas/Sample");
+        std::fs::create_dir_all(&area).unwrap();
+        std::fs::write(area.join("Sample area index.md"), "An example area.").unwrap();
+        std::fs::write(area.join("other.md"), "Another note.").unwrap();
+        let today = NaiveDate::from_ymd_opt(2030, 1, 4).unwrap();
+        let data = vault_home(
+            vault.path(),
+            vault.path(),
+            &Sources::default(),
+            &HomeConfig {
+                widgets: vec![HomeWidget {
+                    id: WidgetId::Areas,
+                    filters: vec!["Sample".into()],
+                }],
+                recent_exclude_folders: vec![],
+            },
+            today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
+            today,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data.areas.len(), 1);
+        assert_eq!(
+            data.areas[0].note.as_ref().unwrap().path,
+            "4-Areas/Sample/Sample area index.md"
         );
     }
 
