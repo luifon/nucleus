@@ -58,9 +58,6 @@ use std::time::{Duration, SystemTime};
 /// The source of every task filed from a note.
 pub const SOURCE: &str = "offline-note";
 
-/// The folder's own explanation; never filed.
-pub const README: &str = "README.md";
-
 /// The sub-folder that receives filed notes, by month.
 pub const FILED: &str = "filed";
 
@@ -128,16 +125,23 @@ pub enum Kind {
     Note,
     /// A Syncthing conflict copy: never filed; shown to the operator.
     ConflictCopy,
-    /// Anything else (the README, temporary and hidden files, other files):
-    /// left alone.
+    /// Anything else (the folder's own note, temporary and hidden files,
+    /// other files): left alone.
     Other,
 }
 
-/// Classify a file name of the notes folder.
+/// Classify a file name of the notes folder. The folder's own note, which
+/// explains the folder, is never filed, moved or deleted: `README.md`,
+/// `index.md` or a name that ends in ` index.md` (`Needs me index.md`), in
+/// any letter case ([`crate::vault::list_note::is_list_note`]).
 pub fn classify(name: &OsStr) -> Kind {
     let Some(name) = name.to_str() else { return Kind::Other };
     let lower = name.to_lowercase();
-    if name.starts_with('.') || name.starts_with('~') || lower.ends_with(".tmp") || lower == README.to_lowercase() {
+    if name.starts_with('.')
+        || name.starts_with('~')
+        || lower.ends_with(".tmp")
+        || crate::vault::list_note::is_list_note(name)
+    {
         return Kind::Other;
     }
     if !lower.ends_with(".md") {

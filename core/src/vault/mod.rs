@@ -32,6 +32,7 @@ mod conflict_name;
 pub mod exclude;
 pub mod fsx;
 pub mod index;
+pub mod list_note;
 pub mod note;
 pub mod scan;
 pub mod stignore;
