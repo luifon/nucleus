@@ -265,14 +265,18 @@ write into the vault, follow these rules:
    note (the note that lists or explains the other notes of its folder)
    is named after the folder: the folder name without a leading PARA
    number, hyphens as spaces, then ` index.md` (`Side-Work` →
-   `Side Work index.md`, `0-Inbox` → `Inbox index.md`). A new note is
-   never named `README.md` or `index.md`: many notes with one name cannot
-   be told apart in Obsidian. A folder has one list note; when it already
-   has one (`<words> index.md`, or an older `README.md` / `index.md`),
-   append to it. Nucleus reads all three forms (`core::vault::list_note`,
-   `messaging/whatsapp/src/vault_list_note.ts`), and the brain dump and
-   the distiller apply this naming when a plan asks for `README.md` or
-   `index.md`.
+   `Side Work index.md`, `0-Inbox` → `Inbox index.md`); more words may
+   be added (`Wellbeing check-ins index.md` in `check-ins`). A new note
+   is never named `README.md` or `index.md`: many notes with one name
+   cannot be told apart in Obsidian. Nucleus counts a note as a folder's
+   list note when it is `README.md` or `index.md`, or when its last word
+   is `index` and every word of the folder's name is in it (letter case,
+   accents and hyphens ignored); `Stock index.md` in `Needs-me` is an
+   ordinary note (`core::vault::list_note`,
+   `messaging/whatsapp/src/vault_list_note.ts`). A folder has one list
+   note: append to it. When a folder has more than one, the brain dump
+   and the distiller write to none of them and say so, and the Needs-me
+   job files none of them and records a problem.
 
 T2-vs-T3 promote rule: if the candidate is a short, recurring,
 behaviorally-binding fact ("user prefers terse replies"), promote to T2

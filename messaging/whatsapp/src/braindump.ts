@@ -1174,7 +1174,9 @@ CONTENT:
     index.md" (folder "Side-Work" → "Side Work index.md"). This gives the
     user a single entry point. A folder has one list note: never name a
     new note README.md or index.md, and when the folder already has a
-    list note (README.md, index.md or "<words> index.md"), append to it.
+    list note (README.md, index.md, or a name whose last word is "index"
+    and that holds every word of the folder's name), append to it. A note
+    such as "Database index.md" in 0-Inbox is an ordinary note.
 
 CONFIDENCE:
 

@@ -298,8 +298,12 @@ The notes folder is `0-Inbox/Needs-me/` in the vault, a visible folder that
 Syncthing carries between the Mac and the homelab. Its own note, `Needs me
 index.md` (CLAUDE.md Rule 9.9; template `needs-me/deploy/notes-folder-index.md`),
 explains it. That note is never filed, moved or deleted, under that name or
-under the older names `README.md` and `index.md` or any name that ends in
-` index.md`, in any letter case (`notes::classify`). Every other markdown
+under the older names `README.md` and `index.md` (any letter case), or under
+any name whose last word is `index` and that holds the words `needs` and `me`
+(`notes::classify`, `core::vault::list_note::is_list_note_of`). `Stock
+index.md` is a task note and is filed. When the folder holds more than one
+such note, none of them is filed: the filing job records a problem and the
+Mac's block shows each with the reason. Every other markdown
 file directly in the folder is a note to file.
 
 **On the Mac.** When SSH cannot reach the homelab, or the program fails

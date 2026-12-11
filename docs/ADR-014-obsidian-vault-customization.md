@@ -170,7 +170,7 @@ configuration, not the locked palette.
   search from sessions and the dashboard, and a weekly structural check. The
   check's one safe fix (moving empty `Untitled*` files to a quarantine
   outside the vault) changes vault files outside Obsidian; the check never
-  rewrites a note. `Home.md` and bucket `README.md` files are exempt from the frontmatter and orphan rules, and
+  rewrites a note. `Home.md` and bucket `README.md` files are exempt from the frontmatter and orphan rules, and so is a list note named after its folder (`Inbox index.md`, CLAUDE.md Rule 9.9; ADR-035), and
   `.obsidian/` is never read.
 
 ## Implementation steps
