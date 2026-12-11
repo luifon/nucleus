@@ -165,12 +165,13 @@ source_vocabulary = [
   "claude-session*", "voice-dictation", "deep-research", "research",
   "manual", "import",
 ]
-# Never reported as orphans: hubs and list notes (README.md, index.md,
-# "<folder words> index.md"), journals, the inbox, the archive, and
-# `_`-prefixed pipeline files.
-orphan_exempt = ["README.md", "index.md", "* index.md", "Home.md", "_*", "0-Inbox/**", "1-Main-Notes/**", "2-Daily-Notes/**", "7-Archives/**"]
+# Never reported as orphans: hubs, journals, the inbox, the archive, and
+# `_`-prefixed pipeline files. A folder's list note named after its folder
+# ("Inbox index.md", CLAUDE.md Rule 9.9) is exempt from the orphan,
+# frontmatter, stale-inbox and duplicate findings without a glob here.
+orphan_exempt = ["README.md", "index.md", "Home.md", "_*", "0-Inbox/**", "1-Main-Notes/**", "2-Daily-Notes/**", "7-Archives/**"]
 # Never reported for frontmatter or source.
-frontmatter_exempt = ["README.md", "* index.md", "Home.md"]
+frontmatter_exempt = ["README.md", "Home.md"]
 # Intentional repeats: a duplicate_name / dated_series / similar_title /
 # duplicate_content finding is suppressed when EVERY member note matches.
 # Same matcher as orphan_exempt (no `/` = any path component; with `/` = whole

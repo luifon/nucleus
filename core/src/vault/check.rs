@@ -480,16 +480,19 @@ pub fn analyze(vault: &Path, ex: &Exclusions, opts: &CheckOptions) -> Result<Ana
 
     // Orphans.
     for n in &notes {
-        if inbound.get(&n.file.rel).copied().unwrap_or(0) == 0 && !opts.orphan_exempt.matches(&n.file.rel) {
+        if inbound.get(&n.file.rel).copied().unwrap_or(0) == 0
+            && !opts.orphan_exempt.matches(&n.file.rel)
+            && !is_renamed_list_note(&n.file.rel)
+        {
             counts.orphans += 1;
             findings.push(simple(KIND_ORPHAN, &n.file.rel, "no other note links here".into()));
         }
     }
 
-    // Stale inbox. A folder's list note (`README.md`, `index.md`,
-    // `<words> index.md`) stays in the inbox on purpose.
+    // Stale inbox. `README.md` and a renamed list note of its folder
+    // (`Inbox index.md`) stay in the inbox on purpose.
     for n in notes.iter().filter(|n| n.file.rel.starts_with("0-Inbox/")) {
-        if super::list_note::is_list_note(n.file.file_name()) {
+        if n.file.file_name().eq_ignore_ascii_case("README.md") || is_renamed_list_note(&n.file.rel) {
             continue;
         }
         let date = n
@@ -510,7 +513,7 @@ pub fn analyze(vault: &Path, ex: &Exclusions, opts: &CheckOptions) -> Result<Ana
     // Frontmatter + source vocabulary.
     let mut by_source: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in &notes {
-        if opts.frontmatter_exempt.matches(&n.file.rel) {
+        if opts.frontmatter_exempt.matches(&n.file.rel) || is_renamed_list_note(&n.file.rel) {
             continue;
         }
         let fm = &n.parsed.frontmatter;
@@ -1059,6 +1062,19 @@ const CONTENT_MIN_WORDS: usize = 60;
 const CONTENT_JACCARD: f64 = 0.6;
 const MINHASH_K: usize = 64;
 
+/// True for a list note of its folder under the vault's newer naming
+/// (`0-Inbox/Inbox index.md`, `4-Areas/Team/Team index.md`;
+/// `super::list_note`). Such a note is exempt from the orphan, frontmatter,
+/// stale-inbox and duplicate findings whatever the configured globs say, as
+/// `README.md` and `index.md` are by the default globs and by
+/// `is_generic_name`. A note whose name only ends in "index" is not.
+fn is_renamed_list_note(rel: &str) -> bool {
+    let mut parts = rel.rsplit('/');
+    let file = parts.next().unwrap_or(rel);
+    let folder = parts.next().unwrap_or("");
+    !super::list_note::is_old_name(file) && super::list_note::is_list_note_of(folder, file)
+}
+
 /// A duplicate/similar/series finding is an intentional repeat when it has
 /// members and every member path is matched by the `duplicate_exempt` globs.
 /// An empty group is never exempt (there is nothing to vouch for).
@@ -1072,7 +1088,7 @@ fn duplicate_groups(notes: &[Note]) -> Vec<Finding> {
     let candidates: Vec<usize> = (0..notes.len())
         .filter(|&i| {
             let rel = &notes[i].file.rel;
-            !daily(rel) && !super::is_generic_name(notes[i].file.file_name())
+            !daily(rel) && !super::is_generic_name(notes[i].file.file_name()) && !is_renamed_list_note(rel)
         })
         .collect();
     let paths = |g: &[usize]| g.iter().map(|&i| notes[i].file.rel.clone()).collect::<Vec<_>>();
@@ -1695,6 +1711,33 @@ mod tests {
         assert!(of(&r, KIND_STALE_INBOX).is_empty(), "{:?}", of(&r, KIND_STALE_INBOX));
         assert!(of(&r, KIND_ORPHAN).is_empty(), "{:?}", of(&r, KIND_ORPHAN));
         assert!(of(&r, KIND_FRONTMATTER).is_empty(), "{:?}", of(&r, KIND_FRONTMATTER));
+    }
+
+    /// The exemption follows the folder rule, not the configured globs: a
+    /// configuration written before the rename (no `* index.md`) still
+    /// exempts a renamed list note, and a note whose name only ends in
+    /// "index" is checked like any other note.
+    #[test]
+    fn only_a_folders_own_list_note_is_exempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path();
+        let old = (chrono::Local::now().date_naive() - chrono::Duration::days(30)).to_string();
+        write(vault, "0-Inbox/Inbox index.md", &format!("{}# Inbox\n", fm(&old, "manual")));
+        write(vault, "0-Inbox/Database index.md", &format!("{}# Database\n", fm(&old, "manual")));
+        write(vault, "4-Areas/Team/Team index.md", "# Team\n");
+        write(vault, "5-Resources/Team/Team index.md", "# Team\n");
+        write(vault, "4-Areas/Team/Stock index.md", &format!("{}# Stock\n", fm("2026-01-01", "manual")));
+        let cfg = VaultCheckConfig {
+            orphan_exempt: vec!["README.md".into(), "index.md".into(), "0-Inbox/**".into()],
+            frontmatter_exempt: vec!["README.md".into()],
+            ..VaultCheckConfig::default()
+        };
+        let r = run(vault, &ex(), &CheckOptions::from_config(&cfg, false, "manual").unwrap()).unwrap();
+        let paths = |kind: &str| of(&r, kind).iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(KIND_STALE_INBOX), ["0-Inbox/Database index.md"]);
+        assert_eq!(paths(KIND_ORPHAN), ["4-Areas/Team/Stock index.md"]);
+        assert!(paths(KIND_FRONTMATTER).is_empty(), "{:?}", paths(KIND_FRONTMATTER));
+        assert!(of(&r, KIND_DUPLICATE_NAME).is_empty(), "{:?}", of(&r, KIND_DUPLICATE_NAME));
     }
 
     #[test]

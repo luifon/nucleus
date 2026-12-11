@@ -728,22 +728,26 @@ fn only_markdown_notes_are_filed_and_conflict_copies_are_shown_apart() {
         ("Groceries.md", Kind::Note),
         ("2026-12-07 101500 Call the supplier.md", Kind::Note),
         ("Caf\u{e9} list.MD", Kind::Note),
-        ("README.md", Kind::Other),
-        ("readme.md", Kind::Other),
+        ("README.md", Kind::FolderNote),
+        ("readme.md", Kind::FolderNote),
         // The folder's own note under the vault's naming rule of 2026-12-10.
-        ("Needs me index.md", Kind::Other),
-        ("needs ME INDEX.MD", Kind::Other),
-        ("index.md", Kind::Other),
-        // Only a name that ends in " index.md" is a list note.
+        ("Needs me index.md", Kind::FolderNote),
+        ("needs ME INDEX.MD", Kind::FolderNote),
+        ("index.md", Kind::FolderNote),
+        ("README.sync-conflict-20261207-101500-ABCDEFG.md", Kind::ConflictCopy),
+        // Only a name that ends in "index" and holds the folder's words
+        // ("needs", "me") is the folder's own note; other names are tasks.
         ("Reindex.md", Kind::Note),
         ("Book index draft.md", Kind::Note),
+        ("Stock index.md", Kind::Note),
+        ("Buy index cards.md", Kind::Note),
         (".syncthing.Groceries.md.tmp", Kind::Other),
         (".Groceries.md.swp", Kind::Other),
         ("~Groceries.md", Kind::Other),
         ("Groceries.txt", Kind::Other),
         ("Groceries.sync-conflict-20261207-101500-ABCDEFG.md", Kind::ConflictCopy),
     ] {
-        assert_eq!(notes::classify(OsStr::new(name)), kind, "{name}");
+        assert_eq!(notes::classify("Needs-me", OsStr::new(name)), kind, "{name}");
     }
 }
 
@@ -779,6 +783,30 @@ async fn the_folders_own_note_under_its_new_name_is_never_filed_moved_or_deleted
     assert_eq!(std::fs::read_to_string(folder.join("Needs me index.md")).unwrap(), "# Needs-me notes\n");
     assert!(!folder.join("Errands.md").exists());
     assert_eq!(listing(&db, true).await.unwrap().items.len(), 1);
+}
+
+/// A task note whose name merely ends in "index" is filed; when two notes
+/// both qualify as the folder's own note, neither is filed and the job says
+/// so (a problem record, and a remark on each in the Mac's block).
+#[tokio::test]
+async fn a_task_named_index_is_filed_and_two_folder_notes_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    let (_, folder) = vault(dir.path());
+    std::fs::write(folder.join("Needs me index.md"), "# Needs-me notes\n").unwrap();
+    std::fs::write(folder.join("Stock index.md"), "Check the stock index fund\n").unwrap();
+    let work = work_dir(dir.path());
+    let now = Utc::now() + TimeDelta::seconds(5);
+    let taken = notes::take(&db, &folder, &work, now, std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    assert_eq!(taken.notes.iter().map(|n| n.file.as_str()).collect::<Vec<_>>(), ["Stock index.md"]);
+    assert!(folder.join("README.md").exists() && folder.join("Needs me index.md").exists());
+    let problems = super::problems::list(&db, false).await.unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let detail = problems[0].detail.to_string();
+    assert!(detail.contains("Needs me index.md") && detail.contains("README.md"), "{detail}");
+    let block = notes::block(&folder);
+    let remarks: Vec<_> = block.notes.iter().filter(|n| n.note.is_some()).map(|n| n.file.as_str()).collect();
+    assert_eq!(remarks, ["Needs me index.md", "README.md"]);
 }
 
 fn item(category: &str, title: &str) -> NoteItem {

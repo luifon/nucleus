@@ -102,15 +102,16 @@ fn direct_hub<'a>(
         .chain(generic)
         .map(|name| name.to_lowercase())
         .collect::<Vec<_>>();
-    // A folder's list note may carry a name of its own, "<words> index" (the vault's naming rule of
-    // 2026-12-10, so that a note is not one of many named `index`). It counts after every exact name.
+    // A folder's list note may carry a name of its own, named after the folder and ending in
+    // "index" (the vault's naming rule of 2026-12-10; `crate::vault::list_note::is_list_note_of`).
+    // It counts after every exact name. `Stock index.md` in the folder `Alpha` is not one.
     let list_note = {
         let prefix = prefix.clone();
+        let folder_name = folder.rsplit('/').next().unwrap_or(folder).to_owned();
         files.iter().copied().filter(move |file| {
-            file.rel
-                .strip_prefix(&prefix)
-                .is_some_and(|rel| !rel.contains('/'))
-                && stem(&file.rel).to_lowercase().ends_with(" index")
+            file.rel.strip_prefix(&prefix).is_some_and(|rel| {
+                !rel.contains('/') && crate::vault::list_note::is_list_note_of(&folder_name, rel)
+            })
         })
     };
     names
@@ -327,9 +328,13 @@ fn read_vault(
                     }
                     data.projects.push(HomeProject {
                         note: HomeNote {
-                            // A list note (`index`, `README`, `<words> index`)
-                            // is shown with its folder's name.
-                            title: if crate::vault::list_note::is_list_stem(stem(&hub.rel)) {
+                            // A list note of the folder (`index`, `README`, a
+                            // name after the folder ending in `index`) is
+                            // shown with its folder's name.
+                            title: if crate::vault::list_note::is_list_note_of(
+                                &name,
+                                hub.rel.rsplit('/').next().unwrap_or(&hub.rel),
+                            ) {
                                 name.replace('-', " ")
                             } else {
                                 title(&hub.rel, &frontmatter)
@@ -581,6 +586,41 @@ mod tests {
             "4-Areas/Sample/Sample area index.md"
         );
         assert_eq!(data.areas[0].note.as_ref().unwrap().title, "Sample");
+    }
+
+    /// Only a list note of the project's own folder is its hub: a note
+    /// whose name ends in "index" without the folder's words is not.
+    #[tokio::test]
+    async fn a_note_ending_in_index_without_the_folders_words_is_not_the_hub() {
+        let vault = tempfile::tempdir().unwrap();
+        for (folder, hub) in [("Alpha", "Stock index.md"), ("Beta-App", "App Beta project index.md")] {
+            let project = vault.path().join("3-Projects").join(folder);
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join(hub), "A note.").unwrap();
+        }
+        let now = Utc::now();
+        let data = vault_home(
+            vault.path(),
+            vault.path(),
+            &Sources::default(),
+            &HomeConfig {
+                widgets: vec![HomeWidget {
+                    id: WidgetId::Projects,
+                    filters: vec![],
+                }],
+                recent_exclude_folders: vec![],
+            },
+            now,
+            now.date_naive(),
+        )
+        .await
+        .unwrap();
+        let titles: Vec<_> = data
+            .projects
+            .iter()
+            .map(|p| (p.note.path.as_str(), p.note.title.as_str()))
+            .collect();
+        assert_eq!(titles, [("3-Projects/Beta-App/App Beta project index.md", "Beta App")]);
     }
 
     /// A project hub named `<words> index.md` is shown with its folder's

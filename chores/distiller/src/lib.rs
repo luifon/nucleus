@@ -953,8 +953,11 @@ fn archive_to_para(
             format!("{}-{}.md", week, agent)
         });
     // A folder's list note: never a new `README.md` / `index.md`, never a
-    // second list note in one folder (CLAUDE.md Rule 9).
-    let leaf = nucleus_core::vault::list_note::leaf_for(&resolved, &leaf);
+    // second list note in one folder (CLAUDE.md Rule 9). A folder with more
+    // than one list note gets nothing; the ARCHIVE fails with the reason,
+    // and the failed op keeps its inputs for the next pass.
+    let leaf = nucleus_core::vault::list_note::leaf_for(&resolved, &leaf, None)
+        .map_err(|reason| anyhow::anyhow!("ARCHIVE into {}: {reason}", resolved.display()))?;
     let path = resolved.join(leaf);
 
     use std::io::Write;
@@ -1084,12 +1087,15 @@ fn summarize_vault(vault: &Path) -> String {
             let _ = writeln!(out, "    … and {} more", subs.len() - 20);
         }
         // Also list top-level .md files in this bucket (notes filed directly),
-        // without the bucket's list note.
+        // without the bucket's README.md or its renamed list note
+        // (`Inbox index.md`).
         let mut top_notes: Vec<_> = std::fs::read_dir(top.path()).into_iter()
             .flatten().flatten()
             .filter(|e| {
+                use nucleus_core::vault::list_note::{is_list_note_of, is_old_name};
                 let n = e.file_name().to_string_lossy().into_owned();
-                n.ends_with(".md") && !nucleus_core::vault::list_note::is_list_note(&n)
+                let renamed = !is_old_name(&n) && is_list_note_of(&top_name, &n);
+                n.ends_with(".md") && n != "README.md" && !renamed
             })
             .collect();
         top_notes.sort_by_key(|e| e.file_name());
@@ -1363,7 +1369,7 @@ mod tests {
         assert!(!tmp.join("4-Areas/Side-Work/index.md").exists());
         let p = archive_to_para("a", &tmp, Some("4-Areas/Team"), Some("readme.md"), body).unwrap();
         assert_eq!(p, tmp.join("4-Areas/Team/Team index.md"));
-        let p = archive_to_para("a", &tmp, Some("6-Slipbox"), Some("Ideas index.md"), body).unwrap();
+        let p = archive_to_para("a", &tmp, Some("6-Slipbox"), Some("Atomic Slipbox index.md"), body).unwrap();
         assert_eq!(p, tmp.join("6-Slipbox/Slipbox index.md"));
         assert!(std::fs::read_to_string(&p).unwrap().trim_end().ends_with("List."));
         let mut names: Vec<_> = std::fs::read_dir(tmp.join("6-Slipbox")).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -1373,6 +1379,34 @@ mod tests {
         std::fs::write(tmp.join("0-Inbox/capture.md"), "x\n").unwrap();
         let summary = summarize_vault(&tmp);
         assert!(summary.contains("capture.md") && !summary.contains("Inbox index.md"), "{summary}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A note whose name only ends in "index" is an ordinary note: an
+    /// ARCHIVE that names it goes to it, an ARCHIVE to README.md does not,
+    /// and the summary lists it. Two list notes in one folder: nothing is
+    /// written and the ARCHIVE fails with the reason.
+    #[test]
+    fn archive_never_mistakes_an_ordinary_note_for_the_list_note() {
+        let tmp = std::env::temp_dir().join(format!("distiller-list-note-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for dir in ["0-Inbox", "6-Slipbox", "5-Resources/Ideas"] {
+            std::fs::create_dir_all(tmp.join(dir)).unwrap();
+        }
+        std::fs::write(tmp.join("0-Inbox/Database index.md"), "# Database\n").unwrap();
+        let body = "---\ncreated: 2026-01-01\nsource: distiller-contemplation\n---\nList.";
+        let p = archive_to_para("a", &tmp, Some("0-Inbox"), Some("README.md"), body).unwrap();
+        assert_eq!(p, tmp.join("0-Inbox/Inbox index.md"));
+        let p = archive_to_para("a", &tmp, Some("0-Inbox"), Some("Database index.md"), body).unwrap();
+        assert_eq!(p, tmp.join("0-Inbox/Database index.md"));
+        assert_eq!(std::fs::read_to_string(tmp.join("0-Inbox/Inbox index.md")).unwrap().matches("List.").count(), 1);
+        assert!(summarize_vault(&tmp).contains("Database index.md"));
+        std::fs::write(tmp.join("5-Resources/Ideas/Nucleus Ideas index.md"), "# N\n").unwrap();
+        std::fs::write(tmp.join("5-Resources/Ideas/Lastro Ideas index.md"), "# L\n").unwrap();
+        let error = archive_to_para("a", &tmp, Some("5-Resources/Ideas"), Some("index.md"), body).unwrap_err();
+        assert!(error.to_string().contains("more than one list note"), "{error}");
+        assert!(!tmp.join("5-Resources/Ideas/index.md").exists());
+        assert_eq!(std::fs::read_to_string(tmp.join("5-Resources/Ideas/Nucleus Ideas index.md")).unwrap(), "# N\n");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
