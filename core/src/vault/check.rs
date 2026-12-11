@@ -464,7 +464,7 @@ pub fn analyze(vault: &Path, ex: &Exclusions, opts: &CheckOptions) -> Result<Ana
             }
             counts.broken_links += 1;
             // `[[Folder]]` does not open a folder in Obsidian; name the
-            // folder so the fix (link its README or index) is obvious.
+            // folder so the fix (link its list note) is obvious.
             let folder = resolver.folder(&l.target);
             let hint = if folder.is_some() { "; a folder with this name exists" } else { "" };
             findings.push(Finding {
@@ -486,9 +486,10 @@ pub fn analyze(vault: &Path, ex: &Exclusions, opts: &CheckOptions) -> Result<Ana
         }
     }
 
-    // Stale inbox.
+    // Stale inbox. A folder's list note (`README.md`, `index.md`,
+    // `<words> index.md`) stays in the inbox on purpose.
     for n in notes.iter().filter(|n| n.file.rel.starts_with("0-Inbox/")) {
-        if n.file.file_name().eq_ignore_ascii_case("README.md") {
+        if super::list_note::is_list_note(n.file.file_name()) {
             continue;
         }
         let date = n
@@ -1676,6 +1677,24 @@ mod tests {
 
     fn of<'a>(r: &'a CheckReport, kind: &str) -> Vec<&'a Finding> {
         r.findings.iter().filter(|f| f.kind == kind).collect()
+    }
+
+    /// A folder's list note named `<words> index.md` (the vault's naming rule
+    /// of 2026-12-10) is exempt where `README.md` and `index.md` are.
+    #[test]
+    fn list_notes_under_their_new_names_are_exempt_like_readme() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path();
+        let old = (chrono::Local::now().date_naive() - chrono::Duration::days(30)).to_string();
+        write(vault, "0-Inbox/Inbox index.md", &format!("{}# Inbox\n", fm(&old, "manual")));
+        write(vault, "0-Inbox/Needs-me/Needs me index.md", &format!("{}# Needs-me notes\n", fm(&old, "manual")));
+        write(vault, "0-Inbox/README.md", &format!("{}# Inbox\n", fm(&old, "manual")));
+        write(vault, "4-Areas/Team/Team index.md", "# Team\n");
+        write(vault, "6-Slipbox/Slipbox index.md", "# Slipbox\n");
+        let r = run(vault, &ex(), &opts(false)).unwrap();
+        assert!(of(&r, KIND_STALE_INBOX).is_empty(), "{:?}", of(&r, KIND_STALE_INBOX));
+        assert!(of(&r, KIND_ORPHAN).is_empty(), "{:?}", of(&r, KIND_ORPHAN));
+        assert!(of(&r, KIND_FRONTMATTER).is_empty(), "{:?}", of(&r, KIND_FRONTMATTER));
     }
 
     #[test]

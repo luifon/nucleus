@@ -285,10 +285,14 @@ pub fn default_source_vocabulary() -> Vec<String> {
     .map(|s| s.to_string())
     .collect()
 }
+/// A folder's list note is `README.md`, `index.md` or, under the vault's
+/// naming rule of 2026-12-10, `<folder words> index.md` (`* index.md`;
+/// `crate::vault::list_note`).
 fn default_orphan_exempt() -> Vec<String> {
     [
         "README.md",
         "index.md",
+        "* index.md",
         "Home.md",
         "_*",
         "0-Inbox/**",
@@ -301,7 +305,7 @@ fn default_orphan_exempt() -> Vec<String> {
     .collect()
 }
 fn default_frontmatter_exempt() -> Vec<String> {
-    ["README.md", "Home.md"].iter().map(|s| s.to_string()).collect()
+    ["README.md", "* index.md", "Home.md"].iter().map(|s| s.to_string()).collect()
 }
 /// Empty by default: duplicate findings are intentional-repeat decisions the
 /// operator makes per vault, configured in `nucleus.toml`, not shipped here.
