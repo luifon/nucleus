@@ -327,10 +327,9 @@ fn read_vault(
                     }
                     data.projects.push(HomeProject {
                         note: HomeNote {
-                            title: if ["index", "readme"]
-                                .iter()
-                                .any(|n| stem(&hub.rel).eq_ignore_ascii_case(n))
-                            {
+                            // A list note (`index`, `README`, `<words> index`)
+                            // is shown with its folder's name.
+                            title: if crate::vault::list_note::is_list_stem(stem(&hub.rel)) {
                                 name.replace('-', " ")
                             } else {
                                 title(&hub.rel, &frontmatter)
@@ -580,6 +579,56 @@ mod tests {
         assert_eq!(
             data.areas[0].note.as_ref().unwrap().path,
             "4-Areas/Sample/Sample area index.md"
+        );
+        assert_eq!(data.areas[0].note.as_ref().unwrap().title, "Sample");
+    }
+
+    /// A project hub named `<words> index.md` is shown with its folder's
+    /// name, as a hub named `index.md` is; other hubs keep their own title.
+    #[tokio::test]
+    async fn a_project_list_note_is_shown_with_its_folders_name() {
+        let vault = tempfile::tempdir().unwrap();
+        for (folder, hub, text) in [
+            ("Sample-App", "Sample App index.md", "---\ntitle: Not this\n---\nA project."),
+            ("Old-Style", "index.md", "A project."),
+            ("Named", "Named.md", "---\ntitle: Its own title\n---\nA project."),
+        ] {
+            let project = vault.path().join("3-Projects").join(folder);
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join(hub), text).unwrap();
+        }
+        // The notes were just written; the widget shows projects active in
+        // the last 14 days.
+        let now = Utc::now();
+        let data = vault_home(
+            vault.path(),
+            vault.path(),
+            &Sources::default(),
+            &HomeConfig {
+                widgets: vec![HomeWidget {
+                    id: WidgetId::Projects,
+                    filters: vec![],
+                }],
+                recent_exclude_folders: vec![],
+            },
+            now,
+            now.date_naive(),
+        )
+        .await
+        .unwrap();
+        let mut titles: Vec<_> = data
+            .projects
+            .iter()
+            .map(|p| (p.note.path.as_str(), p.note.title.as_str()))
+            .collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            [
+                ("3-Projects/Named/Named.md", "Its own title"),
+                ("3-Projects/Old-Style/index.md", "Old Style"),
+                ("3-Projects/Sample-App/Sample App index.md", "Sample App"),
+            ]
         );
     }
 
