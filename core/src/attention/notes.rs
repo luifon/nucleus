@@ -58,9 +58,6 @@ use std::time::{Duration, SystemTime};
 /// The source of every task filed from a note.
 pub const SOURCE: &str = "offline-note";
 
-/// The folder's own explanation; never filed.
-pub const README: &str = "README.md";
-
 /// The sub-folder that receives filed notes, by month.
 pub const FILED: &str = "filed";
 
@@ -128,17 +125,26 @@ pub enum Kind {
     Note,
     /// A Syncthing conflict copy: never filed; shown to the operator.
     ConflictCopy,
-    /// Anything else (the README, temporary and hidden files, other files):
-    /// left alone.
+    /// The folder's own note, which explains the folder: never filed, moved
+    /// or deleted. More than one is reported (`Waiting::folder_notes`).
+    FolderNote,
+    /// Anything else (temporary and hidden files, other files): left alone.
     Other,
 }
 
-/// Classify a file name of the notes folder.
-pub fn classify(name: &OsStr) -> Kind {
+/// Classify a file name of the notes folder named `folder` (the last
+/// component of its path, `Needs-me`). The folder's own note is `README.md`,
+/// `index.md`, or a name whose last word is `index` and that holds every
+/// word of the folder's name (`Needs me index.md`;
+/// [`crate::vault::list_note::is_list_note_of`]). `Stock index.md` is a note.
+pub fn classify(folder: &str, name: &OsStr) -> Kind {
     let Some(name) = name.to_str() else { return Kind::Other };
     let lower = name.to_lowercase();
-    if name.starts_with('.') || name.starts_with('~') || lower.ends_with(".tmp") || lower == README.to_lowercase() {
+    if name.starts_with('.') || name.starts_with('~') || lower.ends_with(".tmp") {
         return Kind::Other;
+    }
+    if !name.contains(".sync-conflict-") && crate::vault::list_note::is_list_note_of(folder, name) {
+        return Kind::FolderNote;
     }
     if !lower.ends_with(".md") {
         return Kind::Other;
@@ -160,18 +166,32 @@ pub struct Found {
     pub len: u64,
 }
 
-/// The notes and conflict copies directly in `dir` (not in sub-folders),
-/// by name. A folder that does not exist has none.
+/// The name of the notes folder `dir` (its last component).
+fn folder_name(dir: &Path) -> &str {
+    dir.file_name().and_then(OsStr::to_str).unwrap_or("")
+}
+
+/// The text that says why two or more folder notes are not filed.
+fn folder_notes_text(names: &[String]) -> String {
+    format!(
+        "{} all look like this folder's own note, so none of them is filed. Keep one of them in this folder and move the others out.",
+        names.join(", ")
+    )
+}
+
+/// The notes, conflict copies and folder notes directly in `dir` (not in
+/// sub-folders), by name. A folder that does not exist has none.
 pub fn scan(dir: &Path) -> Result<Vec<Found>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
     };
+    let folder = folder_name(dir);
     let mut found = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let kind = classify(&entry.file_name());
+        let kind = classify(folder, &entry.file_name());
         if kind == Kind::Other {
             continue;
         }
@@ -262,13 +282,19 @@ fn long_name_text() -> String {
     format!("Its file name is longer than {MAX_NAME_BYTES} bytes; the filing job does not file it. Give it a shorter name.")
 }
 
-/// The Mac's block: every note and conflict copy in `dir`. Reads only, and
-/// at most [`MAX_NOTE_BYTES`] of each note.
+/// The Mac's block: every note and conflict copy in `dir`, and the folder's
+/// own notes when there is more than one (none of them is filed). Reads
+/// only, and at most [`MAX_NOTE_BYTES`] of each note.
 pub fn block(dir: &Path) -> NotesBlock {
     let mut block = NotesBlock { label: NOTES_LABEL.into(), folder: dir.display().to_string(), ..Default::default() };
     match scan(dir) {
         Ok(found) => {
+            let folder_notes: Vec<String> =
+                found.iter().filter(|n| n.kind == Kind::FolderNote).map(|n| n.name.clone()).collect();
             for note in found {
+                if note.kind == Kind::FolderNote && folder_notes.len() < 2 {
+                    continue;
+                }
                 let (text, mut remark) = match read_bounded(&note.path, MAX_NOTE_BYTES) {
                     Ok(Some(bytes)) => (String::from_utf8_lossy(&bytes).into_owned(), None),
                     Ok(None) => (String::new(), Some(too_large_text())),
@@ -276,6 +302,8 @@ pub fn block(dir: &Path) -> NotesBlock {
                 };
                 if note.kind == Kind::ConflictCopy {
                     remark = Some("A Syncthing conflict copy; it is not filed. Merge it into the note it copies, or rename it to file it as its own note.".to_owned());
+                } else if note.kind == Kind::FolderNote {
+                    remark = Some(folder_notes_text(&folder_notes));
                 } else if note.name.len() > MAX_NAME_BYTES {
                     remark = Some(long_name_text());
                 }
@@ -569,6 +597,10 @@ pub struct Waiting {
     pub name_too_long: Vec<String>,
     /// Notes that could not be read (with the reason); not taken.
     pub unreadable: Vec<String>,
+    /// The folder's own notes; never taken. More than one gets a problem
+    /// record from `take`.
+    #[serde(default)]
+    pub folder_notes: Vec<String>,
     /// Notes taken by an earlier run and not finished yet
     /// (`<take id>/<name>`); the next run finishes them.
     pub taken: Vec<String>,
@@ -651,6 +683,7 @@ async fn waiting_read(db: &SqlitePool, dir: &Path, now: SystemTime, settle: Dura
                 });
             }
             Kind::Note => out.settling += 1,
+            Kind::FolderNote => out.folder_notes.push(found.name),
             Kind::Other => {}
         }
     }
@@ -669,7 +702,7 @@ pub async fn waiting(db: &SqlitePool, dir: &Path, now: SystemTime, settle: Durat
 /// Check that `name` names a note directly in `dir` that the job may file,
 /// and return its path.
 fn note_path(dir: &Path, name: &str) -> Result<PathBuf> {
-    if name.is_empty() || name.contains('/') || name.contains('\0') || classify(OsStr::new(name)) != Kind::Note {
+    if name.is_empty() || name.contains('/') || name.contains('\0') || classify(folder_name(dir), OsStr::new(name)) != Kind::Note {
         return Err(Refused(format!("{name:?} is not the file name of a note in the notes folder")).into());
     }
     if name.len() > MAX_NAME_BYTES {
@@ -1371,6 +1404,11 @@ pub async fn take(
     for name in &waiting.too_large {
         problems::record(db, "note", &format!("{name} too large"), json!({"file": name, "reason": too_large_text()}), now)
             .await?;
+    }
+    if waiting.folder_notes.len() > 1 {
+        let subject = format!("folder notes {}", waiting.folder_notes.join(", "));
+        let detail = json!({"files": waiting.folder_notes, "reason": folder_notes_text(&waiting.folder_notes)});
+        problems::record(db, "note", &subject, detail, now).await?;
     }
     for name in &waiting.name_too_long {
         problems::record(db, "note", &format!("{name} name too long"), json!({"file": name, "reason": long_name_text()}), now)

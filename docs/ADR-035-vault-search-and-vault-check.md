@@ -76,6 +76,8 @@ files. Two consequences followed:
 - **Results.** path, title, display name, bucket, `created`, `source`,
   snippet, score. A generic file name (`index.md`, `README.md`) is displayed
   with its parent folder (`Alpha/index.md`), because many folders have one.
+  A list note under the vault's newer name (`Alpha index.md`, CLAUDE.md
+  Rule 9.9) is unique and is displayed as its file name.
 - **Surfaces.** `nucleus vault-search <words> [--bucket] [--limit] [--json]
   [--reindex]`; a repo skill, `.claude/skills/vault-search`, that tells
   sessions to search before browsing; `GET /vault/api/search` and a search
@@ -202,8 +204,10 @@ Findings:
 | `duplicate_content` | Bodies of 60+ words whose 5-word shingle sets have estimated Jaccard ≥ 0.6 (64-hash MinHash). |
 | `broken_link` | A `[[target]]` that resolves to no file. Fenced and inline code and escaped `\[[text]]` are skipped; an alias after a pipe (including the backslash-escaped pipe used inside tables), `#heading` and `#^block` are handled; resolution follows Obsidian (case-insensitive, by file name anywhere or by path suffix; a link to an excluded file counts as resolved). When a folder that is not excluded has the target's name, the finding says so; an excluded folder is never named. |
 | `orphan` | A note no other note links to (wiki-links and relative markdown links count, including `[text](<name with spaces.md>)`). Exempt by default: `README.md`, `index.md`, `Home.md`, `_`-prefixed pipeline files, `0-Inbox`, `1-Main-Notes`, `2-Daily-Notes`, `7-Archives`. |
-| `stale_inbox` | A `0-Inbox` note older than `inbox_max_age_days` (14), by `created`, else file birth time, else mtime. |
-| `frontmatter` | No frontmatter block, invalid YAML, or a key from `required_frontmatter` (`created`, `source`; Rule 9.7) missing or present with no value (reported as `empty:`). |
+| `stale_inbox` | A `0-Inbox` note older than `inbox_max_age_days` (14), by `created`, else file birth time, else mtime. `README.md` is never stale. |
+| `frontmatter` | No frontmatter block, invalid YAML, or a key from `required_frontmatter` (`created`, `source`; Rule 9.7) missing or present with no value (reported as `empty:`). Exempt by default: `README.md`, `Home.md`. |
+
+**Renamed list notes (2026-12-11).** A list note named after its folder (CLAUDE.md Rule 9.9: last word `index`, every word of the folder's name in it, so `Inbox index.md` in `0-Inbox` and `Team index.md` in `Team`) is exempt from `orphan`, `frontmatter`, `stale_inbox` and the duplicate findings in code (`is_renamed_list_note` in `core/src/vault/check.rs`), as `README.md` and `index.md` are by the default globs and by the generic-name rule. A configuration written before the rename therefore needs no new glob. A glob such as `* index.md` would also exempt ordinary notes such as `Database index.md`, which are checked like any other note.
 | `unknown_source` | A `source:` value outside `source_vocabulary`, grouped by value. An entry ending in `*` is a prefix; `a+b` passes when each part does. The shipped vocabulary names only the writers Nucleus ships plus generic origins; operators add their own. |
 | `empty_file` | A 0-byte file, a note with no text after its frontmatter, or a canvas with no nodes. |
 | `oversized` | A note larger than 2 MiB; it is not read or checked. |

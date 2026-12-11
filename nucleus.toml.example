@@ -166,7 +166,9 @@ source_vocabulary = [
   "manual", "import",
 ]
 # Never reported as orphans: hubs, journals, the inbox, the archive, and
-# `_`-prefixed pipeline files.
+# `_`-prefixed pipeline files. A folder's list note named after its folder
+# ("Inbox index.md", CLAUDE.md Rule 9.9) is exempt from the orphan,
+# frontmatter, stale-inbox and duplicate findings without a glob here.
 orphan_exempt = ["README.md", "index.md", "Home.md", "_*", "0-Inbox/**", "1-Main-Notes/**", "2-Daily-Notes/**", "7-Archives/**"]
 # Never reported for frontmatter or source.
 frontmatter_exempt = ["README.md", "Home.md"]

@@ -8,7 +8,8 @@
 #      so one run at a time and never during a restore or `note file`;
 #   2. `needs-me note take`: the program continues the notes an earlier run
 #      took, then takes every waiting note (markdown notes in the notes
-#      folder, not the README, not Syncthing temporary files or conflict
+#      folder, not the folder's own note (`Needs me index.md`, or an older
+#      README.md / index.md), not Syncthing temporary files or conflict
 #      copies, not changed in the last 2 minutes, not larger than 64 KiB) out
 #      of the vault into its own folder under notes-taken/ (one rename), and
 #      copies each taken note to read into <work>/session/notes/note-<n>.md
