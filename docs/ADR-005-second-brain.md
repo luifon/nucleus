@@ -40,6 +40,8 @@ The vault is exposed to Claude sessions via `--add-dir ~/Documents/Obsidian/` (a
 
 > **Amended by [[ADR-035]] (2026-09-24).** Traversal alone stopped scaling: the planner and the distiller saw a folder tree truncated to 20 sub-folders and 10 notes per bucket, so Rule 9.4 (append over create) depended on luck. A full-text index (`nucleus vault-search`, FTS5, still no embeddings) now finds notes by title, headings, tags, frontmatter and text. Both writers are told to search each theme before a `create`; credential notes are never indexed. A weekly `nucleus vault-check` reports duplicates, broken links, orphans, stale inbox items, frontmatter gaps, unknown `source:` values and empty files.
 
+> **Amended 2026-12-11 (list-note names).** The per-bucket README files are now list notes named `<folder words> index.md` (`0-Inbox/Inbox index.md`, `1-Main-Notes/Main Notes index.md`, … `7-Archives/Archives index.md`), and every other folder's `README.md` / `index.md` gets the same form (`Nucleus index.md`), because many notes with one name cannot be told apart in Obsidian. A new note is never named `README.md` or `index.md`, and a folder has one list note (CLAUDE.md Rule 9.9). Readers accept all three names, so a vault not yet renamed works as before (`core::vault::list_note`, `messaging/whatsapp/src/vault_list_note.ts`). Below, "bucket README" means the bucket's list note.
+
 **Writing.** When a bot writes a note, it follows three rules (codified in CLAUDE.md Rule 9):
 1. **Pick the right bucket.** Use the bucket READMEs as ground truth. If unsure between two, prefer 0-Inbox.
 2. **Link siblings.** Read the immediate siblings (other notes in the same Project/Area) and add `[[wiki-links]]` to anything thematically related. This is how the graph emerges.
@@ -136,38 +138,39 @@ For notes, we get the same effect via Rule 9.2: when Claude writes a note, it re
 ```
 ~/Documents/Obsidian/
 ├── 0-Inbox/
-│   ├── README.md
+│   ├── Inbox index.md                           ← the bucket's list note
 │   └── 2026-05-14-thought-about-routing.md      ← brain-dump unsorted
 ├── 1-Main-Notes/
-│   ├── README.md
-│   ├── Nucleus-index.md                         ← MOC linking all Nucleus material
+│   ├── Main Notes index.md
+│   ├── Nucleus index.md                         ← MOC linking all Nucleus material
 │   └── How-to-deploy-the-app.md               ← recurring question
 ├── 2-Daily-Notes/
-│   ├── README.md
+│   ├── Daily Notes index.md
 │   ├── 2026-05-21.md                            ← today's journal
 │   └── 2026-W20.md                              ← weekly review
 ├── 3-Projects/
-│   ├── README.md
+│   ├── Projects index.md
 │   └── SomeProject-Q3-redesign/
+│       ├── SomeProject Q3 redesign index.md     ← the project's list note (hub)
 │       ├── decisions.md
 │       └── 2026-W19-status.md
 ├── 4-Areas/
-│   ├── README.md
+│   ├── Areas index.md
 │   ├── Nucleus/
 │   │   ├── 2026-W19-discord.md                  ← distiller digest
 │   │   └── 2026-W19-alfred.md
 │   └── Health/
 │       └── 2026-04-checkup-notes.md
 ├── 5-Resources/
-│   ├── README.md
+│   ├── Resources index.md
 │   └── Rust-async-patterns/
 │       └── pinning.md
 ├── 6-Slipbox/
-│   ├── README.md
+│   ├── Slipbox index.md
 │   ├── why-cleanup-over-parallel-migrations.md  ← atomic idea
 │   └── has-css-depth-aware-selectors.md
 └── 7-Archives/
-    ├── README.md
+    ├── Archives index.md
     └── Projects/
         └── Old-thing/
 ```

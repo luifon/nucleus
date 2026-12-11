@@ -84,18 +84,21 @@ reaper keeps the tmux server tidy.
   and the dashboard's Home page. The default vault path is
   `~/Documents/Obsidian/` (override in `nucleus.toml` under
   `[obsidian].vault_path`). The vault MUST have these eight top-level
-  folders, each containing a `README.md` describing what belongs there
-  (the bots read these READMEs to classify captures):
+  folders, each containing a list note named `<folder words> index.md`
+  that describes what belongs there (the bots read these notes to classify
+  captures; a vault not yet renamed has `README.md` in their place, which
+  still works). A new note is never named `README.md` or `index.md`
+  (CLAUDE.md Rule 9):
   ```
   ~/Documents/Obsidian/
-  ├── 0-Inbox/README.md         capture-now-organize-later landing pad
-  ├── 1-Main-Notes/README.md    hubs / MOCs / recurring-question answers
-  ├── 2-Daily-Notes/README.md   time-anchored journal (YYYY-MM-DD.md)
-  ├── 3-Projects/README.md      short-term efforts with deadline + outcome
-  ├── 4-Areas/README.md         ongoing responsibilities to maintain
-  ├── 5-Resources/README.md     reference material on topics of interest
-  ├── 6-Slipbox/README.md       atomic evergreen notes (Zettelkasten)
-  └── 7-Archives/README.md      inactive items from the other buckets
+  ├── 0-Inbox/Inbox index.md               capture-now-organize-later landing pad
+  ├── 1-Main-Notes/Main Notes index.md     hubs / MOCs / recurring-question answers
+  ├── 2-Daily-Notes/Daily Notes index.md   time-anchored journal (YYYY-MM-DD.md)
+  ├── 3-Projects/Projects index.md         short-term efforts with deadline + outcome
+  ├── 4-Areas/Areas index.md               ongoing responsibilities to maintain
+  ├── 5-Resources/Resources index.md       reference material on topics of interest
+  ├── 6-Slipbox/Slipbox index.md           atomic evergreen notes (Zettelkasten)
+  └── 7-Archives/Archives index.md         inactive items from the other buckets
   ```
   See `docs/ADR-005-second-brain.md` for the PARA model and writing rules.
 - **Optional, for WhatsApp voice memos:**

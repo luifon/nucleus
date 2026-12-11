@@ -199,11 +199,12 @@ write into the vault, follow these rules:
    one-idea-per-file unless you're writing to `6-Slipbox` (where one
    idea per note IS the convention).
 
-2. **Pick the right bucket** using the per-bucket README files as ground
-   truth (`0-Inbox/README.md`, `1-Main-Notes/README.md`,
-   `2-Daily-Notes/README.md`, `3-Projects/README.md`,
-   `4-Areas/README.md`, `5-Resources/README.md`,
-   `6-Slipbox/README.md`, `7-Archives/README.md`). Quick routing rules:
+2. **Pick the right bucket** using each bucket's list note as ground
+   truth (`0-Inbox/Inbox index.md`, `1-Main-Notes/Main Notes index.md`,
+   `2-Daily-Notes/Daily Notes index.md`, `3-Projects/Projects index.md`,
+   `4-Areas/Areas index.md`, `5-Resources/Resources index.md`,
+   `6-Slipbox/Slipbox index.md`, `7-Archives/Archives index.md`; a vault
+   not yet renamed has `README.md` there). Quick routing rules:
      - Time-anchored ("log this for today", "today I learned...") → `2-Daily-Notes/YYYY-MM-DD.md`
      - Atomic evergreen idea, not tied to a Project/Area → `6-Slipbox/`
      - Concrete project work → `3-Projects/<X>/` (X must already exist)
@@ -256,9 +257,22 @@ write into the vault, follow these rules:
    Append fragments don't need their own frontmatter (the target file
    already has one).
 
-8. **Multi-file plans get an index.** When you create multiple files in
-   a NEW sub-folder, also create an `index.md` or `README.md` in that
-   folder linking the siblings.
+8. **Multi-file plans get a list note.** When you create multiple files
+   in a NEW sub-folder, also create a list note in that folder linking
+   the siblings.
+
+9. **List notes are named `<folder words> index.md`.** A folder's list
+   note (the note that lists or explains the other notes of its folder)
+   is named after the folder: the folder name without a leading PARA
+   number, hyphens as spaces, then ` index.md` (`Side-Work` →
+   `Side Work index.md`, `0-Inbox` → `Inbox index.md`). A new note is
+   never named `README.md` or `index.md`: many notes with one name cannot
+   be told apart in Obsidian. A folder has one list note; when it already
+   has one (`<words> index.md`, or an older `README.md` / `index.md`),
+   append to it. Nucleus reads all three forms (`core::vault::list_note`,
+   `messaging/whatsapp/src/vault_list_note.ts`), and the brain dump and
+   the distiller apply this naming when a plan asks for `README.md` or
+   `index.md`.
 
 T2-vs-T3 promote rule: if the candidate is a short, recurring,
 behaviorally-binding fact ("user prefers terse replies"), promote to T2

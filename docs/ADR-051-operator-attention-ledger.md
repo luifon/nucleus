@@ -295,9 +295,12 @@ Exit 126 or 127 means the program could not start. Every other failure is
 ### Offline notes and the filing job
 
 The notes folder is `0-Inbox/Needs-me/` in the vault, a visible folder that
-Syncthing carries between the Mac and the homelab. Its `README.md` explains
-it (template `needs-me/deploy/notes-README.md`). Every other markdown file
-directly in it is a note to file.
+Syncthing carries between the Mac and the homelab. Its own note, `Needs me
+index.md` (CLAUDE.md Rule 9.9; template `needs-me/deploy/notes-folder-index.md`),
+explains it. That note is never filed, moved or deleted, under that name or
+under the older names `README.md` and `index.md` or any name that ends in
+` index.md`, in any letter case (`notes::classify`). Every other markdown
+file directly in the folder is a note to file.
 
 **On the Mac.** When SSH cannot reach the homelab, or the program fails
 without committing, `add` writes one note and says so. The dashboard answers
@@ -331,7 +334,7 @@ timer run). One run:
    exit (a trap), also when it is stopped by a signal;
 2. runs `needs-me note take --work <working folder>`. The program first
    continues the notes an earlier run took (below), then lists the notes
-   directly in the folder: not the README, not names starting with `.` or
+   directly in the folder: not the folder's own note, not names starting with `.` or
    `~` or ending in `.tmp` (Syncthing's and editors' temporary files), not
    `*.sync-conflict-*`, not changed in the last 2 minutes. It **takes** each
    one before it reads it: it makes the folder `notes-taken/<take id>/` next

@@ -49,7 +49,7 @@ The vault's top-level folders are 8, renumbered to a rainbow scheme:
 | 6 | `6-Slipbox` | Atomic evergreen notes (Zettelkasten) |
 | 7 | `7-Archives` | Inactive items, cold storage (PARA Archives) |
 
-All styling, color-group rules, and bot routing logic key off these exact names. The vault's per-folder `README.md` files are the ground truth for what belongs where.
+All styling, color-group rules, and bot routing logic key off these exact names. Each folder's list note, named `<folder words> index.md` (`0-Inbox/Inbox index.md`; an older vault has `README.md`), is the ground truth for what belongs where. A new note is never named `README.md` or `index.md` (CLAUDE.md Rule 9).
 
 ## Locked rainbow palette
 
