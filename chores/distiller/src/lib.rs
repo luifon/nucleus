@@ -491,7 +491,11 @@ ARCHIVE rules (CLAUDE.md Rule 9 — read it if you haven't):
      5-Resources — those are the user's durable commitments and need
      human authorship. If you can't find a matching existing sub-folder,
      prefer "6-Slipbox" for atomic ideas or "0-Inbox" for unclassified.
-  2. Read the per-bucket README.md to understand what belongs where.
+  2. Read each bucket's list note to understand what belongs where:
+     "0-Inbox/Inbox index.md", "1-Main-Notes/Main Notes index.md", and so on
+     ("<folder words> index.md"; a folder not yet renamed has README.md or
+     index.md). Never name a new note README.md or index.md; a folder has
+     one list note, so add to the existing one.
   3. Read the immediate sibling notes in your chosen bucket and add
      [[wiki-links]] to thematically related ones in the body. Don't
      fabricate links to notes that don't exist.
@@ -948,6 +952,9 @@ fn archive_to_para(
             let week = Local::now().format("%G-W%V");
             format!("{}-{}.md", week, agent)
         });
+    // A folder's list note: never a new `README.md` / `index.md`, never a
+    // second list note in one folder (CLAUDE.md Rule 9).
+    let leaf = nucleus_core::vault::list_note::leaf_for(&resolved, &leaf);
     let path = resolved.join(leaf);
 
     use std::io::Write;
@@ -1076,12 +1083,13 @@ fn summarize_vault(vault: &Path) -> String {
         if subs.len() > 20 {
             let _ = writeln!(out, "    … and {} more", subs.len() - 20);
         }
-        // Also list top-level .md files in this bucket (notes filed directly).
+        // Also list top-level .md files in this bucket (notes filed directly),
+        // without the bucket's list note.
         let mut top_notes: Vec<_> = std::fs::read_dir(top.path()).into_iter()
             .flatten().flatten()
             .filter(|e| {
-                let n = e.file_name();
-                n.to_string_lossy().ends_with(".md") && n.to_string_lossy() != "README.md"
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.ends_with(".md") && !nucleus_core::vault::list_note::is_list_note(&n)
             })
             .collect();
         top_notes.sort_by_key(|e| e.file_name());
@@ -1331,6 +1339,40 @@ mod tests {
         assert_eq!(text.matches("created:").count(), 1, "{text}");
         assert!(text.starts_with("---\ncreated: 2026-01-01"));
         assert!(text.trim_end().ends_with("Second."));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A folder's list note is written as `<folder words> index.md`, and an
+    /// ARCHIVE to a list-note name appends to the folder's existing list
+    /// note under any of its names instead of making a second one.
+    #[test]
+    fn archive_to_a_list_note_name_uses_the_folders_list_note() {
+        let tmp = std::env::temp_dir().join(format!("distiller-list-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for dir in ["0-Inbox", "4-Areas/Side-Work", "4-Areas/Team", "6-Slipbox"] {
+            std::fs::create_dir_all(tmp.join(dir)).unwrap();
+        }
+        std::fs::write(tmp.join("4-Areas/Side-Work/README.md"), "# Side work\n").unwrap();
+        std::fs::write(tmp.join("4-Areas/Team/Team index.md"), "# Team\n").unwrap();
+        std::fs::write(tmp.join("6-Slipbox/Slipbox index.md"), "# Slipbox\n").unwrap();
+        let body = "---\ncreated: 2026-01-01\nsource: distiller-contemplation\n---\nList.";
+        let p = archive_to_para("a", &tmp, Some("0-Inbox"), Some("README.md"), body).unwrap();
+        assert_eq!(p, tmp.join("0-Inbox/Inbox index.md"));
+        let p = archive_to_para("a", &tmp, Some("4-Areas/Side-Work"), Some("index.md"), body).unwrap();
+        assert_eq!(p, tmp.join("4-Areas/Side-Work/README.md"));
+        assert!(!tmp.join("4-Areas/Side-Work/index.md").exists());
+        let p = archive_to_para("a", &tmp, Some("4-Areas/Team"), Some("readme.md"), body).unwrap();
+        assert_eq!(p, tmp.join("4-Areas/Team/Team index.md"));
+        let p = archive_to_para("a", &tmp, Some("6-Slipbox"), Some("Ideas index.md"), body).unwrap();
+        assert_eq!(p, tmp.join("6-Slipbox/Slipbox index.md"));
+        assert!(std::fs::read_to_string(&p).unwrap().trim_end().ends_with("List."));
+        let mut names: Vec<_> = std::fs::read_dir(tmp.join("6-Slipbox")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["Slipbox index.md"]);
+        // The vault summary lists the folder's other notes, not its list note.
+        std::fs::write(tmp.join("0-Inbox/capture.md"), "x\n").unwrap();
+        let summary = summarize_vault(&tmp);
+        assert!(summary.contains("capture.md") && !summary.contains("Inbox index.md"), "{summary}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
