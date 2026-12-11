@@ -3,88 +3,136 @@
  * its folder.
  *
  * The vault's naming rule of 2026-12-10 (CLAUDE.md Rule 9): a list note is
- * named `<folder words> index.md` (`Inbox index.md`, `Nucleus index.md`),
- * because many notes named `README.md` or `index.md` cannot be told apart in
- * Obsidian. Older list notes keep the names `README.md` and `index.md` until
- * they are renamed, so every reader accepts all three forms. A note that
- * Nucleus writes is never named `README.md` or `index.md`.
+ * named after its folder and ends in `index` (`Inbox index.md`,
+ * `Nucleus index.md`), because many notes named `README.md` or `index.md`
+ * cannot be told apart in Obsidian. Older list notes keep the names
+ * `README.md` and `index.md` until they are renamed.
  *
- * Same rules as `core/src/vault/list_note.rs`; change both together.
+ * A note is the list note OF A FOLDER when its name is `README.md` or
+ * `index.md` (any letter case), or when the last word of its name is
+ * `index` and every word of the folder's name occurs in the rest of the
+ * note's name as a whole word, in any order. `Stock index.md` in the folder
+ * `Needs-me` is an ordinary note.
+ *
+ * Words are compared after: lower case, accents removed (NFD, combining
+ * marks dropped), and splitting at every character that is not a letter or
+ * digit. A leading PARA number of a top folder (`0-` to `9-`) is not a word
+ * of the folder.
+ *
+ * Same rules as `core/src/vault/list_note.rs`; both run the test table
+ * `core/testdata/list_note_vectors.json`. Change both together.
  */
 import fs from "node:fs";
 import path from "node:path";
 
-/** True for `README.md`, `index.md` or a name that ends in ` index.md`, in any letter case. */
-export function isListNote(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  if (!lower.endsWith(".md")) return false;
-  const stem = lower.slice(0, -3);
-  return stem === "readme" || stem === "index" || (stem.endsWith(" index") && stem.trim() !== "index");
+/** The words of `text`: lower case, accents removed, split at every character that is not a letter or digit. */
+export function words(text: string): string[] {
+  const folded = text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
+  // Rust's char::is_alphanumeric is Alphabetic or a numeric general category.
+  return folded.match(/[\p{Alphabetic}\p{N}]+/gu) ?? [];
 }
 
-function isOldName(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  return lower === "readme.md" || lower === "index.md";
+function withoutParaNumber(folderName: string): string {
+  return /^[0-9]-./.test(folderName) ? folderName.slice(2) : folderName;
+}
+
+/** The words of a folder name, without a leading PARA number. */
+export function folderWords(folderName: string): string[] {
+  return words(withoutParaNumber(folderName));
+}
+
+function mdStem(fileName: string): string | null {
+  return fileName.length >= 3 && asciiLower(fileName.slice(-3)) === ".md" ? fileName.slice(0, -3) : null;
+}
+
+/** True for the two old names, `README.md` and `index.md` (any letter case). */
+export function isOldName(fileName: string): boolean {
+  const stem = mdStem(fileName);
+  return stem !== null && (asciiLower(stem) === "readme" || asciiLower(stem) === "index");
+}
+
+/** Lower case of ASCII letters only, as Rust's eq_ignore_ascii_case compares. */
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** True when `fileName` is the list note of the folder named `folderName`. */
+export function isListNoteOf(folderName: string, fileName: string): boolean {
+  const stem = mdStem(fileName);
+  if (stem === null) return false;
+  if (isOldName(fileName)) return true;
+  const note = words(stem);
+  if (note.pop() !== "index") return false;
+  const folder = folderWords(folderName);
+  return folder.length > 0 && folder.every((w) => note.includes(w));
 }
 
 /**
- * The words of a folder name: a leading PARA number (`0-` to `9-`) is
- * removed and hyphens become spaces (`0-Inbox` → `Inbox`, `Side-Work` →
- * `Side Work`).
+ * The name of a new list note of the folder `folderName`: the folder name
+ * without a leading PARA number, hyphens as spaces, then ` index.md`.
  */
-export function folderWords(folderName: string): string {
-  const rest = /^[0-9]-./.test(folderName) ? folderName.slice(2) : folderName;
-  return rest.replace(/-/g, " ").trim();
-}
-
-/** The name of a new list note of the folder `folderName`: `<folder words> index.md`. */
 export function listNoteName(folderName: string): string {
-  const words = folderWords(folderName);
-  return words ? `${words} index.md` : "index.md";
+  const w = withoutParaNumber(folderName).replace(/-/g, " ").trim();
+  return w ? `${w} index.md` : "index.md";
 }
 
-/**
- * The list note directly in `dir`, if it has one. With more than one, the
- * order is: `<folder words> index.md`, another `* index.md`, `index.md`,
- * `README.md`; names of one rank by name.
- */
-export function existingListNote(dir: string, except?: string): string | null {
+/** The list notes directly in `dir`, by name, without `except`. */
+export function listNotesIn(dir: string, except?: string): string[] {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
-    return null;
+    return [];
   }
-  const own = listNoteName(path.basename(dir)).toLowerCase();
-  const rank = (name: string): number => {
-    const lower = name.toLowerCase();
-    if (lower === own) return 0;
-    if (!isOldName(name)) return 1;
-    return lower === "index.md" ? 2 : 3;
-  };
-  const found = entries
-    .filter((e) => e.isFile() && isListNote(e.name) && e.name !== except)
+  const folder = path.basename(dir);
+  return entries
+    .filter((e) => e.isFile() && e.name !== except && isListNoteOf(folder, e.name))
     .map((e) => e.name)
-    .sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
-  return found[0] ?? null;
+    .sort(byCodePoint);
+}
+
+function byCodePoint(a: string, b: string): number {
+  const x = Array.from(a);
+  const y = Array.from(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = x[i].codePointAt(0)! - y[i].codePointAt(0)!;
+    if (d !== 0) return d;
+  }
+  return x.length - y.length;
 }
 
 /**
- * The file name a writer uses for a note it was asked to write as `leaf` in
- * the folder `dir`. A name that is not a list-note name is returned
- * unchanged. For a list-note name: the folder's existing list note under any
- * of its names (so a folder never gets a second one), else
- * `<folder words> index.md` for the old names `README.md` and `index.md`,
- * else `leaf` itself (it already has the new form).
+ * The file name a writer uses when it is asked to write `leaf` into the
+ * folder `dir`. `moving` names a file of `dir` that is being renamed to
+ * `leaf`; it does not count as an existing file of the folder.
  *
- * `moving` names a file of `dir` that is being renamed (a move inside the
- * folder): it does not count as the folder's existing list note, so a
- * `README.md` can be renamed to `<folder words> index.md`.
+ * - A file of the folder with this exact name receives the text.
+ * - Any other name that is not a list-note name of this folder is used as it is.
+ * - A list-note name: the folder's one list note under any of its names
+ *   (a list note named in another letter case counts as named). None:
+ *   `<folder words> index.md` for `README.md` / `index.md`, the name itself
+ *   otherwise. More than one: `refused` with the reason; nothing may be
+ *   written.
  */
-export function leafFor(dir: string, leaf: string, moving?: string): string {
-  if (!isListNote(leaf)) return leaf;
-  const existing = existingListNote(dir, moving);
-  if (existing) return existing;
-  if (isOldName(leaf)) return listNoteName(path.basename(dir));
-  return leaf;
+export function leafFor(dir: string, leaf: string, moving?: string): { leaf: string } | { refused: string } {
+  if (leaf !== moving && listed(dir, leaf)) return { leaf };
+  const folder = path.basename(dir);
+  if (!isListNoteOf(folder, leaf)) return { leaf };
+  const found = listNotesIn(dir, moving);
+  const same = found.find((n) => n.toLowerCase() === leaf.toLowerCase());
+  if (same) return { leaf: same };
+  if (found.length === 0) return { leaf: isOldName(leaf) ? listNoteName(folder) : leaf };
+  if (found.length === 1) return { leaf: found[0] };
+  return {
+    refused: `the folder ${folder} has more than one list note (${found.join(", ")}); nothing was written. Keep one of them`,
+  };
+}
+
+/** True when the folder holds a regular file with exactly the name `leaf`. */
+function listed(dir: string, leaf: string): boolean {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).some((e) => e.isFile() && e.name === leaf);
+  } catch {
+    return false;
+  }
 }

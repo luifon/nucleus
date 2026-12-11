@@ -145,7 +145,7 @@ test("a create to README.md or index.md writes the folder's list note", () => {
   const ops: CaptureOp[] = [
     create("5-Resources/Side-Work", "README.md", true),
     create("0-Inbox", "index.md"),
-    create("5-Resources", "Plans index.md"),
+    create("5-Resources", "Atomic Resources index.md"),
     create("2-Daily-Notes", "INDEX.md"),
   ];
   const { store, planId } = seedPlan(dbPath, ops);
@@ -163,7 +163,7 @@ test("a create to README.md or index.md writes the folder's list note", () => {
     ],
   );
   assert.ok(!fs.existsSync(path.join(vault, "0-Inbox/index.md")));
-  assert.ok(!fs.existsSync(path.join(vault, "5-Resources/Plans index.md")));
+  assert.ok(!fs.existsSync(path.join(vault, "5-Resources/Atomic Resources index.md")));
   assert.match(fs.readFileSync(path.join(vault, "0-Inbox/README.md"), "utf-8"), /appended/);
 
   fs.rmSync(vault, { recursive: true, force: true });
@@ -223,5 +223,46 @@ test("the plan prompt names the new list notes and the vault summary leaves them
   fs.writeFileSync(path.join(vault, "0-Inbox/capture.md"), "x\n");
   const summary = summarizeVault(vault);
   assert.ok(summary.includes("capture.md") && !summary.includes("index.md") && !summary.includes("README"), summary);
+  // A note whose name only ends in "index", and a bare index.md (as on
+  // main), are listed.
+  fs.writeFileSync(path.join(vault, "0-Inbox/Database index.md"), "# Database\n");
+  fs.writeFileSync(path.join(vault, "0-Inbox/index.md"), "# Index\n");
+  const more = summarizeVault(vault);
+  assert.ok(more.includes("Database index.md") && more.includes("    index.md") && !more.includes("Inbox index.md"), more);
+  fs.rmSync(vault, { recursive: true, force: true });
+});
+
+test("an ordinary note whose name ends in index is never taken for the list note", () => {
+  const vault = tmpVault();
+  fs.writeFileSync(path.join(vault, "0-Inbox/Database index.md"), "# Database\n");
+  fs.mkdirSync(path.join(vault, "5-Resources/Ideas"));
+  fs.writeFileSync(path.join(vault, "5-Resources/Ideas/Nucleus Ideas index.md"), "# N\n");
+  fs.writeFileSync(path.join(vault, "5-Resources/Ideas/Lastro Ideas index.md"), "# L\n");
+  const create = (bucket: string, filename: string): CaptureOp => ({
+    op: "create",
+    bucket,
+    filename,
+    body: "---\ncreated: 2026-06-04\n---\n\nText.\n",
+    createsSubfolder: false,
+    reason: "test",
+  });
+  const config = { vaultPath: vault } as unknown as Config;
+  const run = (db: string, ops: CaptureOp[]) => {
+    const { store, planId } = seedPlan(path.join(vault, db), ops);
+    return applyPlan(planId, "all", store, config).ops;
+  };
+
+  const first = run(".a.db", [create("0-Inbox", "README.md")]);
+  assert.equal(first[0].resultPath, "0-Inbox/Inbox index.md");
+  assert.equal(fs.readFileSync(path.join(vault, "0-Inbox/Database index.md"), "utf-8"), "# Database\n");
+  const second = run(".b.db", [create("0-Inbox", "Database index.md")]);
+  assert.equal(second[0].resultPath, "0-Inbox/Database index.md");
+  assert.doesNotMatch(fs.readFileSync(path.join(vault, "0-Inbox/Inbox index.md"), "utf-8"), /appended/);
+  const third = run(".c.db", [create("5-Resources/Ideas", "index.md"), create("0-Inbox", "keep.md")]);
+  assert.equal(third[0].status, "rejected");
+  assert.match(third[0].rejection ?? "", /more than one list note/);
+  assert.ok(!fs.existsSync(path.join(vault, "5-Resources/Ideas/index.md")));
+  assert.equal(fs.readFileSync(path.join(vault, "5-Resources/Ideas/Nucleus Ideas index.md"), "utf-8"), "# N\n");
+
   fs.rmSync(vault, { recursive: true, force: true });
 });

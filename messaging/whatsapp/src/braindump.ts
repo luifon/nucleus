@@ -33,7 +33,7 @@ import {
   type PendingPlanRow,
 } from "./db.js";
 import type { Config } from "./config.js";
-import { isListNote, leafFor } from "./vault_list_note.js";
+import { isListNoteOf, isOldName, leafFor } from "./vault_list_note.js";
 
 // ==================== TYPES ====================
 
@@ -584,9 +584,13 @@ function applyCreate(
   }
   fs.mkdirSync(resolved.path, { recursive: true });
   // A folder's list note: never a new README.md / index.md, never a second
-  // list note in one folder (CLAUDE.md Rule 9). An existing one is appended to.
-  const leaf = leafFor(resolved.path, sanitizeFilename(op.filename) || `capture.md`);
-  const target = path.join(resolved.path, leaf);
+  // list note in one folder (CLAUDE.md Rule 9). An existing one is appended
+  // to; with more than one, nothing is written and the op says why.
+  const chosen = leafFor(resolved.path, sanitizeFilename(op.filename) || `capture.md`);
+  if ("refused" in chosen) {
+    return { op: "create", status: "rejected", reason: op.reason, rejection: chosen.refused };
+  }
+  const target = path.join(resolved.path, chosen.leaf);
   if (fs.existsSync(target)) {
     appendWithSeparator(target, op.body);
   } else {
@@ -635,8 +639,11 @@ function applyMove(
   // A list-note name becomes the folder's list note name; when the folder
   // already has a list note, the destination exists and the move is rejected.
   const moving = path.dirname(fromValid.absPath) === dest.path ? path.basename(fromValid.absPath) : undefined;
-  const leaf = leafFor(dest.path, sanitizeFilename(op.toFilename) || path.basename(fromValid.absPath), moving);
-  const destPath = path.join(dest.path, leaf);
+  const chosen = leafFor(dest.path, sanitizeFilename(op.toFilename) || path.basename(fromValid.absPath), moving);
+  if ("refused" in chosen) {
+    return { op: "move", status: "rejected", reason: op.reason, rejection: `to-bucket: ${chosen.refused}` };
+  }
+  const destPath = path.join(dest.path, chosen.leaf);
   if (destPath === fromValid.absPath) {
     return { op: "move", status: "rejected", reason: op.reason, rejection: "no-op move (same path)" };
   }
@@ -1283,9 +1290,15 @@ export function summarizeVault(vault: string): string {
       continue;
     }
     const subDirs = subs.filter((e) => e.isDirectory());
-    // The bucket's own list note is not listed.
+    // The bucket's README.md and its renamed list note (`Inbox index.md`)
+    // are not listed; every other note is, `index.md` included (as before
+    // the rename).
     const subNotes = subs.filter(
-      (e) => e.isFile() && e.name.endsWith(".md") && !isListNote(e.name),
+      (e) =>
+        e.isFile() &&
+        e.name.endsWith(".md") &&
+        e.name !== "README.md" &&
+        (isOldName(e.name) || !isListNoteOf(top.name, e.name)),
     );
     for (const sub of subDirs.slice(0, 20)) {
       const noteCount = countNotes(path.join(topPath, sub.name));
