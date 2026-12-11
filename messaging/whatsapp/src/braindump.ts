@@ -33,6 +33,7 @@ import {
   type PendingPlanRow,
 } from "./db.js";
 import type { Config } from "./config.js";
+import { isListNote, leafFor } from "./vault_list_note.js";
 
 // ==================== TYPES ====================
 
@@ -582,7 +583,9 @@ function applyCreate(
     return { op: "create", status: "rejected", reason: op.reason, rejection: resolved.reason };
   }
   fs.mkdirSync(resolved.path, { recursive: true });
-  const leaf = sanitizeFilename(op.filename) || `capture.md`;
+  // A folder's list note: never a new README.md / index.md, never a second
+  // list note in one folder (CLAUDE.md Rule 9). An existing one is appended to.
+  const leaf = leafFor(resolved.path, sanitizeFilename(op.filename) || `capture.md`);
   const target = path.join(resolved.path, leaf);
   if (fs.existsSync(target)) {
     appendWithSeparator(target, op.body);
@@ -629,7 +632,10 @@ function applyMove(
     return { op: "move", status: "rejected", reason: op.reason, rejection: `to-bucket: ${dest.reason}` };
   }
   fs.mkdirSync(dest.path, { recursive: true });
-  const leaf = sanitizeFilename(op.toFilename) || path.basename(fromValid.absPath);
+  // A list-note name becomes the folder's list note name; when the folder
+  // already has a list note, the destination exists and the move is rejected.
+  const moving = path.dirname(fromValid.absPath) === dest.path ? path.basename(fromValid.absPath) : undefined;
+  const leaf = leafFor(dest.path, sanitizeFilename(op.toFilename) || path.basename(fromValid.absPath), moving);
   const destPath = path.join(dest.path, leaf);
   if (destPath === fromValid.absPath) {
     return { op: "move", status: "rejected", reason: op.reason, rejection: "no-op move (same path)" };
@@ -1026,8 +1032,10 @@ described below.
 
 You are filing this brain-dump capture into my PARA-organized
 Obsidian vault at ${vaultPath}. The vault is mounted via --add-dir, so
-read freely: README.md in each bucket explains what belongs there;
-existing notes show what's already covered.
+read freely: each bucket's list note explains what belongs there
+("0-Inbox/Inbox index.md", "1-Main-Notes/Main Notes index.md", and so
+on: "<folder words> index.md"; a folder not yet renamed has README.md or
+index.md); existing notes show what's already covered.
 
 Capture (from ${inputKind}, ${today}):
 ---
@@ -1154,9 +1162,12 @@ CONTENT:
 9. APPEND fragments don't need their own frontmatter (target already
    has one). Just the markdown body — the bot prepends a dated separator.
 
-10. When you create multiple files in a NEW sub-folder, also create an
-    index.md or README.md in that folder linking the siblings. This
-    gives the user a single entry point.
+10. When you create multiple files in a NEW sub-folder, also create a
+    list note in that folder linking the siblings, named "<folder words>
+    index.md" (folder "Side-Work" → "Side Work index.md"). This gives the
+    user a single entry point. A folder has one list note: never name a
+    new note README.md or index.md, and when the folder already has a
+    list note (README.md, index.md or "<words> index.md"), append to it.
 
 CONFIDENCE:
 
@@ -1249,7 +1260,7 @@ Output the JSON now. Nothing else.`;
 
 // ==================== VAULT SCAN ====================
 
-function summarizeVault(vault: string): string {
+export function summarizeVault(vault: string): string {
   const out: string[] = [`${vault}/`];
   let tops: fs.Dirent[];
   try {
@@ -1272,8 +1283,9 @@ function summarizeVault(vault: string): string {
       continue;
     }
     const subDirs = subs.filter((e) => e.isDirectory());
+    // The bucket's own list note is not listed.
     const subNotes = subs.filter(
-      (e) => e.isFile() && e.name.endsWith(".md") && e.name !== "README.md",
+      (e) => e.isFile() && e.name.endsWith(".md") && !isListNote(e.name),
     );
     for (const sub of subDirs.slice(0, 20)) {
       const noteCount = countNotes(path.join(topPath, sub.name));
