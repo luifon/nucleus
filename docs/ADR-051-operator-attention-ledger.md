@@ -39,6 +39,12 @@ or a date. As with add, the title must be non-empty after trimming, has a
 source URL have no field-specific length limit. The `id`, `source`,
 `source_key` and `created_at` fields are immutable.
 
+An edit can also set `category` to an existing category. As with add, the
+ledger matches the name without regard to ASCII case and stores its original
+spelling. An unknown name returns the available categories. In remote mode
+the CLI sends the full JSON over SSH. Older homelab programs reject the
+unknown field before applying any part of the edit.
+
 Each write and its history entry commit together. An edit event records the
 request, its time, its actor (`cli` or `dashboard`), and the old and new
 values of each changed field.

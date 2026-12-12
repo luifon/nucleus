@@ -341,6 +341,8 @@ pub struct NewItem {
 pub struct Edit {
     pub expected_updated_at: String,
     #[ts(optional)]
+    pub category: Option<String>,
+    #[ts(optional)]
     pub title: Option<String>,
     #[ts(optional = nullable)]
     pub description: Option<String>,
@@ -530,10 +532,10 @@ fn timestamp() -> String {
 #[error("{0}")]
 pub struct Refused(pub String);
 
-/// The add names a category the ledger does not have.
+/// The request names a category the ledger does not have.
 #[derive(Debug, thiserror::Error)]
-#[error("category not found: {0}")]
-pub struct UnknownCategory(pub String);
+#[error("category not found: {0}. Existing categories: {1}")]
+pub struct UnknownCategory(pub String, pub String);
 
 /// True when `error` is the ledger refusing the request itself, as opposed
 /// to a busy database, a missing file or another failure of the machine.
@@ -646,9 +648,7 @@ pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
 }
 
 pub(crate) async fn listing_in(conn: &mut SqliteConnection, history: bool) -> Result<Listing> {
-    let categories = sqlx::query_scalar("SELECT name FROM categories ORDER BY name COLLATE NOCASE")
-        .fetch_all(&mut *conn)
-        .await?;
+    let categories = category_names(conn).await?;
     let mut items: Vec<Item> = sqlx::query_as(
         "SELECT * FROM attention_items
         WHERE ? OR (owner = 'operator' AND status NOT IN ('completed','cancelled'))
@@ -735,12 +735,23 @@ pub(crate) async fn history_in(conn: &mut SqliteConnection, id: &str) -> Result<
     })
 }
 
-async fn canonical_category(conn: &mut sqlx::SqliteConnection, name: &str) -> Result<String> {
-    sqlx::query_scalar::<_, String>("SELECT name FROM categories WHERE name = ?")
+async fn category_names(conn: &mut SqliteConnection) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT name FROM categories ORDER BY name COLLATE NOCASE")
+        .fetch_all(conn)
+        .await
+}
+
+async fn canonical_category(conn: &mut SqliteConnection, name: &str) -> Result<String> {
+    if let Some(category) = sqlx::query_scalar("SELECT name FROM categories WHERE name = ?")
         .bind(name)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?
-        .ok_or_else(|| UnknownCategory(name.to_owned()).into())
+    {
+        return Ok(category);
+    }
+    let names = category_names(conn).await?;
+    let choices = if names.is_empty() { "none".into() } else { names.join(", ") };
+    Err(UnknownCategory(name.to_owned(), choices).into())
 }
 
 const TITLE_MAX_BYTES: usize = 300;
@@ -935,6 +946,13 @@ pub(crate) async fn edit_in(
     if previous.updated_at != input.expected_updated_at {
         return Err(Conflict.into());
     }
+    let category = if fields.get("category").is_some() {
+        let name = input.category.as_deref().ok_or_else(|| Refused("category must be a string".into()))?;
+        required(name, "category", 80)?;
+        canonical_category(&mut *tx, name).await?
+    } else {
+        previous.category.clone()
+    };
     let title = if fields.get("title").is_some() {
         let title = input.title.as_deref().context("title must be a string")?;
         required(title, "title", TITLE_MAX_BYTES)?;
@@ -996,6 +1014,7 @@ pub(crate) async fn edit_in(
     )?;
     let mut times: serde_json::Map<String, Value> = serde_json::from_str(&previous.field_times)?;
     for (column, old, new) in [
+        ("category", Some(previous.category.as_str()), Some(category.as_str())),
         ("title", Some(previous.title.as_str()), Some(title)),
         ("description", previous.description.as_deref(), description.as_deref()),
         ("source_url", previous.source_url.as_deref(), source_url.as_deref()),
@@ -1018,12 +1037,17 @@ pub(crate) async fn edit_in(
         }
     }
     let item: Item = sqlx::query_as(
-        "UPDATE attention_items SET title=?,description=?,source_url=?,status=?,priority=?,due_at=?,planned_at=?,deferred_until=?,completed_at=?,updated_at=?,field_times=?,version=version+1 WHERE id=? RETURNING *")
-        .bind(title).bind(description).bind(source_url).bind(status).bind(priority).bind(due_at).bind(planned_at).bind(deferred_until)
+        "UPDATE attention_items SET category=?,title=?,description=?,source_url=?,status=?,priority=?,due_at=?,planned_at=?,deferred_until=?,completed_at=?,updated_at=?,field_times=?,version=version+1 WHERE id=? RETURNING *")
+        .bind(&category).bind(title).bind(description).bind(source_url).bind(status).bind(priority).bind(due_at).bind(planned_at).bind(deferred_until)
         .bind(completed_at).bind(&now).bind(Value::Object(times).to_string())
         .bind(id).fetch_one(&mut *tx).await?;
     let mut changes = serde_json::Map::new();
     let values = [
+        (
+            "category",
+            serde_json::json!(previous.category),
+            serde_json::json!(item.category),
+        ),
         (
             "title",
             serde_json::json!(previous.title),

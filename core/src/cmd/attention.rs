@@ -38,7 +38,7 @@ pub(crate) enum Command {
     Add,
     /// Update an item from a JSON object on stdin.
     ///
-    /// Include expected_updated_at and any of title, description, source_url,
+    /// Include expected_updated_at and any of category, title, description, source_url,
     /// planned_at, deferred_until, due_at, status and urgent. Use null to
     /// clear the description, source URL or a date. For a recurring task,
     /// this edits only that occurrence.

@@ -34,6 +34,52 @@ async fn ledger(dir: &Path) -> sqlx::SqlitePool {
 }
 
 #[tokio::test]
+async fn edit_category_records_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Work").await.unwrap();
+    let task = super::add(&db, new_item("Pay bill", "Home")).await.unwrap();
+    let body = serde_json::json!({"expected_updated_at": task.updated_at, "category": "work"});
+    edit_op(&db, &task.id, body, Some("move")).await.unwrap();
+
+    assert_eq!(listing(&db, false).await.unwrap().items[0].category, "Work");
+    let audit = super::history(&db, &task.id).await.unwrap();
+    assert_eq!(audit.events.len(), 2);
+    assert_eq!(audit.events[1].detail["changes"], serde_json::json!({
+        "category": {"old": "Home", "new": "Work"}
+    }));
+}
+
+#[tokio::test]
+async fn edit_category_rejects_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Work").await.unwrap();
+    let task = super::add(&db, new_item("Pay bill", "Home")).await.unwrap();
+    let body = serde_json::json!({"expected_updated_at": task.updated_at, "category": "Missing", "title": "Changed"});
+    let error = edit_op(&db, &task.id, body, None).await.unwrap_err();
+    assert!(error.is::<super::UnknownCategory>(), "{error}");
+    assert!(error.to_string().contains("Home, Work"), "{error}");
+    assert_eq!(listing(&db, false).await.unwrap().items[0].title, task.title);
+    assert_eq!(updates(&db, &task.id).await, 0);
+}
+
+#[tokio::test]
+async fn edit_category_preserves_when_omitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Work").await.unwrap();
+    let task = super::add(&db, new_item("Pay bill", "Home")).await.unwrap();
+    let body = serde_json::json!({"expected_updated_at": task.updated_at, "category": "Work"});
+    let moved = edit_op(&db, &task.id, body, None).await.unwrap();
+    let body = serde_json::json!({"expected_updated_at": moved["updated_at"], "urgent": true});
+    let saved = edit_op(&db, &task.id, body, None).await.unwrap();
+    assert_eq!(saved["category"], "Work");
+    let audit = super::history(&db, &task.id).await.unwrap();
+    assert!(audit.events[2].detail["changes"].get("category").is_none());
+}
+
+#[tokio::test]
 async fn two_connections_replaying_the_same_edit_get_one_result_and_one_event() {
     let dir = tempfile::tempdir().unwrap();
     let first = ledger(dir.path()).await;
