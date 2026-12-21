@@ -1747,9 +1747,47 @@ root. Each block works in bash and in zsh. No step deletes a data file.
 
 Round 15 removed the brain-dump pipeline of the WhatsApp bot and the
 distiller (ADR-052, fifteenth round). The steps run once on each machine,
-in this order, from the workspace root. No step deletes a data file.
+in this order, from the workspace root. Each block works in bash and in
+zsh. No step deletes a data file.
 
-1. **Remove the distiller job**, before the install, for the reason given
+1. **Check the ordinary group lists for the brain-dump group.** The new bot
+   has one kind of group. A group that is also in
+   `WHATSAPP_ALLOWED_GROUP_NAMES` or `WHATSAPP_ALLOWED_CHAT_IDS` becomes a
+   conversation: the bot answers its messages and may send to it. The block
+   compares the lists in `.env`, and the group names and JIDs in the
+   running bot's last `allowlist resolved` log line, so it also finds a
+   group that is listed by name in one list and by JID in the other:
+
+   ```sh
+   bash -c 'set -a; [ ! -f .env ] || . ./.env; exec node -e "$0"' '
+     const fs = require("fs");
+     const list = (k) => (process.env[k] || "").split(",").map((s) => s.trim()).filter(Boolean);
+     const low = (a) => a.map((s) => s.toLowerCase());
+     let seen = null;
+     for (const l of fs.readFileSync("memory/whatsapp.log", "utf8").split("\n")) {
+       if (!l.includes("whatsapp: allowlist resolved")) continue;
+       try { seen = JSON.parse(l); } catch {}
+     }
+     if (!seen) { console.log("CHECK FAILED: no allowlist line in memory/whatsapp.log; compare the lists by hand."); process.exit(1); }
+     const jids = new Set(list("WHATSAPP_BRAINDUMP_CHAT_IDS"));
+     const names = new Set(low(list("WHATSAPP_BRAINDUMP_GROUP_NAMES")));
+     for (const [jid, role] of Object.entries(seen.allowedJids || {})) if (role === "braindump") jids.add(jid);
+     for (const [name, jid] of Object.entries(seen.matched || {})) {
+       if (names.has(name)) jids.add(jid);
+       if (jids.has(jid)) names.add(name);
+     }
+     const both = [
+       ...low(list("WHATSAPP_ALLOWED_GROUP_NAMES")).filter((n) => names.has(n)).map((n) => "WHATSAPP_ALLOWED_GROUP_NAMES: " + n),
+       ...list("WHATSAPP_ALLOWED_CHAT_IDS").filter((j) => jids.has(j)).map((j) => "WHATSAPP_ALLOWED_CHAT_IDS: " + j),
+     ];
+     if (both.length) { console.log("CHECK FAILED: a brain-dump group is also in an ordinary list:\n  " + both.join("\n  ")); process.exit(1); }
+     console.log("Check passed: no brain-dump group is in an ordinary list.");
+   '
+   ```
+
+   When it names an entry, delete that entry from `.env` before step 4,
+   unless the bot should answer in that group.
+2. **Remove the distiller job**, before the install, for the reason given
    in step 1 of "Install round 14". The installer checks the files and the
    loaded job before it stops or deletes anything; add `--dry-run` to see
    what it would do.
@@ -1760,23 +1798,72 @@ in this order, from the workspace root. No step deletes a data file.
 
    It ends with exit code 0; it prints `already removed:` when the job was
    not there. Do not go on after an error.
-2. **Install the new code:** `./tools/build.sh`. The web app does not
-   change.
-3. **Close the two tmux sessions that nothing uses any more**, if they
-   exist. The new bot does not close the brain-dump session at its start:
+3. **Install the new code:** `./tools/build.sh`. The web app does not
+   change. `build.sh` does not restart the WhatsApp bot.
+4. **Restart the WhatsApp bot, and check that the restart happened.** Until
+   then the old bot runs the code it loaded at its start and still files
+   brain dumps, and it still answers in its DM.
+   `tools/restart-bots.sh` skips the bot and ends with exit code 0 while
+   the outbound queue has a pending message, also at 04:00, so its exit
+   code does not show a restart. The block waits up to 10 minutes for an
+   empty queue, runs the restart, and then reads the bot's log. The restart
+   itself first waits for a running compaction (at most 45 minutes):
 
    ```sh
-   tmux kill-session -t =nucleus-whatsapp-braindump
-   tmux kill-session -t =nucleus-distiller
+   (
+     prefix="$(bash -c 'set -a; [ ! -f .env ] || . ./.env; echo "${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"')"
+     unit=nucleus; [ "$prefix" = dev.nucleus ] || unit="$(printf %s "$prefix" | tr . -)"
+     waited=0
+     while :; do
+       n="$(sqlite3 -readonly memory/whatsapp.db "select count(*) from outbound_queue where status in ('pending','in_flight');")" || { echo "FAILED: the outbound queue could not be read. The bot was not restarted."; exit 1; }
+       [ "$n" = 0 ] && break
+       [ "$waited" -lt 600 ] || { echo "FAILED: $n message(s) still wait in the outbound queue. The bot was not restarted. Run this step again."; exit 1; }
+       sleep 5; waited=$((waited + 5))
+     done
+     old="$(grep -a '"msg":"whatsapp: starting"' memory/whatsapp.log | tail -n 1 | grep -oE '"pid":[0-9]+' | cut -d: -f2)"
+     since="$(date +%s)"
+     out="$(./tools/restart-bots.sh | tee /dev/stderr)"
+     printf '%s\n' "$out" | grep -qF -e "OK    $prefix.whatsapp — restarted" -e "OK    $unit-whatsapp — restarted" || { echo "FAILED: the output has no line 'OK ... whatsapp — restarted', so the old bot may still run. Run this step again."; exit 1; }
+     tries=0
+     while :; do
+       start="$(grep -a '"msg":"whatsapp: starting"' memory/whatsapp.log | tail -n 1)"
+       pid="$(printf '%s\n' "$start" | grep -oE '"pid":[0-9]+' | cut -d: -f2)"
+       at="$(printf '%s\n' "$start" | grep -oE '"time":[0-9]+' | cut -d: -f2)"
+       if [ -n "$pid" ] && [ "$pid" != "$old" ] && [ "${at%???}" -ge "$since" ] && grep -a "\"pid\":$pid," memory/whatsapp.log | grep -qF '"msg":"whatsapp: connected"'; then break; fi
+       tries=$((tries + 1))
+       [ "$tries" -lt 60 ] || { echo "FAILED: no new bot process connected within 60 seconds. Read memory/whatsapp.log."; exit 1; }
+       sleep 1
+     done
+     case "$start" in *brainDumpGroups*) echo "FAILED: the new process still runs the old code: its start line names brainDumpGroups. Check that this checkout has round 15."; exit 1 ;; esac
+     kill -0 "$pid" 2>/dev/null || { echo "FAILED: the new bot process $pid has ended. Read memory/whatsapp.log."; exit 1; }
+     if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then echo "FAILED: the old bot process $old still runs."; exit 1; fi
+     echo "Done: the new bot runs as process $pid; the old process ${old:-(none in the log)} has ended."
+   )
    ```
-4. **Restart the WhatsApp bot:** `./tools/restart-bots.sh`. The bot runs
-   the code it loaded at its start, so until then it still files brain
-   dumps.
-5. **Check.** `./target/release/nucleus distiller` prints the usage text
+
+   Go on only after the line that starts with `Done:`. It means that the
+   restart's output has the line `OK    <prefix>.whatsapp — restarted (pid
+   …)` (on Linux `OK    <unit> — restarted`), that a process with another
+   pid wrote `whatsapp: starting` and `whatsapp: connected` after the
+   restart, that this start line has no `brainDumpGroups` field (only the
+   old code writes it), and that the old process has ended. After a
+   `FAILED:` line, fix what it names and run the block again.
+5. **Close the two tmux sessions that nothing uses any more.** Do this only
+   after step 4: the old bot could start the brain-dump session again, and
+   the new bot does not close it. The quotes are needed: zsh reads an
+   unquoted `=name` as the path of a command.
+
+   ```sh
+   tmux kill-session -t '=nucleus-whatsapp-braindump'
+   tmux kill-session -t '=nucleus-distiller'
+   ```
+
+   `can't find session` means that the session was not there.
+6. **Check.** `./target/release/nucleus distiller` prints the usage text
    and ends with an error. `./target/release/nucleus deploy units check`
-   reports that the templates match. `memory/whatsapp.log` shows the bot
-   connected, and it answers a message in its DM or group.
-6. **Delete the settings nothing reads.** In `.env`:
+   reports that the templates match. The bot answers a message in its DM
+   or group.
+7. **Delete the settings nothing reads.** In `.env`:
    `WHATSAPP_BRAINDUMP_GROUP_NAMES`, `WHATSAPP_BRAINDUMP_CHAT_IDS` and
    `NUCLEUS_PERSONA_WHATSAPP_BRAINDUMP`. In `nucleus.toml`: `retain_days`
    under `[diary]` (one warning line until then), any `[distiller]`
@@ -1786,13 +1873,17 @@ in this order, from the workspace root. No step deletes a data file.
    `apply_failed`). Keep the four retired names in `[vault_check]
    source_vocabulary`: existing notes carry them. Keep `[diary] root`.
 
-The bot ignores messages in the brain-dump group and sends nothing to it;
-the group can be deleted in WhatsApp. These stay on disk and no code reads
-them: `memory/distiller.log`, `memory/diaries/distiller/`, the
-`_pending.md` files in the diary folders, the tables `pending_plans` and
-`pending_classifications` in `memory/whatsapp.db`, and the distiller's
-rows in `memory/chore_state.db`. A diary file is no longer deleted
-automatically.
+The bot ignores messages in the former brain-dump group and sends nothing
+to it, as long as the group is in no other list (step 1); the group can
+then be deleted in WhatsApp.
+
+These stay on disk: `memory/distiller.log`, `memory/diaries/distiller/`,
+the `_pending.md` files in the diary folders, the tables `pending_plans`
+and `pending_classifications` in `memory/whatsapp.db`, and the distiller's
+rows in `memory/chore_state.db`. No code uses them for the removed
+features. The backup still copies all of them with the rest of `memory/`,
+and `nucleus secrets` still scans the text in the two databases. A diary
+file is no longer deleted automatically.
 
 ### Remove retired settings
 
