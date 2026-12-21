@@ -33,8 +33,6 @@ pub struct Ident {
     /// write, rename or metadata change, and cannot be set by a program
     /// (unlike mtime).
     pub ctime_ns: i128,
-    /// Birth time in unix seconds, where the filesystem records it.
-    pub birthtime: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +54,6 @@ impl Ident {
             FileType::Symlink => Kind::Symlink,
             _ => Kind::Other,
         };
-        #[cfg(target_vendor = "apple")]
-        let birthtime = Some(st.st_birthtime as i64);
-        #[cfg(not(target_vendor = "apple"))]
-        let birthtime = None;
         Self {
             kind,
             dev: st.st_dev as u64,
@@ -68,7 +62,6 @@ impl Ident {
             links: st.st_nlink as u64,
             mtime_ns: st.st_mtime as i128 * 1_000_000_000 + st.st_mtime_nsec as i128,
             ctime_ns: st.st_ctime as i128 * 1_000_000_000 + st.st_ctime_nsec as i128,
-            birthtime,
         }
     }
 

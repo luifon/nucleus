@@ -85,7 +85,7 @@ pub struct Section {
     /// (`<vault>/.needs-me`); it holds the homelab's snapshot.
     pub sync_dir: Option<PathBuf>,
     /// Absolute path of the notes folder on this machine. Default: the
-    /// folder `0-Inbox/Needs-me` of the vault that holds `sync_dir`.
+    /// folder `2-Daily-Notes/_needs-me` of the vault that holds `sync_dir`.
     #[serde(default)]
     pub notes_dir: Option<PathBuf>,
     #[serde(default = "default_connect")]
@@ -126,7 +126,7 @@ fn default_ssh() -> String {
 }
 
 /// The vault folder for offline notes, relative to the vault.
-pub const NOTES_FOLDER: &str = "0-Inbox/Needs-me";
+pub const NOTES_FOLDER: &str = "2-Daily-Notes/_needs-me";
 
 /// Read `[needs_me]` from `<workspace>/nucleus.toml` on its own. A file or
 /// table that does not exist means local mode. A file that does not parse

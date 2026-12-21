@@ -518,9 +518,9 @@ fn the_call_deadline_stays_below_freedesks_limits() {
 }
 
 #[test]
-fn the_notes_folder_defaults_to_the_vaults_inbox_and_is_kept_apart_from_the_sync_folder() {
+fn the_notes_folder_defaults_to_the_daily_notes_subfolder_and_is_kept_apart_from_the_sync_folder() {
     let remote = Remote::from_section(section(6)).unwrap();
-    assert_eq!(remote.notes_dir, Path::new("/vault/0-Inbox/Needs-me"));
+    assert_eq!(remote.notes_dir, Path::new("/vault/2-Daily-Notes/_needs-me"));
     let mut inside = section(6);
     inside.notes_dir = Some("/vault/.needs-me/notes".into());
     assert!(Remote::from_section(inside).is_err());
@@ -793,15 +793,15 @@ fn only_markdown_notes_are_filed_and_conflict_copies_are_shown_apart() {
         ("Groceries.txt", Kind::Other),
         ("Groceries.sync-conflict-20261207-101500-ABCDEFG.md", Kind::ConflictCopy),
     ] {
-        assert_eq!(notes::classify("Needs-me", OsStr::new(name)), kind, "{name}");
+        assert_eq!(notes::classify("_needs-me", OsStr::new(name)), kind, "{name}");
     }
 }
 
 fn vault(dir: &Path) -> (PathBuf, PathBuf) {
     let vault = dir.join("vault");
-    std::fs::create_dir_all(vault.join("0-Inbox/Needs-me")).unwrap();
-    std::fs::write(vault.join("0-Inbox/Needs-me/README.md"), "# Needs-me notes\n").unwrap();
-    (vault.join(".needs-me"), vault.join("0-Inbox/Needs-me"))
+    std::fs::create_dir_all(vault.join("2-Daily-Notes/_needs-me")).unwrap();
+    std::fs::write(vault.join("2-Daily-Notes/_needs-me/README.md"), "# Needs-me notes\n").unwrap();
+    (vault.join(".needs-me"), vault.join("2-Daily-Notes/_needs-me"))
 }
 
 #[tokio::test]
@@ -1220,6 +1220,35 @@ fn an_offline_note_name_fits_on_linux_with_sixty_multibyte_letters() {
     assert!(std::fs::read_to_string(&path).unwrap().contains(&title));
     let name = path.file_name().unwrap().to_str().unwrap();
     assert!(name.len() <= 255, "{name} is {} bytes", name.len());
+}
+
+/// Syncthing does not copy a file whose name holds a word of the exclusion
+/// floor, so the name of a note leaves those words out. The text keeps the
+/// title, and the same request with another title is still refused.
+#[test]
+fn an_offline_note_with_a_credential_word_in_its_title_has_a_name_that_syncs() {
+    let floor = crate::vault::exclude::Exclusions::new(&[], "").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, folder) = vault(dir.path());
+    let op = "0b1c2d3e-0000-4000-8000-00000000000";
+    for (n, title, part) in [
+        (1, "Reset password", "Reset"),
+        (2, "Trocar a senha do banco", "Trocar a do banco"),
+        (3, "Renew the API-KEY, then the secret/token", "Renew the then the token"),
+        (4, "Passwords", "task"),
+        (5, "Clean the homelab", "Clean the homelab"),
+    ] {
+        let id = format!("{op}{n}");
+        let path = notes::write_for(&folder, &new_item(title, "Home"), &id, Utc::now(), chrono_tz::UTC).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("{part} (op {id}).md"));
+        assert!(!floor.path_excluded(&format!("2-Daily-Notes/_needs-me/{name}")), "{name}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(notes::parse_written(&text).unwrap().title, title);
+    }
+    let again = |title: &str| notes::write_for(&folder, &new_item(title, "Home"), &format!("{op}1"), Utc::now(), chrono_tz::UTC);
+    assert!(again("Reset password").is_ok());
+    assert!(super::is_refusal(&again("Reset secret").unwrap_err()));
 }
 
 /// The filed folder is never followed through a link: nothing is written

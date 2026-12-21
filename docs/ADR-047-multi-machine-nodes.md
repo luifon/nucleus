@@ -2,6 +2,8 @@
 
 **Status as of 2026-12-06: replaced.** Nucleus runs on one machine. Node daemons, task placement and the vault sync service were removed. The shared job manifest still generates launchd and systemd user templates. The `vault-sync stignore` command still maintains Syncthing credential exclusions.
 
+**2026-12-21:** The block that `vault-sync stignore` writes also keeps `4-Areas/Accounts` out of the sync ([[ADR-055]]).
+
 **2026-12-05 update.** ADR-040 was withdrawn. References below to tool
 approval requests, delete escalations, reminder-command authorization, and
 the session write sandbox describe the earlier implementation. Dashboard

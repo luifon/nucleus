@@ -84,7 +84,7 @@ widgets = [
 # run_as = "your-user"                       # through runuser; empty: the SSH login
 # program = "/absolute/path/to/needs-me"     # on the other machine
 # sync_dir = "/absolute/path/to/vault/.needs-me"   # on this machine
-# notes_dir = "/absolute/path/to/vault/0-Inbox/Needs-me"   # default: this folder of the vault of sync_dir
+# notes_dir = "/absolute/path/to/vault/2-Daily-Notes/_needs-me"   # default: this folder of the vault of sync_dir
 # connect_timeout_secs = 3
 # call_timeout_secs = 6                      # 2 to 7: FreeDesk stops reads at 8 s
 # `mode` is required once the table exists; a table without it is an error.
@@ -132,7 +132,7 @@ nucleus_dashboard = 8092
 # ADR-035 vault search (`nucleus vault-search`, the dashboard search box).
 # `exclude` ADDS vault-relative globs to a built-in floor that cannot be
 # removed: dot folders, credential-like names (*password*, *senha*,
-# *credential*, *secret*, *api-key*, *.pem, *.key) and any `homelab` folder.
+# *credential*, *secret*, *api-key*, *.pem, *.key), any `homelab` folder and the area `4-Areas/Accounts`.
 # A pattern without `/` matches any single path component. Excluded notes
 # are never indexed, returned, reported by vault-check, modified, or opened
 # or listed by the dashboard. Changes apply at the next search or request,
@@ -153,7 +153,6 @@ credential_content_regex = ""
 # has matched since the last scheduled run (5 fields, NUCLEUS_TZ).
 [vault_check]
 cron = "0 20 * * 0"                 # Sunday 20:00
-inbox_max_age_days = 14
 required_frontmatter = ["created", "source"]   # CLAUDE.md Rule 9.7
 # Allowed `source:` values. `x*` is a prefix; `a+b` passes when each part does.
 # Add your own writers (skills, imports) here.
@@ -166,19 +165,21 @@ source_vocabulary = [
   "claude-session*", "voice-dictation", "deep-research", "research",
   "manual", "import",
 ]
-# Never reported as orphans: hubs, journals, the inbox, the archive, and
-# `_`-prefixed pipeline files. A folder's list note named after its folder
-# ("Inbox index.md", CLAUDE.md Rule 9.9) is exempt from the orphan,
-# frontmatter, stale-inbox and duplicate findings without a glob here.
-orphan_exempt = ["README.md", "index.md", "Home.md", "_*", "0-Inbox/**", "1-Main-Notes/**", "2-Daily-Notes/**", "7-Archives/**"]
+# Never reported as orphans: hubs, journals, the archive, and files and
+# folders whose name starts with `_`. A folder's list note named after its
+# folder ("Archives index.md", CLAUDE.md Rule 9.9) is exempt from the orphan,
+# frontmatter and duplicate findings without a glob here.
+orphan_exempt = ["README.md", "index.md", "Home.md", "_*", "1-Main-Notes/**", "2-Daily-Notes/**", "7-Archives/**"]
 # Never reported for frontmatter or source.
 frontmatter_exempt = ["README.md", "Home.md"]
 # Intentional repeats: a duplicate_name / dated_series / similar_title /
 # duplicate_content finding is suppressed when EVERY member note matches.
 # Same matcher as orphan_exempt (no `/` = any path component; with `/` = whole
-# path). Empty by default. Example: template notes that repeat per project, and
-# a dated check-in series.
-# duplicate_exempt = ["contract.md", "stack.md", "4-Areas/Wellbeing/check-ins/**"]
+# path). The default is the dated series of handoff notes between sessions
+# (ADR-055). A list here replaces the default, so keep that entry. Example with
+# template notes that repeat per project, and a dated check-in series:
+# duplicate_exempt = ["**/handoff/**", "contract.md", "stack.md", "4-Areas/Example/weekly/**"]
+duplicate_exempt = ["**/handoff/**"]
 # Scheduled runs: apply the safe fix (move empty `Untitled*` files that
 # nothing links to into memory/vault-quarantine/). The check never rewrites
 # a note; a missing `created` is only reported.

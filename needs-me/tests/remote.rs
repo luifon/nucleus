@@ -46,7 +46,7 @@ fn ssh(dir: &Path, config: &Path, down: bool) -> String {
 }
 
 /// The Mac's client; `sync` is the Mac's `<vault>/.needs-me`, so its notes
-/// folder is `<vault>/0-Inbox/Needs-me`.
+/// folder is `<vault>/2-Daily-Notes/_needs-me`.
 fn remote(ssh: String, sync: &Path) -> Remote {
     Remote::from_section(Section {
         mode: Mode::Remote,
@@ -101,13 +101,13 @@ fn ssh_with(dir: &Path, config: &Path, name: &str, trigger: &str, action: &str) 
 /// the snapshot and the notes.
 fn homelab(dir: &Path) -> std::path::PathBuf {
     let config = dir.join("needs-me.toml");
-    std::fs::create_dir_all(dir.join("homelab-vault/0-Inbox/Needs-me")).unwrap();
+    std::fs::create_dir_all(dir.join("homelab-vault/2-Daily-Notes/_needs-me")).unwrap();
     std::fs::write(
         &config,
         format!(
             "database = 'data/attention.db'\nsync_dir = '{}'\nnotes_dir = '{}'\ntime_zone = 'UTC'\n",
             dir.join("sync").display(),
-            dir.join("homelab-vault/0-Inbox/Needs-me").display()
+            dir.join("homelab-vault/2-Daily-Notes/_needs-me").display()
         ),
     )
     .unwrap();
@@ -138,12 +138,12 @@ fn titles(config: &Path) -> Vec<String> {
 async fn online_offline_and_back_with_the_real_program() {
     let dir = tempfile::tempdir().unwrap();
     let config = homelab(dir.path());
-    let homelab_notes = dir.path().join("homelab-vault/0-Inbox/Needs-me");
+    let homelab_notes = dir.path().join("homelab-vault/2-Daily-Notes/_needs-me");
     let homelab_sync = dir.path().join("sync");
     let mac_vault = dir.path().join("mac-vault");
-    std::fs::create_dir_all(mac_vault.join("0-Inbox")).unwrap();
+    std::fs::create_dir_all(mac_vault.join("2-Daily-Notes")).unwrap();
     let mac_sync = mac_vault.join(".needs-me");
-    let mac_notes = mac_vault.join("0-Inbox/Needs-me");
+    let mac_notes = mac_vault.join("2-Daily-Notes/_needs-me");
     let online = remote(ssh(dir.path(), &config, false), &mac_sync);
     let offline = remote(ssh(dir.path(), &config, true), &mac_sync);
 
@@ -216,7 +216,7 @@ async fn online_offline_and_back_with_the_real_program() {
     assert_eq!(filed["notes"][0]["outcome"], "filed", "{filed}");
     assert_eq!(filed["notes"][0]["ids"].as_array().unwrap().len(), 1);
     assert!(!homelab_notes.join(&name).exists());
-    assert!(dir.path().join("homelab-vault/0-Inbox/Needs-me/filed").is_dir(), "archived in the vault");
+    assert!(dir.path().join("homelab-vault/2-Daily-Notes/_needs-me/filed").is_dir(), "archived in the vault");
     // A second run finds no note.
     assert!(program(&config, &["note", "take", "--work", work_arg, "--settle-secs", "0"], "")["notes"].as_array().unwrap().is_empty());
     assert_eq!(titles(&config).iter().filter(|t| *t == "Offline task").count(), 1);
@@ -291,7 +291,7 @@ async fn an_add_without_an_answer_is_found_by_id_or_reported_as_not_confirmed_an
     let dir = tempfile::tempdir().unwrap();
     let config = homelab(dir.path());
     let sync = dir.path().join("mac-vault/.needs-me");
-    std::fs::create_dir_all(dir.path().join("mac-vault/0-Inbox")).unwrap();
+    std::fs::create_dir_all(dir.path().join("mac-vault/2-Daily-Notes")).unwrap();
     // The add commits and its reply is lost; the question finds it applied.
     let found = remote(ssh_with(dir.path(), &config, "ssh-lose-add", "'add'", "lose-reply"), &sync);
     let Added::Filed(task) = found.add(item("Found by id")).await.unwrap() else { panic!("not found") };
@@ -302,7 +302,7 @@ async fn an_add_without_an_answer_is_found_by_id_or_reported_as_not_confirmed_an
     cut.call_timeout = std::time::Duration::from_secs(2);
     let error = cut.add(item("Kept by id")).await.unwrap_err();
     assert!(error.to_string().contains("not confirmed whether the change was made"), "{error}");
-    assert!(!dir.path().join("mac-vault/0-Inbox/Needs-me").exists());
+    assert!(!dir.path().join("mac-vault/2-Daily-Notes/_needs-me").exists());
     assert_eq!(titles(&config).iter().filter(|t| *t == "Kept by id").count(), 1);
 }
 
@@ -325,7 +325,7 @@ fn the_same_identified_add_without_a_time_is_answered_twice_with_the_same_task()
 fn the_filing_commands_file_by_hand_record_problems_and_refuse_a_changed_note() {
     let dir = tempfile::tempdir().unwrap();
     let config = homelab(dir.path());
-    let notes = dir.path().join("homelab-vault/0-Inbox/Needs-me");
+    let notes = dir.path().join("homelab-vault/2-Daily-Notes/_needs-me");
     std::fs::write(notes.join("README.md"), "# Needs-me notes\n").unwrap();
     std::fs::write(notes.join("Two tasks.md"), "- water the plants\n- pay the rent by Friday\n").unwrap();
     let paths = program(&config, &["note", "paths"], "");
@@ -566,7 +566,7 @@ async fn a_keyed_add_retried_online_after_its_offline_note_is_filed_keeps_one_ta
     let dir = tempfile::tempdir().unwrap();
     let config = homelab(dir.path());
     let mac = dir.path().join("mac-vault");
-    std::fs::create_dir_all(mac.join("0-Inbox")).unwrap();
+    std::fs::create_dir_all(mac.join("2-Daily-Notes")).unwrap();
     let sync = mac.join(".needs-me");
     let offline = remote(ssh(dir.path(), &config, true), &sync);
     let online = remote(ssh(dir.path(), &config, false), &sync);
@@ -577,7 +577,7 @@ async fn a_keyed_add_retried_online_after_its_offline_note_is_filed_keeps_one_ta
         panic!("expected an offline note");
     };
     let name = path.file_name().unwrap().to_str().unwrap();
-    std::fs::copy(&path, dir.path().join("homelab-vault/0-Inbox/Needs-me").join(name)).unwrap();
+    std::fs::copy(&path, dir.path().join("homelab-vault/2-Daily-Notes/_needs-me").join(name)).unwrap();
     let read = nucleus_core::attention::notes::digest_of(&std::fs::read(&path).unwrap());
     program(&config, &["note", "file", name, "--sha256", &read], r#"{"items":[{"category":"Home","title":"Buy batteries"}]}"#);
     assert_eq!(titles(&config), ["Buy batteries"]);

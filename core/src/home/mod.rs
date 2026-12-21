@@ -371,13 +371,13 @@ mod tests {
     fn widget_registry_keeps_order_and_filters() {
         let config: HomeConfig = toml::from_str(
             r#"
-            widgets = [{id="recent-notes", filters=["0-Inbox"]}, {id="attention"}]
+            widgets = [{id="recent-notes", filters=["5-Resources"]}, {id="attention"}]
         "#,
         )
         .unwrap();
         config.validate().unwrap();
         assert_eq!(config.widgets[0].id, WidgetId::RecentNotes);
-        assert_eq!(config.widgets[0].filters, ["0-Inbox"]);
+        assert_eq!(config.widgets[0].filters, ["5-Resources"]);
         assert_eq!(config.widgets[1].id, WidgetId::Attention);
     }
 

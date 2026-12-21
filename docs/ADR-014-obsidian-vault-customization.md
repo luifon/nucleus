@@ -1,5 +1,10 @@
 # ADR-014 — Obsidian vault customization for read-mostly operator use
 
+2026-12-21: [[ADR-055]] changed the folder structure that this ADR calls
+locked. `0-Inbox` is gone, with its icon and the "Recent inbox" section, and
+`6-Pages` has the place and the color of `6-Slipbox`. The current tables are in the
+`obsidian-tweaks` skill.
+
 2026-12-20 (ADR-052, fifteenth round): the brain-dump pipeline named below
 was removed; sessions write the notes. The vault customization is unchanged.
 

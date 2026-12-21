@@ -1733,7 +1733,7 @@ pub(crate) mod tests {
             r#"{"iss":"https://abcdefghijklmnopqrst.supabase.co/auth/v1","role":"authenticated","sub":"u1"}"#,
         );
         let (maps, firebase, bare) = (google_key('m'), google_key('f'), google_key('b'));
-        let vault = dir.path().join("vault/3-Projects/App");
+        let vault = dir.path().join("vault/3-Projects/Products/App");
         std::fs::create_dir_all(&vault).unwrap();
         std::fs::write(
             vault.join("keys.md"),

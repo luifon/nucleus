@@ -196,9 +196,6 @@ pub struct VaultCheckConfig {
     /// wake runs the check. Default: Sunday 20:00.
     #[serde(default = "default_vault_check_cron")]
     pub cron: String,
-    /// 0-Inbox notes older than this are reported.
-    #[serde(default = "default_inbox_max_age_days")]
-    pub inbox_max_age_days: i64,
     /// Frontmatter keys every note must carry (CLAUDE.md Rule 9.7).
     #[serde(default = "default_required_frontmatter")]
     pub required_frontmatter: Vec<String>,
@@ -206,7 +203,7 @@ pub struct VaultCheckConfig {
     /// joined with `+` (`a+b`) is valid when every part is.
     #[serde(default = "default_source_vocabulary")]
     pub source_vocabulary: Vec<String>,
-    /// Notes never reported as orphans (hubs, journals, inbox, archive).
+    /// Notes never reported as orphans (hubs, journals, archive).
     #[serde(default = "default_orphan_exempt")]
     pub orphan_exempt: Vec<String>,
     /// Notes never reported for missing frontmatter or unknown source.
@@ -232,7 +229,6 @@ impl Default for VaultCheckConfig {
     fn default() -> Self {
         Self {
             cron: default_vault_check_cron(),
-            inbox_max_age_days: default_inbox_max_age_days(),
             required_frontmatter: default_required_frontmatter(),
             source_vocabulary: default_source_vocabulary(),
             orphan_exempt: default_orphan_exempt(),
@@ -246,9 +242,6 @@ impl Default for VaultCheckConfig {
 
 fn default_vault_check_cron() -> String {
     "0 20 * * 0".to_string()
-}
-fn default_inbox_max_age_days() -> i64 {
-    14
 }
 fn default_required_frontmatter() -> Vec<String> {
     vec!["created".to_string(), "source".to_string()]
@@ -286,7 +279,6 @@ fn default_orphan_exempt() -> Vec<String> {
         "index.md",
         "Home.md",
         "_*",
-        "0-Inbox/**",
         "1-Main-Notes/**",
         "2-Daily-Notes/**",
         "7-Archives/**",
@@ -298,10 +290,11 @@ fn default_orphan_exempt() -> Vec<String> {
 fn default_frontmatter_exempt() -> Vec<String> {
     ["README.md", "Home.md"].iter().map(|s| s.to_string()).collect()
 }
-/// Empty by default: duplicate findings are intentional-repeat decisions the
-/// operator makes per vault, configured in `nucleus.toml`, not shipped here.
+/// Only the handoff notes between sessions, which the vault layout makes a
+/// dated series (ADR-055). Other intended repeats are decisions the operator
+/// makes per vault, configured in `nucleus.toml`.
 fn default_duplicate_exempt() -> Vec<String> {
-    Vec::new()
+    vec!["**/handoff/**".to_string()]
 }
 
 /// The daily backup to the homelab (ADR-039). Everything here is the same
@@ -878,6 +871,11 @@ fn warn_retired_settings(text: &str) {
         static WARN: Once = Once::new();
         WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed retain_days of [diary] in nucleus.toml")));
     }
+    // ADR-055: the vault has no inbox, so the check has no stale-inbox rule.
+    if value.get("vault_check").is_some_and(|check| check.get("inbox_max_age_days").is_some()) {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed inbox_max_age_days of [vault_check] in nucleus.toml")));
+    }
 }
 
 /// Write one warning line to stderr. A failed write (stderr is a closed
@@ -1338,11 +1336,11 @@ mod vault_config_tests {
         assert_eq!(search.exclude, ds.exclude);
         assert_eq!(search.credential_content_regex, ds.credential_content_regex);
         assert_eq!(check.cron, dc.cron);
-        assert_eq!(check.inbox_max_age_days, dc.inbox_max_age_days);
         assert_eq!(check.required_frontmatter, dc.required_frontmatter);
         assert_eq!(check.source_vocabulary, dc.source_vocabulary);
         assert_eq!(check.orphan_exempt, dc.orphan_exempt);
         assert_eq!(check.frontmatter_exempt, dc.frontmatter_exempt);
+        assert_eq!(check.duplicate_exempt, dc.duplicate_exempt);
         assert_eq!((check.scheduled_apply, check.notify), (dc.scheduled_apply, dc.notify));
     }
 

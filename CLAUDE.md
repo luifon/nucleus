@@ -174,58 +174,86 @@ further venues are planned; if that ever changes, keep the split.
 
 ## Rule 9 — Writing into the Obsidian vault (T3 / second brain)
 
-The vault at `~/Documents/Obsidian/` is PARA-organized with three
-extension buckets (see ADR-005). 8 top-level folders, renumbered
-2026-05-21 to a rainbow scheme:
+The vault at `~/Documents/Obsidian/` has 7 top-level folders (ADR-055;
+the PARA model behind them is in ADR-005). There is no inbox.
 
 | # | Folder | Belongs here |
 |---|---|---|
-| 0 | `0-Inbox` | Unclassified captures; "I'll figure out where this goes later" |
-| 1 | `1-Main-Notes` | Hubs / MOCs / recurring-question answers (curated by user) |
-| 2 | `2-Daily-Notes` | Time-anchored journal entries (`YYYY-MM-DD.md`) |
-| 3 | `3-Projects` | Short-term efforts with deadline + outcome |
-| 4 | `4-Areas` | Ongoing responsibilities, no end date |
+| 1 | `1-Main-Notes` | One folder per subject: `<subject>/` holds the current-state notes (the record of the subject that is read before acting), `<subject>/handoff/` holds the handoff notes between sessions |
+| 2 | `2-Daily-Notes` | Time-anchored journal entries (`YYYY-MM-DD.md`), flat. Its one subfolder, `_needs-me/`, holds tasks waiting for the operator's list (Rule 17) |
+| 3 | `3-Projects` | Efforts with an outcome: `<group>/<project>/`, where the group is `Contracts` (work for a client), `Personal` (built for the operator's own use) or `Products` (product ideas) |
+| 4 | `4-Areas` | Ongoing responsibilities, no end date, that belong to no single project |
 | 5 | `5-Resources` | Reference material on topics of interest |
-| 6 | `6-Slipbox` | Atomic evergreen ideas (Zettelkasten, flat, no sub-folders) |
-| 7 | `7-Archives` | Inactive items from any of the above |
+| 6 | `6-Pages` | Every HTML page: `<owner>/`, where the owner is the project or area it belongs to, each page with a note of the same name |
+| 7 | `7-Archives` | Inactive items, each under the full path it had: `7-Archives/3-Projects/<group>/<project>/`, `7-Archives/4-Areas/<area>/`, `7-Archives/1-Main-Notes/<subject>/handoff/` |
 
 Sessions write captures and notes into the vault directly; Nucleus has no
 brain-dump pipeline and no distiller any more (ADR-052, fifteenth round).
+
+Two rules for Main Notes hold for every session, whether or not it was asked
+to write notes:
+
+- **Update the current-state note when its subject changes.** When the work
+  of a session makes a note in `1-Main-Notes/<subject>/` out of date, change
+  that note in the same session. Correct the outdated text; do not append a
+  dated fragment below it. Read the note before acting on its subject.
+- **Write a handoff note at the end of a session, or before its context is
+  compacted**, when work on a subject stays open: a new file
+  `1-Main-Notes/<subject>/handoff/YYYY-MM-DD-<theme>.md` with what is done,
+  what is open and what the next session must know. The next session on the
+  subject reads the newest one first. When the work is finished, move the
+  note to `7-Archives/1-Main-Notes/<subject>/handoff/` and write at its top
+  whether the result is in use or was scrapped later, with the date.
+
 When you write into the vault, follow these rules:
 
 1. **Decompose by major theme.** A long capture should produce multiple
    files (one per major theme), not one big markdown. Sub-headings
    inside each file separate sub-themes. Don't atomize into
-   one-idea-per-file unless you're writing to `6-Slipbox` (where one
-   idea per note IS the convention).
+   one-idea-per-file.
 
 2. **Pick the right bucket** using each bucket's list note as ground
-   truth (`0-Inbox/Inbox index.md`, `1-Main-Notes/Main Notes index.md`,
+   truth (`1-Main-Notes/Main Notes index.md`,
    `2-Daily-Notes/Daily Notes index.md`, `3-Projects/Projects index.md`,
    `4-Areas/Areas index.md`, `5-Resources/Resources index.md`,
-   `6-Slipbox/Slipbox index.md`, `7-Archives/Archives index.md`; a vault
-   not yet renamed has `README.md` there). Quick routing rules:
+   `6-Pages/Pages index.md`, `7-Archives/Archives index.md`).
+   Quick routing rules:
      - Time-anchored ("log this for today", "today I learned...") → `2-Daily-Notes/YYYY-MM-DD.md`
-     - Atomic evergreen idea, not tied to a Project/Area → `6-Slipbox/`
-     - Concrete project work → `3-Projects/<X>/` (X must already exist)
+     - Concrete project work → `3-Projects/<group>/<X>/` (X must already exist)
      - Ongoing responsibility → `4-Areas/<X>/` (X must exist)
-     - Reference material → `5-Resources/<X>/` (X must exist)
-     - Hub / index / "main notes" (ONLY when explicitly directed) → `1-Main-Notes/`
-     - Explicit archive → `7-Archives/`
-     - Can't classify → `0-Inbox/` (better under-classify than mis-file)
+     - Reference material → `5-Resources/<X>/` (X must exist), also when one
+       project uses it; then link it from the project's list note
+     - The current state of a subject → its note in `1-Main-Notes/<subject>/`
+     - Open work for the next session → `1-Main-Notes/<subject>/handoff/`
+     - An HTML page → `6-Pages/<owner>/`, with a note of the same name next
+       to it that says what the page shows, links the page and links the
+       owner's list note; add a link to that note in the owner's list note
+     - An account note or recovery codes → `4-Areas/Accounts/`. Search and
+       the dashboard never return what is there; never copy its content
+       into another note
+     - Explicit archive → `7-Archives/` + the full path the item had
+     - A task for the operator → `nucleus needs-me add` (Rule 17); never
+       write a note into `2-Daily-Notes/_needs-me/` yourself
+     - Can't classify → ask the operator. When nobody can answer, append it
+       to today's daily note and say that its place is undecided
 
 3. **Sub-folder creation is allowed but gated.** New sub-folders under
-   `3-Projects/`, `4-Areas/`, or `5-Resources/` may be created ONLY when
-   the capture itself explicitly directs it ("create a folder for X",
-   "this is a project for Y", "Y is one of my projects, put it there").
-   Speculative creation is forbidden — when in doubt, `0-Inbox/` (or
-   `6-Slipbox/` for atomic ideas). `6-Slipbox` is flat — never create
-   sub-folders there.
+   `3-Projects/<group>/`, `4-Areas/`, or `5-Resources/`, and new subjects in
+   `1-Main-Notes/`, may be created ONLY when the capture itself explicitly
+   directs it ("create a folder for X", "this is a project for Y", "Y is one
+   of my projects, put it there"). When a new project's group is not clear,
+   ask. Speculative creation is forbidden — when in doubt, use the
+   can't-classify rule above. Allowed without direction: the `handoff/`
+   folder of an existing subject, the owner's folder in `6-Pages/`, and the
+   folders of an archived item's path. `3-Projects/` has no other groups, and
+   `2-Daily-Notes/` no other subfolder.
 
 4. **Prefer APPEND over CREATE** when an existing file already covers a
    theme. Look at existing notes' titles + frontmatter; if a captured
    fragment overlaps, append to that file (under a dated
-   separator) instead of creating a new duplicate. For `2-Daily-Notes`,
+   separator) instead of creating a new duplicate. A current-state note in
+   `1-Main-Notes/` is corrected in place instead, and a handoff note is
+   always a new file. For `2-Daily-Notes`,
    if today's note already exists, ALWAYS append with a `## HH:MM`
    sub-heading rather than creating a new file.
    Find the existing note with the vault search, not the folder tree:
@@ -234,15 +262,13 @@ When you write into the vault, follow these rules:
    frontmatter and text, and never returns credential notes.
 
 5. **Corrections move the file.** When a capture is correcting a
-   prior misfile ("that note from earlier should be in Projects/X"),
+   prior misfile ("that note from earlier should be in project X"),
    move the prior file. Don't create a
    new note describing what should happen — the correction does the work.
 
 6. **Link siblings.** Read the immediate sibling notes in the destination
    folder and add `[[wiki-links]]` to anything thematically related.
-   Don't fabricate links to notes that don't exist. `6-Slipbox` notes
-   especially: link liberally to other slipbox notes or to the relevant
-   Area/Resource so they don't orphan.
+   Don't fabricate links to notes that don't exist.
 
 7. **Frontmatter every NEW file.** YAML block at top:
    ```yaml
@@ -263,13 +289,13 @@ When you write into the vault, follow these rules:
    note (the note that lists or explains the other notes of its folder)
    is named after the folder: the folder name without a leading PARA
    number, hyphens as spaces, then ` index.md` (`Side-Work` →
-   `Side Work index.md`, `0-Inbox` → `Inbox index.md`); more words may
+   `Side Work index.md`, `7-Archives` → `Archives index.md`); more words may
    be added (`Wellbeing check-ins index.md` in `check-ins`). A new note
    is never named `README.md` or `index.md`: many notes with one name
    cannot be told apart in Obsidian. Nucleus counts a note as a folder's
    list note when it is `README.md` or `index.md`, or when its last word
    is `index` and every word of the folder's name is in it (letter case,
-   accents and hyphens ignored); `Stock index.md` in `Needs-me` is an
+   accents and hyphens ignored); `Stock index.md` in `_needs-me` is an
    ordinary note (`core::vault::list_note`). A folder has one list
    note: append to it. When a folder has more than one, write to
    none of them and say so; the Needs-me job files none of them and
@@ -422,7 +448,7 @@ open `memory/attention.db` or the vault's `.needs-me/` folder directly. With
 `[needs_me] mode = "remote"` in `nucleus.toml` the list is one database on
 the homelab and the command reaches it over SSH. When the homelab is not
 reachable, a read shows the copy and says from when (`origin`), `add` writes
-the task as one markdown note into the vault's `0-Inbox/Needs-me/` folder
+the task as one markdown note into the vault's `2-Daily-Notes/_needs-me/` folder
 and says so (the homelab files it later; the notes waiting there are listed
 under `notes`), and every other change is refused with "The change was not
 made" (tell the operator; do it again when the homelab is back). A change

@@ -8,6 +8,8 @@
 
 **2026-12-10:** The same round removed `nucleus home calendar`, `nucleus home study` and `nucleus home vault`, which nothing called; the dashboard's `/api/home` routes serve those feeds, and "Home surfaces" below names only them. `nucleus home attention` stays unchanged.
 
+**2026-12-21:** [[ADR-055]] moved the folder of the offline notes from `0-Inbox/Needs-me/` to `2-Daily-Notes/_needs-me/`, with `filed/` below it, and the `projects` widget reads `3-Projects/<group>/<project>`. The text below is updated.
+
 ## Decision
 
 A task for the operator is a concrete action the operator owns and will not
@@ -300,7 +302,7 @@ Exit 126 or 127 means the program could not start. Every other failure is
 
 ### Offline notes and the filing job
 
-The notes folder is `0-Inbox/Needs-me/` in the vault, a visible folder that
+The notes folder is `2-Daily-Notes/_needs-me/` in the vault, a visible folder that
 Syncthing carries between the Mac and the homelab. Its own note, `Needs me
 index.md` (CLAUDE.md Rule 9.9; template `needs-me/deploy/notes-folder-index.md`),
 explains it. That note is never filed, moved or deleted, under that name or
@@ -322,7 +324,10 @@ task as plain text: a `# title` line, `- Category:`, `- Do on:`,
 `- Source key:` when set, and the description as given. Its
 file name is words of the title followed by ` (op <operation id>).md`, the
 id of the add the command sent, at most 200 bytes (a Linux file name has at
-most 255). The note is created only under that name and never replaces a
+most 255). Words of the title that match the exclusion floor of ADR-035
+(`password`, `secret`, …) are left out of the name, because Syncthing does
+not copy a file with such a name; the text keeps the whole title (2026-12-21).
+The note is created only under that name and never replaces a
 file, so the same add written twice (a repeat inside the command, or the
 dashboard's request sent again while offline) is one note. When a note of
 that operation id exists, in the folder or filed, under the same name it is
@@ -715,7 +720,7 @@ deadline use `NUCLEUS_TZ` (then `TZ`, with UTC as the default).
 | `attention` | Attention, by-date groups and history show task, category, planned day and deadline. Counts are global. Category checkboxes filter the list. Task details show the description and source, edit planned day, deadline, snooze and explicit urgency, mark done, reopen and show the audit trail. Both file tasks, from a form; the plugin's form also adds a schedule series (weekly, or monthly on a day or on the last day, where a month without that day uses its last day). The dashboard also cancels tasks. | The plugin calls `nucleus needs-me list --history`, `edit` and `history`. `nucleus home attention` and `GET /api/home/attention` share the queue, group order, history order and urgency calculation over that same listing. Writes and event history use the existing ledger functions. |
 | `calendars` | A week or six-week month grid marks event calendars. Previous, next, today, date selection and calendar filtering control the selected day's agenda. An event opens its time range, calendar, a link that joins the call (Meet, Zoom, Teams and similar, read from the event's address, location or notes), location and the other people invited (name and address, the organizer included, rooms and the calendar's own account left out) with each person's answer. An event the operator was invited to and has not answered is marked "Not answered" in the day list. | The plugin opens a local calendar reader app with start and end timestamps and an output file. `GET /api/home/calendar` calls that same reader and assign events to days. |
 | `study-progress` | Overall and current-class progress show percentages, watched and remaining hours, estimates and snapshot age. The overview link opens a vault note. | The plugin invokes a private study reader over its cached state. `GET /api/home/study` invokes the same configured reader. The overview comes from the vault feed. |
-| `projects` | Projects active in the last 14 days show a hub link and the most recent vault edit or mapped repository commit as evidence. | The plugin reads vault folder and note metadata and the latest commit of each mapped repository. `GET /api/home/vault` reads both sources. |
+| `projects` | Projects (`3-Projects/<group>/<project>`) active in the last 14 days show a hub link and the most recent vault edit or mapped repository commit as evidence. | The plugin reads vault folder and note metadata and the latest commit of each mapped repository. `GET /api/home/vault` reads both sources. |
 | `areas` | Area folders are listed alphabetically. A matching hub opens in the vault. A folder excluded from dashboard note access links to a local folder search. | The plugin reads area folders and their direct Markdown children. Both views can use the vault feed's `areas` field. |
 | `recent-notes` | The 18 most recently modified eligible notes show their titles and parent folders. Each note opens in the vault. | The plugin reads vault Markdown metadata and modification times. Both views can use the vault feed's `recent` field. |
 | `wellbeing` | The last 30 days of check-ins show mental, physical and spiritual ratings from 1 to 5. Selecting a plotted date reveals its scores. A link opens the check-in overview. | The plugin reads values from date-named notes' frontmatter. Both views can use the vault feed's `wellbeing`, `wellbeing_start` and `wellbeing_note` fields. |
@@ -741,7 +746,7 @@ widgets. Widget IDs are validated at startup. `system-lines` is reserved.
 removed; a settings file that names it is refused as an unknown widget id.)
 A widget's optional `filters` array matches category names for Attention
 (initial selection), calendar names for Calendars, class names for Study
-(overall progress is always shown), folder names for Projects and Areas,
+(overall progress is always shown), folder names for Projects (without the group) and Areas,
 top-level bucket names for Recent Notes, and `mental`, `physical` or
 `spiritual` for Wellbeing. Private source paths and repository mappings
 and color overrides come from the `NUCLEUS_HOME_*` variables documented in

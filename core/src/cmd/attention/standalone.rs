@@ -237,7 +237,7 @@ struct Config {
     time_zone: Option<String>,
     /// The hidden sync folder of the vault, for the snapshot.
     sync_dir: Option<PathBuf>,
-    /// The vault's notes folder (`<vault>/0-Inbox/Needs-me`), for the note
+    /// The vault's notes folder (`<vault>/2-Daily-Notes/_needs-me`), for the note
     /// commands.
     notes_dir: Option<PathBuf>,
     /// The snapshot is published again when older than this (60).

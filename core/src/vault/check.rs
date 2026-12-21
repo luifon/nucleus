@@ -12,7 +12,6 @@
 //!   `#^block` suffixes are handled. Resolution follows Obsidian: case-
 //!   insensitive, by file name anywhere in the vault or by path suffix.
 //! - **orphans** — notes no other note links to (exempt globs apply).
-//! - **stale inbox** — `0-Inbox` notes older than `inbox_max_age_days`.
 //! - **frontmatter** — missing block, invalid YAML, or a missing required
 //!   key (Rule 9.7).
 //! - **unknown source** — `source:` values outside the configured
@@ -58,7 +57,6 @@ pub const KIND_DATED_SERIES: &str = "dated_series";
 pub const KIND_DUPLICATE_CONTENT: &str = "duplicate_content";
 pub const KIND_BROKEN_LINK: &str = "broken_link";
 pub const KIND_ORPHAN: &str = "orphan";
-pub const KIND_STALE_INBOX: &str = "stale_inbox";
 pub const KIND_FRONTMATTER: &str = "frontmatter";
 pub const KIND_UNKNOWN_SOURCE: &str = "unknown_source";
 pub const KIND_EMPTY_FILE: &str = "empty_file";
@@ -89,7 +87,6 @@ pub struct CheckCounts {
     pub duplicates: i64,
     pub broken_links: i64,
     pub orphans: i64,
-    pub stale_inbox: i64,
     pub missing_frontmatter: i64,
     /// Notes whose `source:` is outside the vocabulary.
     pub unknown_source: i64,
@@ -134,15 +131,12 @@ pub struct CheckRunSummary {
 pub struct CheckOptions {
     pub apply: bool,
     pub trigger: String,
-    pub inbox_max_age_days: i64,
     pub required_frontmatter: Vec<String>,
     pub source_vocabulary: Vec<String>,
     pub orphan_exempt: GlobSet,
     pub frontmatter_exempt: GlobSet,
     /// Duplicate findings whose every member matches are intentional repeats.
     pub duplicate_exempt: GlobSet,
-    /// "Today" for age calculations (local date).
-    pub today: chrono::NaiveDate,
     /// Where the fix puts moved files (`<workspace>/`[`QUARANTINE_DIR`]
     /// for `vault-check`). Required when `apply` is set and there is
     /// something to fix.
@@ -154,7 +148,6 @@ impl CheckOptions {
         Ok(Self {
             apply,
             trigger: trigger.to_string(),
-            inbox_max_age_days: cfg.inbox_max_age_days,
             required_frontmatter: cfg.required_frontmatter.clone(),
             source_vocabulary: cfg.source_vocabulary.clone(),
             orphan_exempt: GlobSet::new(&cfg.orphan_exempt).context("[vault_check] orphan_exempt")?,
@@ -162,7 +155,6 @@ impl CheckOptions {
                 .context("[vault_check] frontmatter_exempt")?,
             duplicate_exempt: GlobSet::new(&cfg.duplicate_exempt)
                 .context("[vault_check] duplicate_exempt")?,
-            today: chrono::Local::now().date_naive(),
             quarantine_dir: None,
         })
     }
@@ -489,27 +481,6 @@ pub fn analyze(vault: &Path, ex: &Exclusions, opts: &CheckOptions) -> Result<Ana
         }
     }
 
-    // Stale inbox. `README.md` and a renamed list note of its folder
-    // (`Inbox index.md`) stay in the inbox on purpose.
-    for n in notes.iter().filter(|n| n.file.rel.starts_with("0-Inbox/")) {
-        if n.file.file_name().eq_ignore_ascii_case("README.md") || is_renamed_list_note(&n.file.rel) {
-            continue;
-        }
-        let date = n
-            .parsed
-            .created()
-            .and_then(|c| parse_date(&c))
-            .or_else(|| n.file.birthtime.and_then(unix_to_local_date))
-            .or_else(|| unix_to_local_date(n.file.mtime));
-        if let Some(d) = date {
-            let age = (opts.today - d).num_days();
-            if age > opts.inbox_max_age_days {
-                counts.stale_inbox += 1;
-                findings.push(simple(KIND_STALE_INBOX, &n.file.rel, format!("in 0-Inbox for {age} days (since {d})")));
-            }
-        }
-    }
-
     // Frontmatter + source vocabulary.
     let mut by_source: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in &notes {
@@ -599,15 +570,6 @@ fn simple(kind: &str, path: &str, detail: String) -> Finding {
         fixed: false,
         fix_action: None,
     }
-}
-
-fn parse_date(s: &str) -> Option<chrono::NaiveDate> {
-    chrono::NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok()
-}
-
-fn unix_to_local_date(t: i64) -> Option<chrono::NaiveDate> {
-    use chrono::TimeZone;
-    chrono::Local.timestamp_opt(t, 0).single().map(|d| d.date_naive())
 }
 
 /// Each `+`- or `,`-separated part must match a vocabulary entry; an entry
@@ -1063,9 +1025,9 @@ const CONTENT_JACCARD: f64 = 0.6;
 const MINHASH_K: usize = 64;
 
 /// True for a list note of its folder under the vault's newer naming
-/// (`0-Inbox/Inbox index.md`, `4-Areas/Team/Team index.md`;
-/// `super::list_note`). Such a note is exempt from the orphan, frontmatter,
-/// stale-inbox and duplicate findings whatever the configured globs say, as
+/// (`7-Archives/Archives index.md`, `4-Areas/Team/Team index.md`;
+/// `super::list_note`). Such a note is exempt from the orphan, frontmatter
+/// and duplicate findings whatever the configured globs say, as
 /// `README.md` and `index.md` are by the default globs and by
 /// `is_generic_name`. A note whose name only ends in "index" is not.
 fn is_renamed_list_note(rel: &str) -> bool {
@@ -1084,7 +1046,9 @@ fn duplicate_group_exempt(related: &[String], exempt: &GlobSet) -> bool {
 
 fn duplicate_groups(notes: &[Note]) -> Vec<Finding> {
     let mut out = Vec::new();
-    let daily = |rel: &str| rel.starts_with("2-Daily-Notes/");
+    // Only a note directly in the folder is a daily note. Its subfolder
+    // `_needs-me/` holds task notes, which are checked like any other note.
+    let daily = |rel: &str| rel.strip_prefix("2-Daily-Notes/").is_some_and(|rest| !rest.contains('/'));
     let candidates: Vec<usize> = (0..notes.len())
         .filter(|&i| {
             let rel = &notes[i].file.rel;
@@ -1317,6 +1281,12 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
             "ALTER TABLE check_runs ADD COLUMN sync_conflicts INTEGER NOT NULL DEFAULT 0",
         ),
     },
+    // ADR-055: the vault has no inbox, so the check has no stale-inbox count.
+    crate::migrate::Migration {
+        version: 4,
+        name: "adr055-no-stale-inbox",
+        step: crate::migrate::Step::Sql("ALTER TABLE check_runs DROP COLUMN stale_inbox"),
+    },
 ];
 
 /// This database and its migrations (ADR-020).
@@ -1339,9 +1309,9 @@ pub async fn record(pool: &SqlitePool, r: &CheckReport) -> Result<i64> {
     let c = &r.counts;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO check_runs (started_at, finished_at, trigger, applied, notes_scanned,
-            files_excluded, duration_ms, duplicates, broken_links, orphans, stale_inbox,
+            files_excluded, duration_ms, duplicates, broken_links, orphans,
             missing_frontmatter, unknown_source, empty_files, fixed, oversized, sync_conflicts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          RETURNING id",
     )
     .bind(&r.started_at)
@@ -1354,7 +1324,6 @@ pub async fn record(pool: &SqlitePool, r: &CheckReport) -> Result<i64> {
     .bind(c.duplicates)
     .bind(c.broken_links)
     .bind(c.orphans)
-    .bind(c.stale_inbox)
     .bind(c.missing_frontmatter)
     .bind(c.unknown_source)
     .bind(c.empty_files)
@@ -1395,7 +1364,7 @@ pub async fn record(pool: &SqlitePool, r: &CheckReport) -> Result<i64> {
 /// re-prepares it with one more column at the first step, and sqlx then
 /// indexes past its cached column list and panics.
 const RUN_COLUMNS: &str = "id, started_at, finished_at, trigger, applied, notes_scanned, files_excluded,
-    duration_ms, duplicates, broken_links, orphans, stale_inbox, missing_frontmatter, unknown_source,
+    duration_ms, duplicates, broken_links, orphans, missing_frontmatter, unknown_source,
     empty_files, oversized, sync_conflicts, fixed";
 
 fn counts_from_row(r: &sqlx::sqlite::SqliteRow) -> CheckCounts {
@@ -1403,7 +1372,6 @@ fn counts_from_row(r: &sqlx::sqlite::SqliteRow) -> CheckCounts {
         duplicates: r.get("duplicates"),
         broken_links: r.get("broken_links"),
         orphans: r.get("orphans"),
-        stale_inbox: r.get("stale_inbox"),
         missing_frontmatter: r.get("missing_frontmatter"),
         unknown_source: r.get("unknown_source"),
         empty_files: r.get("empty_files"),
@@ -1444,7 +1412,6 @@ pub fn counts_of(findings: &[Finding]) -> CheckCounts {
             }
             KIND_BROKEN_LINK => c.broken_links += 1,
             KIND_ORPHAN => c.orphans += 1,
-            KIND_STALE_INBOX => c.stale_inbox += 1,
             KIND_FRONTMATTER => c.missing_frontmatter += 1,
             KIND_UNKNOWN_SOURCE => c.unknown_source += f.related.len() as i64,
             KIND_EMPTY_FILE => c.empty_files += 1,
@@ -1553,7 +1520,6 @@ pub fn summary_line(c: &CheckCounts) -> String {
         (c.duplicates, "duplicate", "duplicates"),
         (c.broken_links, "broken link", "broken links"),
         (c.orphans, "orphan", "orphans"),
-        (c.stale_inbox, "stale inbox note", "stale inbox notes"),
         (c.missing_frontmatter, "frontmatter issue", "frontmatter issues"),
         (c.unknown_source, "unknown source", "unknown sources"),
         (c.empty_files, "empty file", "empty files"),
@@ -1594,7 +1560,7 @@ mod tests {
 
         // Component glob on the basename: every `*/contract.md` is covered.
         assert!(duplicate_group_exempt(
-            &s(&["3-Projects/A/contract.md", "3-Projects/B/contract.md"]),
+            &s(&["3-Projects/Products/A/contract.md", "3-Projects/Products/B/contract.md"]),
             &exempt
         ));
         // Path glob: every check-in under the folder is covered.
@@ -1607,7 +1573,7 @@ mod tests {
         ));
         // One member outside the exempt set: the finding stands.
         assert!(!duplicate_group_exempt(
-            &s(&["3-Projects/A/contract.md", "3-Projects/B/stack.md"]),
+            &s(&["3-Projects/Products/A/contract.md", "3-Projects/Products/B/stack.md"]),
             &exempt
         ));
         // An empty group vouches for nothing.
@@ -1627,15 +1593,11 @@ mod tests {
 
     /// Synthetic vault. Every name and body is invented for the test.
     fn fixture(root: &Path) {
-        let today = chrono::Local::now().date_naive();
-        let old = (today - chrono::Duration::days(30)).to_string();
-        let recent = (today - chrono::Duration::days(2)).to_string();
-        write(root, "0-Inbox/README.md", "# Inbox\n");
-        write(root, "0-Inbox/old-capture.md", &format!("{}Old capture.\n", fm(&old, "whatsapp-braindump")));
-        write(root, "0-Inbox/new-capture.md", &format!("{}New capture.\n", fm(&recent, "whatsapp-braindump")));
+        write(root, "2-Daily-Notes/README.md", "# Daily notes\n");
+        write(root, "2-Daily-Notes/2026-01-01.md", &format!("{}A day.\n", fm("2026-01-01", "whatsapp-braindump")));
         write(
             root,
-            "3-Projects/Alpha/index.md",
+            "3-Projects/Products/Alpha/index.md",
             &format!(
                 "{}# Alpha\n\n[[engine-notes]] [[Engine-Notes|alias]] [[folder-a/shared-name]]\n\
                  | table | [[budget plan\\|budget]] |\n[[missing-note]] [[Missing-Note#h]]\n\
@@ -1644,28 +1606,28 @@ mod tests {
                 fm("2026-01-01", "manual")
             ),
         );
-        write(root, "3-Projects/Alpha/engine-notes.md", &format!("{}# Engine\n\nSee [[index]].\n", fm("2026-01-02", "claude-code-research")));
-        write(root, "3-Projects/Alpha/budget plan.md", &format!("{}# Budget\n", fm("2026-01-03", "made-up-writer")));
-        write(root, "3-Projects/Alpha/diagram.png", "png");
-        write(root, "3-Projects/Beta.md", &format!("{}# Beta\n\n{LONG}\n", fm("2026-01-04", "manual")));
+        write(root, "3-Projects/Products/Alpha/engine-notes.md", &format!("{}# Engine\n\nSee [[index]].\n", fm("2026-01-02", "claude-code-research")));
+        write(root, "3-Projects/Products/Alpha/budget plan.md", &format!("{}# Budget\n", fm("2026-01-03", "made-up-writer")));
+        write(root, "3-Projects/Products/Alpha/diagram.png", "png");
+        write(root, "3-Projects/Products/Beta.md", &format!("{}# Beta\n\n{LONG}\n", fm("2026-01-04", "manual")));
         write(root, "7-Archives/Beta copy.md", &format!("{}# Beta copy\n\n{LONG}\n", fm("2026-01-04", "manual")));
-        write(root, "3-Projects/folder-a/shared-name.md", &format!("{}x\n", fm("2026-01-05", "manual")));
+        write(root, "3-Projects/Products/folder-a/shared-name.md", &format!("{}x\n", fm("2026-01-05", "manual")));
         write(root, "5-Resources/folder-b/shared-name.md", &format!("{}y [[shared-name]]\n", fm("2026-01-05", "manual")));
         for d in ["2026-03-01", "2026-03-08", "2026-03-15"] {
             write(root, &format!("4-Areas/Team/{d}-standup.md"), &format!("{}notes [[Beta]]\n", fm(d, "manual")));
         }
         write(root, "4-Areas/Team/weekly review plan notes.md", &format!("{}a [[Beta]]\n", fm("2026-01-06", "manual")));
         write(root, "4-Areas/Team/weekly review plan notes v2.md", &format!("{}b [[Beta]]\n", fm("2026-01-06", "voice-dictation+research")));
-        write(root, "6-Slipbox/no-frontmatter.md", "Just text [[Beta]].\n");
-        write(root, "6-Slipbox/broken-yaml.md", "---\ncreated: [oops\n---\ntext\n");
-        write(root, "6-Slipbox/lonely.md", &format!("{}Nobody links here.\n", fm("2026-01-07", "manual")));
+        write(root, "6-Pages/no-frontmatter.md", "Just text [[Beta]].\n");
+        write(root, "6-Pages/broken-yaml.md", "---\ncreated: [oops\n---\ntext\n");
+        write(root, "6-Pages/lonely.md", &format!("{}Nobody links here.\n", fm("2026-01-07", "manual")));
         write(root, "Untitled.canvas", "{}");
         write(root, "Untitled 1.md", "");
-        write(root, "6-Slipbox/placeholder.md", "   \n");
-        write(root, "6-Slipbox/refers.md", &format!("{}[[placeholder]] [[lonely-typo]]\n", fm("2026-01-08", "manual")));
+        write(root, "6-Pages/placeholder.md", "   \n");
+        write(root, "6-Pages/refers.md", &format!("{}[[placeholder]] [[lonely-typo]]\n", fm("2026-01-08", "manual")));
         // Excluded: never read, never reported, but links to them resolve.
         write(root, "4-Areas/Homelab/router.md", "# Router\n[[nowhere]]\n");
-        write(root, "6-Slipbox/wifi.md", "- password: correct-horse\n[[also-nowhere]]\n");
+        write(root, "6-Pages/wifi.md", "- password: correct-horse\n[[also-nowhere]]\n");
         write(root, ".obsidian/app.json", "{}");
     }
 
@@ -1701,14 +1663,11 @@ mod tests {
     fn list_notes_under_their_new_names_are_exempt_like_readme() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path();
-        let old = (chrono::Local::now().date_naive() - chrono::Duration::days(30)).to_string();
-        write(vault, "0-Inbox/Inbox index.md", &format!("{}# Inbox\n", fm(&old, "manual")));
-        write(vault, "0-Inbox/Needs-me/Needs me index.md", &format!("{}# Needs-me notes\n", fm(&old, "manual")));
-        write(vault, "0-Inbox/README.md", &format!("{}# Inbox\n", fm(&old, "manual")));
+        write(vault, "2-Daily-Notes/_needs-me/Needs me index.md", "# Needs-me notes\n");
+        write(vault, "5-Resources/README.md", "# Resources\n");
         write(vault, "4-Areas/Team/Team index.md", "# Team\n");
-        write(vault, "6-Slipbox/Slipbox index.md", "# Slipbox\n");
+        write(vault, "6-Pages/Pages index.md", "# Pages\n");
         let r = run(vault, &ex(), &opts(false)).unwrap();
-        assert!(of(&r, KIND_STALE_INBOX).is_empty(), "{:?}", of(&r, KIND_STALE_INBOX));
         assert!(of(&r, KIND_ORPHAN).is_empty(), "{:?}", of(&r, KIND_ORPHAN));
         assert!(of(&r, KIND_FRONTMATTER).is_empty(), "{:?}", of(&r, KIND_FRONTMATTER));
     }
@@ -1721,23 +1680,60 @@ mod tests {
     fn only_a_folders_own_list_note_is_exempt() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path();
-        let old = (chrono::Local::now().date_naive() - chrono::Duration::days(30)).to_string();
-        write(vault, "0-Inbox/Inbox index.md", &format!("{}# Inbox\n", fm(&old, "manual")));
-        write(vault, "0-Inbox/Database index.md", &format!("{}# Database\n", fm(&old, "manual")));
         write(vault, "4-Areas/Team/Team index.md", "# Team\n");
         write(vault, "5-Resources/Team/Team index.md", "# Team\n");
         write(vault, "4-Areas/Team/Stock index.md", &format!("{}# Stock\n", fm("2026-01-01", "manual")));
         let cfg = VaultCheckConfig {
-            orphan_exempt: vec!["README.md".into(), "index.md".into(), "0-Inbox/**".into()],
+            orphan_exempt: vec!["README.md".into(), "index.md".into()],
             frontmatter_exempt: vec!["README.md".into()],
             ..VaultCheckConfig::default()
         };
         let r = run(vault, &ex(), &CheckOptions::from_config(&cfg, false, "manual").unwrap()).unwrap();
         let paths = |kind: &str| of(&r, kind).iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>();
-        assert_eq!(paths(KIND_STALE_INBOX), ["0-Inbox/Database index.md"]);
         assert_eq!(paths(KIND_ORPHAN), ["4-Areas/Team/Stock index.md"]);
         assert!(paths(KIND_FRONTMATTER).is_empty(), "{:?}", paths(KIND_FRONTMATTER));
         assert!(of(&r, KIND_DUPLICATE_NAME).is_empty(), "{:?}", of(&r, KIND_DUPLICATE_NAME));
+    }
+
+    /// ADR-055: a needs-me note in `2-Daily-Notes/_needs-me/` is not a daily
+    /// note. The duplicate checks read it, as they read any other note; it is
+    /// never an orphan.
+    #[test]
+    fn needs_me_notes_are_not_daily_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path();
+        let f = fm("2026-01-01", "manual");
+        write(vault, "2-Daily-Notes/Water the plants.md", &format!("{f}a\n"));
+        write(vault, "2-Daily-Notes/_needs-me/Buy oat milk.md", &format!("{f}b\n"));
+        write(vault, "2-Daily-Notes/_needs-me/filed/2026-01/Buy oat milk.md", &format!("{f}c\n"));
+        write(vault, "4-Areas/Home/Water the plants.md", &format!("{f}d [[Home]]\n"));
+        let r = run(vault, &ex(), &opts(false)).unwrap();
+        let names = of(&r, KIND_DUPLICATE_NAME);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(
+            names[0].related,
+            ["2-Daily-Notes/_needs-me/Buy oat milk.md", "2-Daily-Notes/_needs-me/filed/2026-01/Buy oat milk.md"]
+        );
+        let orphans: Vec<_> = of(&r, KIND_ORPHAN).iter().filter_map(|f| f.path.clone()).collect();
+        assert_eq!(orphans, ["4-Areas/Home/Water the plants.md"]);
+    }
+
+    /// ADR-055: a series of dated handoff notes is intended, active or
+    /// archived; the same series in another folder is reported.
+    #[test]
+    fn a_series_of_handoff_notes_is_not_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path();
+        for dir in ["1-Main-Notes/Alpha/handoff", "7-Archives/1-Main-Notes/Beta/handoff", "4-Areas/Team"] {
+            for day in ["2026-03-01", "2026-03-08", "2026-03-15"] {
+                let theme = dir.split('/').rev().nth(1).unwrap();
+                write(vault, &format!("{dir}/{day}-{theme}-notes.md"), &format!("{}{dir}\n", fm(day, "manual")));
+            }
+        }
+        let r = run(vault, &ex(), &opts(false)).unwrap();
+        let series = of(&r, KIND_DATED_SERIES);
+        assert_eq!(series.len(), 1, "{series:?}");
+        assert!(series[0].related.iter().all(|p| p.starts_with("4-Areas/Team/")), "{series:?}");
     }
 
     #[test]
@@ -1769,22 +1765,17 @@ mod tests {
         // Orphans: Alpha/index is linked from engine-notes via [[index]];
         // lonely is not; exempt folders are skipped.
         let orphans: Vec<&str> = of(&r, KIND_ORPHAN).iter().map(|f| f.path.as_deref().unwrap()).collect();
-        assert!(orphans.contains(&"6-Slipbox/lonely.md"), "{orphans:?}");
-        assert!(!orphans.contains(&"3-Projects/Alpha/engine-notes.md"));
-        assert!(!orphans.iter().any(|p| p.starts_with("0-Inbox/") || p.starts_with("7-Archives/")));
-
-        // Stale inbox: only the 30-day-old capture; README skipped.
-        let stale = of(&r, KIND_STALE_INBOX);
-        assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].path.as_deref(), Some("0-Inbox/old-capture.md"));
+        assert!(orphans.contains(&"6-Pages/lonely.md"), "{orphans:?}");
+        assert!(!orphans.contains(&"3-Projects/Products/Alpha/engine-notes.md"));
+        assert!(!orphans.iter().any(|p| p.starts_with("2-Daily-Notes/") || p.starts_with("7-Archives/")));
 
         // Frontmatter.
         let fmf: Vec<(&str, &str)> = of(&r, KIND_FRONTMATTER)
             .iter()
             .map(|f| (f.path.as_deref().unwrap(), f.detail.as_str()))
             .collect();
-        assert!(fmf.contains(&("6-Slipbox/no-frontmatter.md", "no frontmatter block")));
-        assert!(fmf.iter().any(|(p, d)| *p == "6-Slipbox/broken-yaml.md" && d.contains("not a valid")));
+        assert!(fmf.contains(&("6-Pages/no-frontmatter.md", "no frontmatter block")));
+        assert!(fmf.iter().any(|(p, d)| *p == "6-Pages/broken-yaml.md" && d.contains("not a valid")));
         assert!(!fmf.iter().any(|(p, _)| p.ends_with("README.md")));
 
         // Source vocabulary: prefix entries and `+` joins accepted.
@@ -1795,7 +1786,7 @@ mod tests {
 
         // Empty files.
         let empty: Vec<&str> = of(&r, KIND_EMPTY_FILE).iter().map(|f| f.path.as_deref().unwrap()).collect();
-        assert_eq!(empty, vec!["6-Slipbox/placeholder.md", "Untitled 1.md", "Untitled.canvas"]);
+        assert_eq!(empty, vec!["6-Pages/placeholder.md", "Untitled 1.md", "Untitled.canvas"]);
 
         // Duplicates.
         let names = of(&r, KIND_DUPLICATE_NAME);
@@ -1814,7 +1805,7 @@ mod tests {
 
         // Report-only: nothing changed on disk.
         assert!(vault.join("Untitled.canvas").exists());
-        assert_eq!(fs::read_to_string(vault.join("6-Slipbox/no-frontmatter.md")).unwrap(), "Just text [[Beta]].\n");
+        assert_eq!(fs::read_to_string(vault.join("6-Pages/no-frontmatter.md")).unwrap(), "Just text [[Beta]].\n");
         assert_eq!(r.counts.fixed, 0);
     }
 
@@ -1829,14 +1820,14 @@ mod tests {
         // Untitled empties moved to the quarantine; a linked placeholder is kept.
         assert!(!vault.join("Untitled.canvas").exists());
         assert!(!vault.join("Untitled 1.md").exists());
-        assert!(vault.join("6-Slipbox/placeholder.md").exists());
+        assert!(vault.join("6-Pages/placeholder.md").exists());
         let run_dir = fs::read_dir(&quarantine).unwrap().next().unwrap().unwrap().path();
         assert!(run_dir.join("deleted/Untitled.canvas").exists());
         assert!(run_dir.join("deleted/Untitled 1.md").exists());
 
         // Notes are never rewritten: no frontmatter is added or repaired.
-        assert_eq!(fs::read_to_string(vault.join("6-Slipbox/no-frontmatter.md")).unwrap(), "Just text [[Beta]].\n");
-        assert_eq!(fs::read_to_string(vault.join("6-Slipbox/broken-yaml.md")).unwrap(), "---\ncreated: [oops\n---\ntext\n");
+        assert_eq!(fs::read_to_string(vault.join("6-Pages/no-frontmatter.md")).unwrap(), "Just text [[Beta]].\n");
+        assert_eq!(fs::read_to_string(vault.join("6-Pages/broken-yaml.md")).unwrap(), "---\ncreated: [oops\n---\ntext\n");
 
         // Excluded files untouched.
         assert_eq!(fs::read_to_string(vault.join("4-Areas/Homelab/router.md")).unwrap(), "# Router\n[[nowhere]]\n");
@@ -1853,7 +1844,7 @@ mod tests {
         let d = r2
             .findings
             .iter()
-            .find(|f| f.path.as_deref() == Some("6-Slipbox/no-frontmatter.md") && f.kind == KIND_FRONTMATTER)
+            .find(|f| f.path.as_deref() == Some("6-Pages/no-frontmatter.md") && f.kind == KIND_FRONTMATTER)
             .unwrap();
         assert_eq!(d.detail, "no frontmatter block");
         assert!(d.fix_action.is_none());
@@ -1901,7 +1892,7 @@ mod tests {
         let vault = tmp.path();
         write(vault, "4-Areas/Homelab/router.md", "# Router\n");
         write(vault, "4-Areas/Team/a.md", &format!("{}x\n", fm("2026-01-01", "manual")));
-        write(vault, "6-Slipbox/n.md", &format!("{}[[Homelab]] [[Team]]\n", fm("2026-01-01", "manual")));
+        write(vault, "6-Pages/n.md", &format!("{}[[Homelab]] [[Team]]\n", fm("2026-01-01", "manual")));
         let r = run(vault, &ex(), &opts(false)).unwrap();
         let broken = of(&r, KIND_BROKEN_LINK);
         assert_eq!(broken.len(), 2, "{broken:?}");
@@ -1917,15 +1908,15 @@ mod tests {
         let vault = tmp.path();
         let f = fm("2026-01-01", "manual");
         // Different file names, same title.
-        write(vault, "6-Slipbox/a1.md", &format!("{f}# Quarterly planning review notes\n"));
-        write(vault, "6-Slipbox/b2.md", &format!("{f}# Quarterly planning review notes\n"));
+        write(vault, "6-Pages/a1.md", &format!("{f}# Quarterly planning review notes\n"));
+        write(vault, "6-Pages/b2.md", &format!("{f}# Quarterly planning review notes\n"));
         // Near-identical file names, different titles.
-        write(vault, "3-Projects/weekly sync meeting notes.md", &format!("{f}# Hiring pipeline\n"));
-        write(vault, "3-Projects/weekly sync meeting notes v2.md", &format!("{f}# Garden irrigation\n"));
+        write(vault, "3-Projects/Products/weekly sync meeting notes.md", &format!("{f}# Hiring pipeline\n"));
+        write(vault, "3-Projects/Products/weekly sync meeting notes v2.md", &format!("{f}# Garden irrigation\n"));
         let r = run(vault, &ex(), &opts(false)).unwrap();
         let similar = of(&r, KIND_SIMILAR_TITLE);
         assert_eq!(similar.len(), 1, "{similar:?}");
-        assert_eq!(similar[0].related, vec!["6-Slipbox/a1.md".to_string(), "6-Slipbox/b2.md".to_string()]);
+        assert_eq!(similar[0].related, vec!["6-Pages/a1.md".to_string(), "6-Pages/b2.md".to_string()]);
     }
 
     #[test]
@@ -1933,23 +1924,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path();
         let f = fm("2026-01-01", "manual");
-        write(vault, "6-Slipbox/target note.md", &format!("{f}x\n"));
-        write(vault, "6-Slipbox/src.md", &format!("{f}\\[[not a link]] [t](<target note.md>)\n"));
+        write(vault, "6-Pages/target note.md", &format!("{f}x\n"));
+        write(vault, "6-Pages/src.md", &format!("{f}\\[[not a link]] [t](<target note.md>)\n"));
         let r = run(vault, &ex(), &opts(false)).unwrap();
         assert!(of(&r, KIND_BROKEN_LINK).is_empty(), "{:?}", of(&r, KIND_BROKEN_LINK));
         let orphans: Vec<&str> = of(&r, KIND_ORPHAN).iter().map(|f| f.path.as_deref().unwrap()).collect();
-        assert!(!orphans.contains(&"6-Slipbox/target note.md"), "{orphans:?}");
+        assert!(!orphans.contains(&"6-Pages/target note.md"), "{orphans:?}");
     }
 
     #[test]
     fn oversized_notes_are_counted_not_read() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path();
-        write(vault, "0-Inbox/huge.md", &"word ".repeat(super::super::MAX_NOTE_BYTES as usize / 5 + 1));
+        write(vault, "5-Resources/huge.md", &"word ".repeat(super::super::MAX_NOTE_BYTES as usize / 5 + 1));
         let r = run(vault, &ex(), &opts(false)).unwrap();
         assert_eq!(r.counts.oversized, 1);
         assert_eq!(r.notes_scanned, 0);
-        assert_eq!(of(&r, KIND_OVERSIZED)[0].path.as_deref(), Some("0-Inbox/huge.md"));
+        assert_eq!(of(&r, KIND_OVERSIZED)[0].path.as_deref(), Some("5-Resources/huge.md"));
     }
 
     /// ADR-047: a Syncthing conflict copy the resolver left is listed as a
@@ -1961,18 +1952,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path();
         let f = "---\ncreated: 2026-11-11\nsource: manual\n---\n";
-        write(vault, "3-Projects/Alpha/plan.md", &format!("{f}# Plan\n\nship on monday\n"));
+        write(vault, "3-Projects/Products/Alpha/plan.md", &format!("{f}# Plan\n\nship on monday\n"));
         write(
             vault,
-            "3-Projects/Alpha/plan.sync-conflict-20261111-101700-HOMELAB.md",
+            "3-Projects/Products/Alpha/plan.sync-conflict-20261111-101700-HOMELAB.md",
             "# Plan\n\nship on thursday\n",
         );
         write(vault, "4-Areas/Box/setup.sync-conflict-20261111-101800-HOMELAB.md", "Password: hunter2hunter2\n");
         let r = run(vault, &ex(), &opts(false)).unwrap();
         let c = of(&r, KIND_SYNC_CONFLICT);
         assert_eq!(c.len(), 1, "{c:?}");
-        assert_eq!(c[0].path.as_deref(), Some("3-Projects/Alpha/plan.sync-conflict-20261111-101700-HOMELAB.md"));
-        assert_eq!(c[0].related, vec!["3-Projects/Alpha/plan.md"]);
+        assert_eq!(c[0].path.as_deref(), Some("3-Projects/Products/Alpha/plan.sync-conflict-20261111-101700-HOMELAB.md"));
+        assert_eq!(c[0].related, vec!["3-Projects/Products/Alpha/plan.md"]);
         assert!(c[0].detail.contains("HOMELAB"));
         assert_eq!(r.counts.sync_conflicts, 1);
         assert_eq!(counts_of(&r.findings).sync_conflicts, 1);
@@ -1996,8 +1987,8 @@ mod tests {
         let vault = tmp.path();
         write(vault, "4-Areas/Box/setup.md", "# Box\n\nPassword: hunter2hunter2\n");
         write(vault, "4-Areas/Box/setup.sync-conflict-20261111-101800-HOMELAB.md", "# Box\n\nshared\n");
-        write(vault, "3-Projects/Beta/a.md", "# A\n");
-        let bad = vault.join("3-Projects/Beta/a.sync-conflict-20261111-101900-HOMELAB.md");
+        write(vault, "3-Projects/Products/Beta/a.md", "# A\n");
+        let bad = vault.join("3-Projects/Products/Beta/a.sync-conflict-20261111-101900-HOMELAB.md");
         std::fs::write(&bad, [0xff, 0xfe, b'x']).unwrap();
         write(vault, "attachments/n.md", "# N\n");
         write(vault, "attachments/n.sync-conflict-20261111-102000-HOMELAB.md", "# N\n\nother\n");
@@ -2008,7 +1999,7 @@ mod tests {
         assert_eq!(
             paths.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(),
             [
-                "3-Projects/Beta/a.sync-conflict-20261111-101900-HOMELAB.md",
+                "3-Projects/Products/Beta/a.sync-conflict-20261111-101900-HOMELAB.md",
                 "attachments/n.sync-conflict-20261111-102000-HOMELAB.md"
             ]
             .into_iter()
@@ -2026,10 +2017,10 @@ mod tests {
         let vault = &tmp.path().join("vault");
         let quarantine = tmp.path().join("q");
         let notes = [
-            ("6-Slipbox/empty-created.md", "---\ncreated:\nsource: manual\n---\nText.\n", "empty: created"),
-            ("6-Slipbox/quoted.md", "---\ncreated: \"\"\nsource: manual\n---\nText.\n", "empty: created"),
-            ("6-Slipbox/crlf.md", "---\r\nsource: manual\r\n---\r\nText.\r\n", "missing: created"),
-            ("6-Slipbox/bare.md", "Text.\r\nMore.\r\n", "no frontmatter block"),
+            ("6-Pages/empty-created.md", "---\ncreated:\nsource: manual\n---\nText.\n", "empty: created"),
+            ("6-Pages/quoted.md", "---\ncreated: \"\"\nsource: manual\n---\nText.\n", "empty: created"),
+            ("6-Pages/crlf.md", "---\r\nsource: manual\r\n---\r\nText.\r\n", "missing: created"),
+            ("6-Pages/bare.md", "Text.\r\nMore.\r\n", "no frontmatter block"),
         ];
         for (p, text, _) in notes {
             write(vault, p, text);
@@ -2090,7 +2081,7 @@ mod tests {
         let o = apply_opts(&tmp.path().join("q2"));
         let mut a = analyze(v2, &ex(), &o).unwrap();
         assert_eq!(a.deletes.len(), 1);
-        write(v2, "6-Slipbox/new.md", &format!("{}[[Untitled 5]]\n", fm("2026-01-01", "manual")));
+        write(v2, "6-Pages/new.md", &format!("{}[[Untitled 5]]\n", fm("2026-01-01", "manual")));
         apply(&mut a, v2, &ex(), &o).unwrap();
         assert!(v2.join("Untitled 5.md").exists());
         let r = a.into_report(&o);
@@ -2108,7 +2099,7 @@ mod tests {
         let vault = &tmp.path().join("vault");
         write(vault, "Untitled 6.md", "");
         write(vault, "Untitled 7.md", "");
-        write(vault, "6-Slipbox/other.md", &format!("{}# Other\n", fm("2026-01-01", "manual")));
+        write(vault, "6-Pages/other.md", &format!("{}# Other\n", fm("2026-01-01", "manual")));
         let o = apply_opts(&tmp.path().join("q"));
         let mut a = analyze(vault, &ex(), &o).unwrap();
         assert_eq!(a.deletes.len(), 2);
@@ -2116,7 +2107,7 @@ mod tests {
         apply_with(&mut a, vault, &ex(), &o, &mut |rel| {
             if rel == "Untitled 7.md" {
                 // Edited in place, same second: the link index must see it.
-                write(&v, "6-Slipbox/other.md", &format!("{}# Other\n[[Untitled 7]]\n", fm("2026-01-01", "manual")));
+                write(&v, "6-Pages/other.md", &format!("{}# Other\n[[Untitled 7]]\n", fm("2026-01-01", "manual")));
             }
         })
         .unwrap();
@@ -2288,6 +2279,37 @@ mod tests {
         let r = run(tmp.path(), &ex(), &opts(false)).unwrap();
         assert!(!r.findings.is_empty());
         assert_eq!(counts_of(&r.findings), r.counts);
+    }
+
+    /// ADR-055: a database written before the stale-inbox count was removed
+    /// keeps its runs and takes new ones.
+    #[tokio::test]
+    async fn an_older_history_survives_the_removal_of_the_stale_inbox_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("check.db");
+        let pool = crate::db::open(&db).await.unwrap();
+        let before = crate::migrate::Schema { db: DB_PATH, migrations: &MIGRATIONS[..3] };
+        crate::migrate::migrate(&pool, &before).await.unwrap();
+        sqlx::query(
+            "INSERT INTO check_runs (started_at, finished_at, trigger, applied, notes_scanned, files_excluded,
+                duration_ms, duplicates, broken_links, orphans, stale_inbox, missing_frontmatter,
+                unknown_source, empty_files, fixed)
+             VALUES ('a', 'b', 'scheduled', 0, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let pool = open_at(&db).await.unwrap();
+        let kept = runs(&pool, 10).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        let c = &kept[0].counts;
+        assert_eq!((c.duplicates, c.orphans, c.missing_frontmatter, c.empty_files), (2, 4, 6, 8));
+        let vault = tmp.path().join("vault");
+        fixture(&vault);
+        record(&pool, &run(&vault, &ex(), &opts(false)).unwrap()).await.unwrap();
+        assert_eq!(runs(&pool, 10).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

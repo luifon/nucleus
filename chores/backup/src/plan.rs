@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(expand_entry("memory", &c).unwrap(), t.path().join("ws/memory"));
         assert_eq!(expand_entry("~/.claude/settings.json", &c).unwrap(), t.path().join("home/.claude/settings.json"));
         assert_eq!(expand_entry("{claude_project}", &c).unwrap(), c.claude_project);
-        assert_eq!(expand_entry("{vault}/0-Inbox", &c).unwrap(), c.vault.join("0-Inbox"));
+        assert_eq!(expand_entry("{vault}/3-Projects", &c).unwrap(), c.vault.join("3-Projects"));
         assert_eq!(
             expand_entry("~/Library/LaunchAgents/{launchd_prefix}.*.plist", &c).unwrap(),
             t.path().join("home/Library/LaunchAgents/dev.nucleus.*.plist")

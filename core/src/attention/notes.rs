@@ -1,6 +1,6 @@
 //! Offline notes (ADR-051, "Offline notes and the filing job").
 //!
-//! The notes folder is a visible folder of the vault (`0-Inbox/Needs-me/`)
+//! The notes folder is a visible folder of the vault (`2-Daily-Notes/_needs-me/`)
 //! that Syncthing carries between the Mac and the homelab. Each markdown
 //! note in it holds one or more tasks for the list, written by a person in
 //! Obsidian or by `nucleus needs-me add` on the Mac while the homelab is not
@@ -133,7 +133,7 @@ pub enum Kind {
 }
 
 /// Classify a file name of the notes folder named `folder` (the last
-/// component of its path, `Needs-me`). The folder's own note is `README.md`,
+/// component of its path, `_needs-me`). The folder's own note is `README.md`,
 /// `index.md`, or a name whose last word is `index` and that holds every
 /// word of the folder's name (`Needs me index.md`;
 /// [`crate::vault::list_note::is_list_note_of`]). `Stock index.md` is a note.
@@ -492,10 +492,27 @@ pub fn find_written(dir: &Path, op_id: &str) -> Result<Option<PathBuf>> {
 /// The name of the note the Mac writes for `input` with the operation id
 /// `op_id`: the title part, then ` (op <id>).md`, at most
 /// [`MAX_WRITTEN_NAME_BYTES`] bytes.
+///
+/// Syncthing does not copy a file whose name holds a word of the exclusion
+/// floor (`password`, `secret`, …; [`crate::vault::exclude::FLOOR`]), so the
+/// homelab would never file it. The name therefore leaves out those words of
+/// the title; the note's text keeps the whole title.
 pub fn written_name(input: &NewItem, op_id: &str) -> String {
     let mark = op_mark(op_id);
     let budget = MAX_WRITTEN_NAME_BYTES.saturating_sub(mark.len() + 3);
-    format!("{}{mark}.md", name_part(&input.title, budget))
+    let name = |title: &str| format!("{}{mark}.md", name_part(title, budget));
+    let plain = name(&input.title);
+    let Ok(floor) = crate::vault::exclude::Exclusions::new(&[], "") else { return plain };
+    if !floor.path_excluded(&plain) {
+        return plain;
+    }
+    let kept: Vec<&str> = input
+        .title
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|word| !floor.path_excluded(word))
+        .collect();
+    let shorter = name(&kept.join(" "));
+    if floor.path_excluded(&shorter) { name("") } else { shorter }
 }
 
 /// Mac: write one note for `input` into `dir` with a new operation id of
@@ -522,7 +539,13 @@ pub fn write_for(dir: &Path, input: &NewItem, op_id: &str, now: DateTime<Utc>, z
     if let Some(existing) = find_written(dir, op_id)? {
         let existing_name = existing.file_name().and_then(OsStr::to_str).unwrap_or_default();
         let stem = name.strip_suffix(".md").unwrap_or(&name);
-        if existing_name == name || existing_name.strip_prefix(stem).is_some_and(|rest| rest.ends_with(".md")) {
+        // Two titles can give one name (the name leaves words out), so a
+        // note that still has the written form is compared by its title too.
+        let other_title = std::fs::read_to_string(&existing)
+            .ok()
+            .and_then(|text| parse_written(&text))
+            .is_some_and(|written| written.title != one_line(&input.title));
+        if !other_title && (existing_name == name || existing_name.strip_prefix(stem).is_some_and(|rest| rest.ends_with(".md"))) {
             return Ok(existing);
         }
         return Err(Refused(format!(

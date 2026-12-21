@@ -1,5 +1,8 @@
 # ADR-002 — Tiered Memory
 
+2026-12-21: the folders of Tier 3 listed below are the earlier layout;
+[[ADR-055]] has the current one. The tiers are unchanged.
+
 2026-12-20 (ADR-052, fifteenth round): nothing in Nucleus writes Tier 2 any
 more (`core::memory` and the distiller were removed). Sessions write it
 themselves.

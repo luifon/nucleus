@@ -34,22 +34,21 @@ This skill is the source of truth for modifying the operator's Obsidian vault's 
 
 Create the `snippets/` directory if it doesn't exist (`mkdir -p`) — Obsidian only creates it on first manual snippet.
 
-## Folder convention (established 2026-05-15, renumbered 2026-05-21)
+## Folder convention
 
-The vault's top-level folders are 8, renumbered to a rainbow scheme:
+The vault has 7 top-level folders (layout of ADR-055; CLAUDE.md Rule 9 has the full rules):
 
 | # | Folder | Purpose |
 |---|---|---|
-| 0 | `0-Inbox` | Capture-now-organize-later landing pad |
-| 1 | `1-Main-Notes` | Hub / MOCs / recurring-question answers |
-| 2 | `2-Daily-Notes` | Date-stamped journal (`YYYY-MM-DD.md`) |
-| 3 | `3-Projects` | Short-term efforts with deadline + outcome (PARA P) |
+| 1 | `1-Main-Notes` | Current-state notes per subject, with a `handoff/` folder each |
+| 2 | `2-Daily-Notes` | Date-stamped journal (`YYYY-MM-DD.md`); one subfolder, `_needs-me/` |
+| 3 | `3-Projects` | `<group>/<project>/`, the group is `Contracts`, `Personal` or `Products` |
 | 4 | `4-Areas` | Ongoing responsibilities (PARA A) |
 | 5 | `5-Resources` | Reference material on topics of interest (PARA R) |
-| 6 | `6-Slipbox` | Atomic evergreen notes (Zettelkasten) |
-| 7 | `7-Archives` | Inactive items, cold storage (PARA Archives) |
+| 6 | `6-Pages` | Every HTML page, per owner, each with a note of the same name |
+| 7 | `7-Archives` | Inactive items, under the full path they had |
 
-All styling, color-group rules, and bot routing logic key off these exact names. Each folder's list note, named `<folder words> index.md` (`0-Inbox/Inbox index.md`; an older vault has `README.md`), is the ground truth for what belongs where. A new note is never named `README.md` or `index.md` (CLAUDE.md Rule 9).
+All styling, color-group rules, and bot routing logic key off these exact names. Each folder's list note, named `<folder words> index.md` (`7-Archives/Archives index.md`), is the ground truth for what belongs where. A new note is never named `README.md` or `index.md` (CLAUDE.md Rule 9).
 
 ## Locked rainbow palette
 
@@ -57,26 +56,25 @@ Solid, vibrant rainbow on dark Obsidian background. **Do not lighten/pastel thes
 
 | Bucket | BG hex | Text hex | rgb int (for `graph.json`) | Contrast |
 |---|---|---|---|---|
-| `0-Inbox` | `#c0392b` red | `#ffffff` | `12597547` | 5.9:1 |
 | `1-Main-Notes` | `#e67e22` orange | `#1a1a1a` | `15105570` | 6.3:1 |
 | `2-Daily-Notes` | `#f1c40f` yellow | `#1a1a1a` | `15844367` | 11.7:1 |
 | `3-Projects` | `#1e8449` green | `#ffffff` | `1999945` | 5.5:1 |
 | `4-Areas` | `#2471a3` blue | `#ffffff` | `2388387` | 5.4:1 |
 | `5-Resources` | `#5b3aa8` indigo | `#ffffff` | `5978792` | 10:1 |
-| `6-Slipbox` | `#8e44ad` violet | `#ffffff` | `9323693` | 5.8:1 |
+| `6-Pages` | `#8e44ad` violet | `#ffffff` | `9323693` | 5.8:1 |
 | `7-Archives` | muted (italic, opacity 0.7) | `var(--text-faint)` | `7105123` (graph only) | n/a |
 
 To convert any new hex → Obsidian's `graph.json` rgb integer: `printf "%d\n" 0xRRGGBB` in bash.
 
 ## CSS snippet pattern — depth-aware folder coloring
 
-Three visual tiers within depth-having buckets (`1-Main-Notes`, `3-Projects`, `4-Areas`, `5-Resources`):
+Three visual tiers within depth-having buckets (`1-Main-Notes`, `3-Projects`, `4-Areas`, `5-Resources`, `6-Pages`):
 
 - **L0** (top folder, e.g., `3-Projects`): **solid** brand-colour background, contrast text, weight 700.
 - **L1** (direct children — folders or files one level inside): `rgba(brand, 0.18)` tinted background, lighter shade of brand colour for text on dark, weight 600.
 - **L2+** (grandchildren and deeper): no text override, thin `2px` left border at `rgba(brand, 0.4)`, transparent background.
 
-Flat buckets (`0-Inbox`, `2-Daily-Notes`, `6-Slipbox`) only get L0 styling. Archives gets only the muted italic treatment regardless of depth.
+`2-Daily-Notes` is flat and only gets L0 styling. Archives gets only the muted italic treatment regardless of depth.
 
 Depth selection uses `:has()` (Chromium 105+, current Obsidian is fine):
 
@@ -135,7 +133,7 @@ After editing `graph.json`, the user has to **close and reopen the graph view ta
 
 Each entry is a regex matched against the full path. Common patterns:
 
-- `(^|/)_` — anything whose name starts with `_` (templates, meta files like `_original-capture.md`)
+- `(^|/)_` — anything whose name starts with `_` (templates, meta files like `_original-capture.md`, and the task notes in `2-Daily-Notes/_needs-me/`)
 - `(^|/)\\.` — dotfiles (rare in vaults — Obsidian normally hides these anyway)
 - `(^|/)templates(/|$)` — a specific folder
 - `\\.draft\\.md$` — a filename suffix
@@ -159,7 +157,7 @@ After editing `app.json`, the user has to **toggle any setting in the Files-and-
 
 ## Working with this skill
 
-1. **Confirm the exact folder names before writing selectors.** Run `ls -d ~/Documents/Obsidian/[0-9]*` — the vault uses 8 numbered top-level folders (see table above), but it could change.
+1. **Confirm the exact folder names before writing selectors.** Run `ls -d ~/Documents/Obsidian/[0-9]*` — the vault uses 7 numbered top-level folders (see table above), but it could change.
 2. **Don't lighten brand colors without explicit ask.** The deep palette above is what the operator approved after iteration; lightening it triggers re-do.
 3. **Minimal-change rule applies here too.** If the user says "fix the child text", touch only the child text — not the background, not the tabs.
 4. **Verify with `ls`/`cat` before assuming defaults.** `app.json` is empty (`{}`) by default; `snippets/` may not exist.
@@ -223,7 +221,7 @@ Minimum working data.json:
     "migrated": 6,
     "lucideIconPackType": "native"
   },
-  "0-Inbox": "LiInbox",
+  "3-Projects": "LiRocket",
   "...": "..."
 }
 ```
@@ -234,20 +232,19 @@ for fresh installs. On first load Iconize will flesh out all other
 DEFAULT_SETTINGS keys and rewrite the file; you don't need to pre-fill
 them. `lucideIconPackType: "native"` is the default but worth pinning.
 
-Lucide icons use the `Li` PascalCase prefix (`inbox` → `LiInbox`,
+Lucide icons use the `Li` PascalCase prefix (`rocket` → `LiRocket`,
 `calendar-days` → `LiCalendarDays`). Normalization rule: split on
 spaces/dashes/underscores, PascalCase each part, join. The seed
-mapping from ADR-014:
+mapping from ADR-014, with `6-Pages` from ADR-055:
 
 | Folder | Icon |
 |---|---|
-| `0-Inbox` | `LiInbox` |
 | `1-Main-Notes` | `LiCompass` |
 | `2-Daily-Notes` | `LiCalendarDays` |
 | `3-Projects` | `LiRocket` |
 | `4-Areas` | `LiTarget` |
 | `5-Resources` | `LiBookOpen` |
-| `6-Slipbox` | `LiSparkles` |
+| `6-Pages` | `LiPanelsTopLeft` |
 | `7-Archives` | `LiArchive` |
 
 Reversible from the plugin UI (right-click folder → Change icon). If
@@ -291,7 +288,7 @@ are Dataview queries today — Bases will take over the Projects/Areas
 sections once those buckets carry a `status` frontmatter field.
 
 The dashboard is **read-only by convention**. Bots write into the
-source folders (`0-Inbox`, `2-Daily-Notes`, `3-Projects`, `4-Areas`);
+source folders (`1-Main-Notes`, `2-Daily-Notes`, `3-Projects`, `4-Areas`);
 Home.md just reflects. When adding a new section, prefer a query
 over a static link list.
 
