@@ -121,7 +121,7 @@ class FakeSession implements EngineSession {
       await new Promise((r) => setTimeout(r, 100));
       throw new Error("ask: no reply within the wait");
     }
-    const reply = "SUMMARY:\n- x\nDURABLE:\n- the operator prefers short replies";
+    const reply = "- the operator prefers short replies";
     this.prompt(message);
     this.say(reply, "end_turn");
     this.end();
@@ -1481,7 +1481,7 @@ const turnRows = (dbPath: string) => {
   return n;
 };
 
-test("the daily compaction compacts the open session in place: same id, no spawn, diary entries, no turns", async () => {
+test("the daily compaction compacts the open session in place: same id, no spawn, one diary entry, no turns", async () => {
   const t = setup(answering);
   t.engine.receive(msg("hi", "M1"));
   await t.until(() => t.sent().some((m) => m.source === "chat-reply"));
@@ -1497,8 +1497,8 @@ test("the daily compaction compacts the open session in place: same id, no spawn
   assert.equal(s.alive, true, "an open session stays open");
   assert.deepEqual(s.asked, [SUMMARY_PROMPT]);
   assert.equal(s.submitted.at(-1)!.payload, "/compact");
-  assert.deepEqual(diary.map(([k]) => k), [`daily_compact ${CHAT}`, `memory_flush ${CHAT}`]);
-  assert.match(diary[1][1], /short replies/);
+  assert.deepEqual(diary.map(([k]) => k), [`daily_compact ${CHAT}`]);
+  assert.match(diary[0][1], /short replies/);
   await t.engine.tick();
   assert.equal(turnRows(t.dbPath), 13, "the summary turn and the compaction records are not turns");
   assert.equal(t.sent().length, outboundBefore, "nothing is sent to the chat");
@@ -1527,7 +1527,7 @@ test("the daily compaction resumes a closed session by its stored id, even in a 
   assert.equal(t2.sessions[0].sessionId, stored);
   assert.equal(t2.sessions[0].alive, false, "closed again: it was closed before");
   assert.equal(t2.store.lookup(CHAT), stored);
-  assert.deepEqual(diary, [`daily_compact ${CHAT}`, `memory_flush ${CHAT}`]);
+  assert.deepEqual(diary, [`daily_compact ${CHAT}`]);
 });
 
 test("a resume that fails during the compaction spawns nothing fresh and leaves the stored session", async () => {

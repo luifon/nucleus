@@ -66,7 +66,7 @@ export interface SpawnOptions {
    *  Names must match [A-Z_][A-Z0-9_]*. */
   env?: Record<string, string>;
   /** Kind of session, set as NUCLEUS_SESSION in the `claude` start
-   *  environment (ADR-033, proc_tree.ts): `chat`, `braindump`, `job`, or
+   *  environment (ADR-033, proc_tree.ts): `chat`, `job`, or
    *  the default `agent`. The operator CLIs and the send scripts decide
    *  what a caller may do from it. */
   sessionKind?: string;
@@ -99,9 +99,8 @@ export interface AskOptions {
    *  final JSON/answer): without it, a narration line emitted before a
    *  tool call — which carries `stop_reason: "tool_use"`, not
    *  `end_turn` — gets returned as the reply if the model then pauses
-   *  >quiescentMs (e.g. reading files). That's how a braindump plan came
-   *  back as "Ack posted. Reading the two reference braindumps…" instead
-   *  of the ops JSON. Mirrors nucleus_core's `await_turn_complete`
+   *  >quiescentMs (e.g. reading files). On 2026-05-28 a
+   *  narration line came back this way instead of the JSON asked for. Mirrors nucleus_core's `await_turn_complete`
    *  (cfe6238). Bounded by `maxWaitMs`; on timeout we throw rather than
    *  return mid-turn narration. */
   awaitTurnComplete?: boolean;
@@ -1868,54 +1867,11 @@ export const COMPACT_COMMAND = "/compact";
 /** A session with fewer turns since its last compaction is not compacted. */
 export const COMPACT_MIN_TURNS = 10;
 
-/** The turn the daily compaction asks for before `/compact` (ADR-025): two
- *  labeled sections. SUMMARY goes to the diary; DURABLE is the memory
- *  flush — observations worth keeping that never made it into the diary.
- *  Split by splitRotationReply; a reply that ignores the format becomes a
- *  summary only. */
+/** The turn the daily compaction asks for before `/compact` (ADR-025). The
+ *  reply goes to the diary as it is. */
 export const SUMMARY_PROMPT =
-  "This session is compacted now. Reply with exactly two sections and no other text:\n" +
-  "SUMMARY:\n" +
-  "5-10 bullets for the diary — ongoing tasks, decisions made, " +
-  "key facts about the user, open threads.\n" +
-  "DURABLE:\n" +
-  "Bullets for observations worth keeping beyond today that are NOT yet " +
-  "recorded anywhere: decisions, corrections, recurring user preferences, " +
-  "unresolved threads. Write none if everything durable is already recorded.";
-
-/** Split the summary reply into summary + durable. The DURABLE header is
- *  matched line-anchored (last occurrence wins); a missing header, empty
- *  body, or literal "none" yields durable: null. Vectors in
- *  core/testdata/rotation_reply_vectors.json. */
-export function splitRotationReply(reply: string): { summary: string; durable: string | null } {
-  const headerRest = (line: string, name: string): string | null => {
-    const t = line.trim();
-    if (t.length < name.length + 1) return null;
-    if (t.slice(0, name.length).toUpperCase() !== name) return null;
-    return t[name.length] === ":" ? t.slice(name.length + 1) : null;
-  };
-  const lines = reply.split("\n");
-  let durableIdx = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (headerRest(lines[i], "DURABLE") !== null) {
-      durableIdx = i;
-      break;
-    }
-  }
-  if (durableIdx < 0) return { summary: reply.trim(), durable: null };
-
-  const durableParts = [headerRest(lines[durableIdx], "DURABLE") ?? "", ...lines.slice(durableIdx + 1)];
-  let durable: string | null = durableParts.join("\n").trim();
-  if (durable.replace(/\.+$/, "").toLowerCase() === "none" || durable === "") durable = null;
-
-  const head = lines.slice(0, durableIdx);
-  const summaryIdx = head.findIndex((l) => headerRest(l, "SUMMARY") !== null);
-  const summary =
-    summaryIdx >= 0
-      ? [headerRest(head[summaryIdx], "SUMMARY") ?? "", ...head.slice(summaryIdx + 1)].join("\n").trim()
-      : head.join("\n").trim();
-  return { summary, durable };
-}
+  "This session is compacted now. Reply with 5-10 bullets for the diary and no other text: " +
+  "ongoing tasks, decisions made, key facts about the user, open threads.";
 
 /** Milliseconds from `now` until the next daily compaction: the next 04:00
  *  in NUCLEUS_TZ (then TZ, then UTC).
