@@ -1222,6 +1222,35 @@ fn an_offline_note_name_fits_on_linux_with_sixty_multibyte_letters() {
     assert!(name.len() <= 255, "{name} is {} bytes", name.len());
 }
 
+/// Syncthing does not copy a file whose name holds a word of the exclusion
+/// floor, so the name of a note leaves those words out. The text keeps the
+/// title, and the same request with another title is still refused.
+#[test]
+fn an_offline_note_with_a_credential_word_in_its_title_has_a_name_that_syncs() {
+    let floor = crate::vault::exclude::Exclusions::new(&[], "").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, folder) = vault(dir.path());
+    let op = "0b1c2d3e-0000-4000-8000-00000000000";
+    for (n, title, part) in [
+        (1, "Reset password", "Reset"),
+        (2, "Trocar a senha do banco", "Trocar a do banco"),
+        (3, "Renew the API-KEY, then the secret/token", "Renew the then the token"),
+        (4, "Passwords", "task"),
+        (5, "Clean the homelab", "Clean the homelab"),
+    ] {
+        let id = format!("{op}{n}");
+        let path = notes::write_for(&folder, &new_item(title, "Home"), &id, Utc::now(), chrono_tz::UTC).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("{part} (op {id}).md"));
+        assert!(!floor.path_excluded(&format!("2-Daily-Notes/_needs-me/{name}")), "{name}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(notes::parse_written(&text).unwrap().title, title);
+    }
+    let again = |title: &str| notes::write_for(&folder, &new_item(title, "Home"), &format!("{op}1"), Utc::now(), chrono_tz::UTC);
+    assert!(again("Reset password").is_ok());
+    assert!(super::is_refusal(&again("Reset secret").unwrap_err()));
+}
+
 /// The filed folder is never followed through a link: nothing is written
 /// where the link points; the tasks are committed and the taken note waits
 /// until the folder is a real folder.
