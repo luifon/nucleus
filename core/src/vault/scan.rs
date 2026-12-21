@@ -25,8 +25,6 @@ pub struct VaultFile {
     pub mtime_ns: i128,
     /// Status-change time with nanoseconds ([`Ident::ctime_ns`]).
     pub ctime_ns: i128,
-    /// Creation (birth) time, unix seconds, when the filesystem records it.
-    pub birthtime: Option<i64>,
     /// Device and inode at scan time. A fix acts only on the same file.
     pub dev: u64,
     pub ino: u64,
@@ -42,7 +40,6 @@ impl VaultFile {
             mtime: id.mtime_ns.div_euclid(1_000_000_000) as i64,
             mtime_ns: id.mtime_ns,
             ctime_ns: id.ctime_ns,
-            birthtime: id.birthtime,
             dev: id.dev,
             ino: id.ino,
         }

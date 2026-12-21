@@ -47,7 +47,7 @@ const STALE_CLAIM_MINUTES: i64 = 30;
 #[derive(Parser)]
 #[command(
     name = "vault-check",
-    about = "Structural check of the Obsidian vault (ADR-035): duplicates, broken links, orphans, stale inbox, frontmatter, sources, empty files"
+    about = "Structural check of the Obsidian vault (ADR-035): duplicates, broken links, orphans, frontmatter, sources, empty files"
 )]
 struct Cli {
     /// Apply the safe fix: move empty untitled files nothing links to into
@@ -252,8 +252,8 @@ fn print_counts(r: &CheckReport) {
         r.run_id.map(|id| format!(", run #{id}")).unwrap_or_default(),
     );
     println!(
-        "  duplicates {} · broken links {} · orphans {} · stale inbox {} · frontmatter {} · unknown source {} · empty files {} · oversized {} · sync conflicts {} · fixed {}",
-        c.duplicates, c.broken_links, c.orphans, c.stale_inbox, c.missing_frontmatter, c.unknown_source, c.empty_files, c.oversized, c.sync_conflicts, c.fixed
+        "  duplicates {} · broken links {} · orphans {} · frontmatter {} · unknown source {} · empty files {} · oversized {} · sync conflicts {} · fixed {}",
+        c.duplicates, c.broken_links, c.orphans, c.missing_frontmatter, c.unknown_source, c.empty_files, c.oversized, c.sync_conflicts, c.fixed
     );
     let not_applied = r
         .findings
@@ -274,7 +274,6 @@ fn print_report(r: &CheckReport, show: usize) {
         (check::KIND_DUPLICATE_CONTENT, "same content"),
         (check::KIND_BROKEN_LINK, "broken links"),
         (check::KIND_ORPHAN, "orphans"),
-        (check::KIND_STALE_INBOX, "stale inbox"),
         (check::KIND_FRONTMATTER, "frontmatter"),
         (check::KIND_UNKNOWN_SOURCE, "unknown source"),
         (check::KIND_EMPTY_FILE, "empty files"),
