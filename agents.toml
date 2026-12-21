@@ -26,28 +26,15 @@ class         = "conversational"
 launch        = "launchd-daemon"
 runtime       = "node"
 launchd_label = "dev.nucleus.whatsapp"
-# Primary pool session. The DM (nucleus-whatsapp-dm) and brain-dump
-# (nucleus-whatsapp-braindump) sessions are prefix-matched by session-send.
+# Primary pool session. The DM session (nucleus-whatsapp-dm) is
+# prefix-matched by session-send.
 tmux_session  = "nucleus-whatsapp"
 log_path      = "memory/whatsapp.log"
 diary_key     = "whatsapp"
 persona_venue = "whatsapp"
 capabilities  = ["rotates"]
 
-# ── maintenance (read other agents' diaries → durable artifacts) ──
-
-[[agent]]
-name          = "distiller"
-class         = "maintenance"
-launch        = "launchd-cron"
-runtime       = "rust"
-launchd_label = "dev.nucleus.distiller"
-tmux_session  = "nucleus-distiller"
-# Consolidated single daily pass (was distiller-hourly + distiller-weekly):
-# extract → promote-to-T2 → archive-to-vault → prune.
-schedule      = "0 4 * * *"
-log_path      = "memory/distiller.log"
-diary_key     = "distiller"
+# ── maintenance (scheduled checks and copies of the stored data) ──
 
 [[agent]]
 name          = "vault-check"

@@ -62,18 +62,6 @@ throttle = 15
 log = "nucleus-dashboard.log"
 
 [[job]]
-name = "distiller"
-description = "Nucleus daily diary distillation"
-notes = """
-ADR-016: consolidated single daily pass (was distiller-hourly +
-distiller-weekly). One invocation extracts diary candidates, judges them
-(promote to T2 / merge / archive to vault / drop), and prunes."""
-command = ["{bin}", "distiller"]
-claude = true
-calendar = [{ hour = 4, minute = 0 }]
-log = "distiller.log"
-
-[[job]]
 name = "vault-check"
 description = "Nucleus weekly vault check (ADR-035)"
 notes = """

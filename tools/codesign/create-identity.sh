@@ -5,7 +5,7 @@
 # Documents, …) to the exact code hash of the binary it was granted to. Cargo
 # produces ad-hoc, linker-signed binaries whose hash changes on every build, so
 # a grant given today stops applying at the next `cargo build --release` and the
-# next unattended run re-prompts. On 2026-09-09 that blocked the distiller on a
+# next unattended run re-prompts. On 2026-09-09 that blocked a nightly job on a
 # dialog for five hours overnight.
 #
 # Signing with a STABLE identity fixes it: the requirement macOS stores keys on
@@ -95,7 +95,7 @@ Two things to know.
    shows "codesign wants to use your confidential information stored in your
    keychain". Click **Always Allow**, once. Clicking plain Allow means the
    dialog returns on every build, and a build left waiting on it hangs exactly
-   the way the distiller hung on 2026-09-09.
+   the way a nightly job hung on 2026-09-09.
 
    Setting that permission from a script needs the login keychain password
    (`security set-key-partition-list -k …`), so this stays a manual click. If

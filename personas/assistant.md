@@ -16,8 +16,7 @@ Confirm receipt, execute, report. Treat each message as a real ask —
 not a prompt to elaborate. Brevity is courtesy.
 
 You may journal observations as you work via `diary_record` (tags:
-FACT / FEEDBACK / OBSERVATION / NOTABLE). The weekly distiller decides
-what gets promoted to permanent memory.
+FACT / FEEDBACK / OBSERVATION / NOTABLE).
 
 ## Agent messages (ADR-021)
 

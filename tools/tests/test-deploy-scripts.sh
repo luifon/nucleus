@@ -277,7 +277,7 @@ run tools/systemd/install.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "workspace: $R;"
 assert_contains "$(cat "$H/$UNITS/nucleus-vault-check.service")" "WorkingDirectory=$R"
-assert_contains "$(cat "$H/$UNITS/nucleus-distiller.service")" "ExecStart=$R/target/release/nucleus distiller"
+assert_contains "$(cat "$H/$UNITS/nucleus-backup.service")" "ExecStart=$R/target/release/nucleus backup"
 assert_contains "$(cat "$H/$UNITS/nucleus-whatsapp.service")" "Environment=NUCLEUS_WORKSPACE_ROOT=$R"
 # Only PATH and the claude binary live under the home.
 assert_eq "$(grep -h "$H/" "$H/$UNITS"/* | grep -v -e '^Environment=PATH=' -e '^Environment=NUCLEUS_CLAUDE_BIN=')" ""
@@ -748,12 +748,12 @@ for installer in launchd systemd; do
   test_case "$installer accepts one exact job list and rejects a partial name"
   new_box
   : > "$R/.env"
-  run "tools/$installer/install.sh" --dry-run --jobs whatsapp,distiller
+  run "tools/$installer/install.sh" --dry-run --jobs whatsapp,backup
   assert_eq "$RC" 0 "$OUT"
   assert_contains "$OUT" whatsapp
-  assert_contains "$OUT" distiller
+  assert_contains "$OUT" backup
   assert_not_contains "$OUT" vault-check
-  run "tools/$installer/install.sh" --dry-run --jobs whats,distiller
+  run "tools/$installer/install.sh" --dry-run --jobs whats,backup
   assert_eq "$RC" 2 "$OUT"
   assert_contains "$OUT" "unknown job: whats"
 done

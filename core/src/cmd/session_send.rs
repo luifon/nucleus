@@ -5,8 +5,7 @@
 //! Examples:
 //!   session-send --to nucleus-whatsapp-dm:1 --from main \
 //!     --message "context brief …"
-//!   session-send --to nucleus-distiller --from main --await-reply \
-//!     --timeout 120 --message "what did today's pass stage?"
+//!   session-send --to whatsapp-dm --from main --message "context brief …"
 
 use anyhow::{Context, Result};
 use clap::Parser;

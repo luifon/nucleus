@@ -12,7 +12,6 @@ path = "src/main.rs"
 [dependencies]
 nucleus-core = { workspace = true }
 clap = { version = "4", features = ["derive"] }
-distiller = { path = "../chores/distiller" }
 vault-check = { path = "../chores/vault-check" }
 backup = { path = "../chores/backup" }
 delete-guard = { path = "../tools/hooks/delete-guard" }
