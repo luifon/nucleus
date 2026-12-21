@@ -48,7 +48,7 @@ test("a list read from the homelab's copy says so with the date and time of the 
 
 test("offline notes and conflict copies are listed apart from the list", () => {
   const html = renderToStaticMarkup(<OfflineNotes timezone="UTC" block={{
-    label: "offline notes, not yet on the list", folder: "/vault/0-Inbox/Needs-me",
+    label: "offline notes, not yet on the list", folder: "/vault/2-Daily-Notes/_needs-me",
     notes: [
       { file: "2026-12-06 140000 Water the plants.md", title: "Water the plants", modified: "2026-12-06T14:00:00Z" },
       { file: "Trip.sync-conflict-20261206-140100-ABC.md", title: "Book hotel", modified: "2026-12-06T14:01:00Z",
@@ -64,10 +64,10 @@ test("offline notes and conflict copies are listed apart from the list", () => {
 test("a task written as an offline note shows the note's path and that it is waiting", () => {
   const html = renderToStaticMarkup(<OfflineNoteWritten onClose={() => {}} reply={{
     offline_note: { label: "offline notes, not yet on the list", file: "2026-12-07 101500 Buy oat milk.md",
-      path: "/vault/0-Inbox/Needs-me/2026-12-07 101500 Buy oat milk.md", state: "waiting" },
+      path: "/vault/2-Daily-Notes/_needs-me/2026-12-07 101500 Buy oat milk.md", state: "waiting" },
     note: "The homelab is not reachable (test). The task was written as the note 2026-12-07 101500 Buy oat milk.md.",
   }} />);
-  expect(html).toContain("/vault/0-Inbox/Needs-me/2026-12-07 101500 Buy oat milk.md");
+  expect(html).toContain("/vault/2-Daily-Notes/_needs-me/2026-12-07 101500 Buy oat milk.md");
   expect(html).toContain("waiting in the notes folder; the homelab adds the task when the note reaches it");
   expect(html).toContain("The homelab is not reachable (test).");
   expect(isOfflineNote({ offline_note: { label: "", file: "", path: "", state: "waiting" }, note: "" })).toBe(true);

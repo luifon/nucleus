@@ -85,7 +85,7 @@ category.
 
 ## Problems
 
-Items the operator writes as notes in the vault's `0-Inbox/Needs-me/`
+Items the operator writes as notes in the vault's `2-Daily-Notes/_needs-me/`
 folder (by hand, or by his computer while this machine could not be
 reached) are filed by a job here every 30 minutes. When a note cannot be
 read as tasks, or a run of that job fails, the program records a problem:

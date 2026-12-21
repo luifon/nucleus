@@ -1,6 +1,6 @@
 //! Offline notes (ADR-051, "Offline notes and the filing job").
 //!
-//! The notes folder is a visible folder of the vault (`0-Inbox/Needs-me/`)
+//! The notes folder is a visible folder of the vault (`2-Daily-Notes/_needs-me/`)
 //! that Syncthing carries between the Mac and the homelab. Each markdown
 //! note in it holds one or more tasks for the list, written by a person in
 //! Obsidian or by `nucleus needs-me add` on the Mac while the homelab is not
@@ -133,7 +133,7 @@ pub enum Kind {
 }
 
 /// Classify a file name of the notes folder named `folder` (the last
-/// component of its path, `Needs-me`). The folder's own note is `README.md`,
+/// component of its path, `_needs-me`). The folder's own note is `README.md`,
 /// `index.md`, or a name whose last word is `index` and that holds every
 /// word of the folder's name (`Needs me index.md`;
 /// [`crate::vault::list_note::is_list_note_of`]). `Stock index.md` is a note.

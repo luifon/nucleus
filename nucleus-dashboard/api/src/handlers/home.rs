@@ -692,7 +692,7 @@ mod tests {
     #[tokio::test]
     async fn vault_uses_widget_filters_and_excludes_private_notes() {
         let root = tempfile::tempdir().unwrap();
-        let notes = root.path().join("0-Inbox");
+        let notes = root.path().join("5-Resources");
         std::fs::create_dir_all(&notes).unwrap();
         std::fs::write(
             notes.join("sample.md"),
@@ -708,7 +708,7 @@ mod tests {
                 config: home::HomeConfig {
                     widgets: vec![home::HomeWidget {
                         id: home::WidgetId::RecentNotes,
-                        filters: vec!["0-Inbox".to_owned()],
+                        filters: vec!["5-Resources".to_owned()],
                     }],
                     recent_exclude_folders: vec![],
                 },
@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{data}");
         assert_eq!(
             data["recent"],
-            json!([{"title":"Stable example", "path":"0-Inbox/sample.md"}])
+            json!([{"title":"Stable example", "path":"5-Resources/sample.md"}])
         );
     }
 
@@ -741,7 +741,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let sync = root.path().join("vault/.needs-me");
-        std::fs::create_dir_all(root.path().join("vault/0-Inbox")).unwrap();
+        std::fs::create_dir_all(root.path().join("vault/2-Daily-Notes")).unwrap();
         let ssh = root.path().join("ssh");
         std::fs::write(&ssh, "#!/bin/sh\necho 'ssh: Could not resolve hostname' >&2\nexit 255\n").unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -776,7 +776,7 @@ mod tests {
         let (status, noted) = request(&app, "/attention", Some(file_body)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{noted}");
         let file = noted["offline_note"]["file"].as_str().unwrap();
-        let text = std::fs::read_to_string(root.path().join("vault/0-Inbox/Needs-me").join(file)).unwrap();
+        let text = std::fs::read_to_string(root.path().join("vault/2-Daily-Notes/_needs-me").join(file)).unwrap();
         assert!(text.contains("# Filed offline") && text.contains("- Category: Example"), "{text}");
         let (status, queue) = request(&app, "/attention", None).await;
         assert_eq!(status, StatusCode::OK, "{queue}");

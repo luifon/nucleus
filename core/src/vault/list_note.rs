@@ -2,7 +2,7 @@
 //! its folder.
 //!
 //! The vault's naming rule of 2026-12-10: a list note is named after its
-//! folder and ends in `index` (`Inbox index.md`, `Nucleus index.md`,
+//! folder and ends in `index` (`Archives index.md`, `Nucleus index.md`,
 //! `Wellbeing check-ins index.md`), because many notes named `README.md` or
 //! `index.md` cannot be told apart in Obsidian. Older list notes keep the
 //! names `README.md` and `index.md` until they are renamed.
@@ -11,13 +11,13 @@
 //! `index.md` (any letter case), or when the last word of its name is
 //! `index` and every word of the folder's name occurs in the rest of the
 //! note's name as a whole word, in any order. A name that only ends in
-//! `index` (`Stock index.md` in the folder `Needs-me`) is an ordinary note.
+//! `index` (`Stock index.md` in the folder `_needs-me`) is an ordinary note.
 //!
 //! Words are compared after: lower case, accents removed (NFD, combining
 //! marks dropped), and splitting at every character that is not a letter or
 //! digit (so hyphens, underscores, spaces and other punctuation separate
 //! words). A leading PARA number of a top folder (`0-` to `9-`) is not a
-//! word of the folder (`0-Inbox` is `inbox`).
+//! word of the folder (`7-Archives` is `archives`).
 //!
 //! The tests run the table `core/testdata/list_note_vectors.json`.
 
@@ -34,7 +34,7 @@ pub fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The folder name without a leading PARA number (`0-Inbox` → `Inbox`).
+/// The folder name without a leading PARA number (`7-Archives` → `Archives`).
 fn without_para_number(folder_name: &str) -> &str {
     let b = folder_name.as_bytes();
     if b.len() > 2 && b[0].is_ascii_digit() && b[1] == b'-' {

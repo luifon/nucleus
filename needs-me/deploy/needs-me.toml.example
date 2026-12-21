@@ -17,9 +17,9 @@ time_zone = "Area/City"
 # can leave it out.
 sync_dir = "/home/__USER__/__VAULT__/.needs-me"
 
-# The vault's folder of offline notes (0-Inbox/Needs-me), on this machine.
+# The vault's folder of offline notes (2-Daily-Notes/_needs-me), on this machine.
 # Only the note commands use it (the filing job's session).
-notes_dir = "/home/__USER__/__VAULT__/0-Inbox/Needs-me"
+notes_dir = "/home/__USER__/__VAULT__/2-Daily-Notes/_needs-me"
 
 # The snapshot is published again when it is older than this, also when the
 # list did not change, so the copy's time on the Mac stays recent.

@@ -518,9 +518,9 @@ fn the_call_deadline_stays_below_freedesks_limits() {
 }
 
 #[test]
-fn the_notes_folder_defaults_to_the_vaults_inbox_and_is_kept_apart_from_the_sync_folder() {
+fn the_notes_folder_defaults_to_the_daily_notes_subfolder_and_is_kept_apart_from_the_sync_folder() {
     let remote = Remote::from_section(section(6)).unwrap();
-    assert_eq!(remote.notes_dir, Path::new("/vault/0-Inbox/Needs-me"));
+    assert_eq!(remote.notes_dir, Path::new("/vault/2-Daily-Notes/_needs-me"));
     let mut inside = section(6);
     inside.notes_dir = Some("/vault/.needs-me/notes".into());
     assert!(Remote::from_section(inside).is_err());
@@ -793,15 +793,15 @@ fn only_markdown_notes_are_filed_and_conflict_copies_are_shown_apart() {
         ("Groceries.txt", Kind::Other),
         ("Groceries.sync-conflict-20261207-101500-ABCDEFG.md", Kind::ConflictCopy),
     ] {
-        assert_eq!(notes::classify("Needs-me", OsStr::new(name)), kind, "{name}");
+        assert_eq!(notes::classify("_needs-me", OsStr::new(name)), kind, "{name}");
     }
 }
 
 fn vault(dir: &Path) -> (PathBuf, PathBuf) {
     let vault = dir.join("vault");
-    std::fs::create_dir_all(vault.join("0-Inbox/Needs-me")).unwrap();
-    std::fs::write(vault.join("0-Inbox/Needs-me/README.md"), "# Needs-me notes\n").unwrap();
-    (vault.join(".needs-me"), vault.join("0-Inbox/Needs-me"))
+    std::fs::create_dir_all(vault.join("2-Daily-Notes/_needs-me")).unwrap();
+    std::fs::write(vault.join("2-Daily-Notes/_needs-me/README.md"), "# Needs-me notes\n").unwrap();
+    (vault.join(".needs-me"), vault.join("2-Daily-Notes/_needs-me"))
 }
 
 #[tokio::test]
