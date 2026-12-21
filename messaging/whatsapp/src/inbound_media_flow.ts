@@ -1,8 +1,7 @@
 // Inbound media (ADR-018, ADR-013): archive every image/document to the
 // local library (dedup absorbs re-sends), reply with the stored name, and —
 // DM role only — run an act or vault-import job the caption asks for.
-// Braindump role is capture-only: archive + reply, captions become names,
-// never a session ask.
+// In a group: archive + reply, captions become names, never a session ask.
 //
 // Every reply goes through the outbound queue (ADR-033): retried,
 // allowlist-checked, secret-filtered and sent on the live socket. The quick
@@ -30,7 +29,7 @@ import { DocumentTransferPending, type DocRecord, type DocStore } from "./docsto
 import type { JobOutcome, JobRow, JobStore } from "./jobs.js";
 import { fill, type BotTexts } from "./texts.js";
 
-export type MediaRole = "whatsapp-group" | "braindump" | "dm";
+export type MediaRole = "whatsapp-group" | "dm";
 
 export interface MediaDeps {
   mediaMaxBytes: number;
@@ -127,7 +126,7 @@ export async function handleInboundMedia(
       logicalName,
       filename,
       mimetype,
-      source: role === "braindump" ? "inbound-braindump" : "inbound-dm",
+      source: "inbound-dm",
       channel: chatId,
     });
     record = res.record;

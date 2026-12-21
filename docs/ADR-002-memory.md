@@ -1,5 +1,9 @@
 # ADR-002 — Tiered Memory
 
+2026-12-20 (ADR-052, fifteenth round): nothing in Nucleus writes Tier 2 any
+more (`core::memory` and the distiller were removed). Sessions write it
+themselves.
+
 **Status:** Accepted (2026-05-12)
 
 ## Context

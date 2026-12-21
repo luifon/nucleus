@@ -65,15 +65,14 @@ const nucleus = (kind: string, extra: Partial<{ scope: string; worker: string }>
 test("send policy: the operator sends; sessions only through their own path", () => {
   const valid = (t: string) => t === "good";
   for (const o of [{ origin: "terminal" }, { origin: "operator-session", sessionId: null }] as Origin[]) {
-    for (const a of ["send", "ack", "document"] as const) assert.equal(refusal(a, o, valid), null);
+    for (const a of ["send", "document"] as const) assert.equal(refusal(a, o, valid), null);
   }
-  assert.equal(refusal("ack", nucleus("braindump"), valid), null);
-  assert.match(refusal("send", nucleus("braindump"), valid)!, /may not send/);
+  assert.match(refusal("send", nucleus("job"), valid)!, /may not send/);
   assert.equal(refusal("document", nucleus("chat", { scope: "good" }), valid), null);
   assert.match(refusal("document", nucleus("chat", { scope: "stale" }), valid)!, /valid task scope/);
   assert.match(refusal("send", nucleus("chat", { scope: "good" }), valid)!, /may not send/);
   assert.match(refusal("document", nucleus("worker", { worker: "ab12" }), valid)!, /worker/);
-  assert.match(refusal("ack", nucleus("agent"), valid)!, /may not send/);
+  assert.match(refusal("send", nucleus("agent"), valid)!, /may not send/);
   assert.match(refusal("send", { origin: "detached" }, valid)!, /detached/);
   assert.match(refusal("send", { origin: "unknown", reason: "x" }, valid)!, /cannot be identified/);
 });
@@ -144,9 +143,6 @@ test("a session cannot shed its identity with env -u (the start environment deci
 
   const staleDoc = underFakeClaude({ NUCLEUS_SESSION: "chat", NUCLEUS_TASK_SCOPE: "revoked" }, script("document"));
   assert.equal(staleDoc.status, 3, staleDoc.out);
-
-  const ack = underFakeClaude({ NUCLEUS_SESSION: "braindump", NUCLEUS_AGENT: "whatsapp" }, script("ack"));
-  assert.equal(ack.status, 0, ack.out);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -231,15 +231,8 @@ pub struct Session {
     /// Unique id for this spawn's run-log row (distinct from `session_id`).
     run_id: String,
     /// Where Nucleus's own files go (`SpawnOptions::state_root`, else the
-    /// working directory): the `memory/logs/<agent>/` run-log and the
-    /// daily-session record.
+    /// working directory): the `memory/logs/<agent>/` run-log.
     workspace_root: PathBuf,
-    /// Daily-session continuity (ADR-029): set by
-    /// `SessionProfile::daily_session`; the first successful `ask` records
-    /// this session as the day's session for the key. Recording only after a
-    /// reply means a session that never produced one is not what the next
-    /// spawn resumes.
-    daily: Option<DailySessionRecord>,
     /// What the most recent typed submit of this session observed (how the
     /// harness recorded the prompt, typing stalls). `None` before the first.
     last_submit: Option<SubmitOutcome>,
@@ -272,15 +265,6 @@ impl Run {
 
 fn unsupported(runner: RunnerId, op: Operation) -> anyhow::Error {
     anyhow::Error::new(RunnerError::Unsupported { runner, op })
-}
-
-/// What `Session::ask` persists on its first success when the spawn opted
-/// into daily-session continuity.
-#[derive(Clone)]
-pub(crate) struct DailySessionRecord {
-    pub key: String,
-    pub date: String,
-    pub recorded: bool,
 }
 
 /// Options for starting a session.
@@ -348,7 +332,7 @@ pub struct SpawnOptions {
     /// calling (ADR-033: a chat session's task scope, a worker's role).
     pub env: Vec<(String, String)>,
     /// Where Nucleus keeps its own files for this session (the run-log under
-    /// `memory/logs/`, the ADR-029 daily-session record). `None` = the
+    /// `memory/logs/`). `None` = the
     /// working directory. A session that runs in another repository (the
     /// issue pipeline's worktrees, ADR-036) sets it to the Nucleus workspace
     /// root, so nothing of Nucleus is written into that repository.
@@ -498,7 +482,6 @@ impl Session {
             agent_label: if matches!(opts.runner, RunnerId::ClaudeCode) { opts.agent_label.clone() } else { None },
             run_id,
             workspace_root: opts.state_root.clone().unwrap_or_else(|| opts.workspace_root.clone()),
-            daily: None,
             last_submit: None,
         })
     }
@@ -513,13 +496,11 @@ impl Session {
             let mark = run.submit(message, opts.quiescent_window).await?;
             run.wait_turn_end(&mark, opts.turn_wait()).await?;
             let reply = run.read_result().await?;
-            self.record_daily_session().await;
             return Ok(reply);
         }
         check_prompt_size(message)?;
         let reply = self.ask_once(message, &opts).await?;
         let Some(kind) = classify_infra_reply(&reply) else {
-            self.record_daily_session().await;
             return Ok(reply);
         };
         // Fix what can be fixed, re-ask once, and never return the banner.
@@ -579,30 +560,8 @@ impl Session {
                 again.describe()
             ),
             None => {
-                self.record_daily_session().await;
-                Ok(retry)
+                    Ok(retry)
             }
-        }
-    }
-
-    /// Opt this session into daily-session continuity (ADR-029). Only
-    /// `SessionProfile` calls it; the record itself happens on the first
-    /// successful `ask`.
-    pub(crate) fn set_daily_session(&mut self, key: String, date: String) {
-        self.daily = Some(DailySessionRecord { key, date, recorded: false });
-    }
-
-    /// Persist this session as the day's session for its key, once.
-    /// Best-effort: a failed write costs one extra transcript, never the turn.
-    async fn record_daily_session(&mut self) {
-        let Some(d) = self.daily.as_mut() else { return };
-        if d.recorded {
-            return;
-        }
-        let session_id = self.run.agent_ref().session_id().to_string();
-        match crate::chore_state::set_daily_session(&self.workspace_root, &d.key, &d.date, &session_id).await {
-            Ok(()) => d.recorded = true,
-            Err(e) => tracing::warn!(key = %d.key, err = %e, "daily-session record failed"),
         }
     }
 

@@ -19,11 +19,8 @@
 //! words). A leading PARA number of a top folder (`0-` to `9-`) is not a
 //! word of the folder (`0-Inbox` is `inbox`).
 //!
-//! The WhatsApp brain dump has the same rules in
-//! `messaging/whatsapp/src/vault_list_note.ts`; both run the test table
-//! `core/testdata/list_note_vectors.json`. Change both together.
+//! The tests run the table `core/testdata/list_note_vectors.json`.
 
-use std::path::Path;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 /// The words of `text`: lower case, accents removed, split at every
@@ -79,82 +76,6 @@ pub fn is_list_note_of(folder_name: &str, file_name: &str) -> bool {
     !folder.is_empty() && folder.iter().all(|w| note.contains(w))
 }
 
-/// The name of a new list note of the folder `folder_name`: the folder name
-/// without a leading PARA number, hyphens as spaces, then ` index.md`
-/// (`Side-Work` → `Side Work index.md`).
-pub fn list_note_name(folder_name: &str) -> String {
-    let words = without_para_number(folder_name).replace('-', " ");
-    let words = words.trim();
-    if words.is_empty() {
-        "index.md".to_string()
-    } else {
-        format!("{words} index.md")
-    }
-}
-
-/// The name of the folder `dir` (its last component).
-fn dir_name(dir: &Path) -> &str {
-    dir.file_name().and_then(|n| n.to_str()).unwrap_or("")
-}
-
-/// The list notes directly in `dir`, by name, without `except`.
-pub fn list_notes_in(dir: &Path, except: Option<&str>) -> Vec<String> {
-    let folder = dir_name(dir);
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut found: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| Some(name.as_str()) != except && is_list_note_of(folder, name))
-        .collect();
-    found.sort();
-    found
-}
-
-/// The file name a writer uses when it is asked to write `leaf` into the
-/// folder `dir`. `moving` names a file of `dir` that is being renamed to
-/// `leaf`; it does not count as an existing file of the folder.
-///
-/// - A file of the folder with this exact name receives the text (the
-///   writer named it).
-/// - Any other name that is not a list-note name of this folder is used as
-///   it is.
-/// - A list-note name: the folder's one list note under any of its names,
-///   so a folder never gets a second one (a list note named in another
-///   letter case counts as named). None: `<folder words> index.md` for
-///   `README.md` / `index.md`, the name itself otherwise. More than one:
-///   `Err` with the reason; nothing may be written.
-pub fn leaf_for(dir: &Path, leaf: &str, moving: Option<&str>) -> Result<String, String> {
-    if Some(leaf) != moving && dir.join(leaf).is_file() && listed(dir, leaf) {
-        return Ok(leaf.to_string());
-    }
-    let folder = dir_name(dir);
-    if !is_list_note_of(folder, leaf) {
-        return Ok(leaf.to_string());
-    }
-    let found = list_notes_in(dir, moving);
-    if let Some(same) = found.iter().find(|n| n.to_lowercase() == leaf.to_lowercase()) {
-        return Ok(same.clone());
-    }
-    match found.as_slice() {
-        [] if is_old_name(leaf) => Ok(list_note_name(folder)),
-        [] => Ok(leaf.to_string()),
-        [one] => Ok(one.clone()),
-        many => Err(format!(
-            "the folder {folder} has more than one list note ({}); nothing was written. Keep one of them",
-            many.join(", ")
-        )),
-    }
-}
-
-/// True when the folder listing holds `leaf` with exactly this name (a
-/// case-insensitive file system also answers `is_file` for another case).
-fn listed(dir: &Path, leaf: &str) -> bool {
-    std::fs::read_dir(dir)
-        .map(|entries| entries.flatten().any(|e| e.file_name().to_str() == Some(leaf)))
-        .unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,35 +90,11 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_table_of_list_note_names() {
+    fn the_table_of_list_note_names() {
         let v = vectors();
         for case in v["is_list_note_of"].as_array().unwrap() {
             let (folder, file) = (s(&case["folder"]), s(&case["file"]));
             assert_eq!(is_list_note_of(folder, file), case["expected"].as_bool().unwrap(), "{folder:?} {file:?}");
-        }
-        for case in v["list_note_name"].as_array().unwrap() {
-            let folder = s(&case["folder"]);
-            let name = list_note_name(folder);
-            assert_eq!(name, s(&case["expected"]), "{folder:?}");
-            assert!(is_list_note_of(folder, &name), "a new name is a list note of its folder: {name:?}");
-        }
-    }
-
-    #[test]
-    fn the_shared_table_of_writer_targets() {
-        for case in vectors()["leaf_for"].as_array().unwrap() {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path().join(s(&case["folder"]));
-            std::fs::create_dir(&dir).unwrap();
-            for file in case["files"].as_array().unwrap() {
-                std::fs::write(dir.join(s(file)), "x").unwrap();
-            }
-            let got = leaf_for(&dir, s(&case["leaf"]), case["moving"].as_str());
-            if case["refused"].as_bool() == Some(true) {
-                assert!(got.as_ref().is_err_and(|e| e.contains("more than one list note")), "{case}: {got:?}");
-            } else {
-                assert_eq!(got.as_deref(), Ok(s(&case["expected"])), "{case}");
-            }
         }
     }
 }

@@ -1,5 +1,8 @@
 # ADR-005a — Brain-dump review-before-apply (WhatsApp, in-band)
 
+2026-12-20 (ADR-052, fifteenth round): withdrawn. The brain-dump pipeline
+was removed, and this review step with it.
+
 **Status:** Accepted (2026-05-17) — Implemented (2026-05-17)
 **Addendum to:** [[ADR-005]] — second brain / PARA vault
 

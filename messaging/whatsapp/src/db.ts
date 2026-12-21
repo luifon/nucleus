@@ -1,7 +1,6 @@
 // Uses node:sqlite (Node 22.5+, stable in Node 24). No native build needed.
 import { DatabaseSync } from "node:sqlite";
 import { openCheckedDb } from "./legacy_state.js";
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -71,23 +70,6 @@ export class ChatSessionStore {
         updated_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS pending_classifications (
-        id TEXT PRIMARY KEY,
-        chat_id TEXT NOT NULL,
-        captured_at TEXT NOT NULL,
-        capture_text TEXT NOT NULL,
-        body TEXT NOT NULL,
-        filename TEXT NOT NULL,
-        options_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        resolved_at TEXT,
-        resolved_bucket TEXT,
-        resolved_path TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_pending_chat_status
-        ON pending_classifications(chat_id, status, captured_at DESC);
-
       -- Cross-process WhatsApp send queue. The reminders binary (and
       -- anyone else needing to send to WhatsApp from outside Alfred's
       -- process) inserts here; Alfred drains every 5s. Target is
@@ -144,27 +126,6 @@ export class ChatSessionStore {
         sent_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_sent_messages_sent_at ON sent_messages(sent_at);
-
-      -- ADR-005a: brain-dump review-before-apply. Each capture produces
-      -- a plan that's held here until the operator approves (or rejects,
-      -- or times out). One pending plan per chat at a time; new captures
-      -- auto-expire prior ones.
-      CREATE TABLE IF NOT EXISTS pending_plans (
-        id            TEXT PRIMARY KEY,
-        chat_id       TEXT NOT NULL,
-        captured_at   TEXT NOT NULL,
-        capture_text  TEXT NOT NULL,
-        input_kind    TEXT NOT NULL,
-        ops_json      TEXT NOT NULL,
-        summary       TEXT NOT NULL,
-        confidence    REAL NOT NULL,
-        status        TEXT NOT NULL,
-        resolved_at   TEXT,
-        resolution    TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_pending_plans_chat_status_time
-        ON pending_plans(chat_id, status, captured_at DESC);
 
       -- ADR-033: context messages other processes want typed into one of
       -- this bot's chat sessions (task results, session-send --to
@@ -339,23 +300,9 @@ export class ChatSessionStore {
     ]);
     addColumnsIfMissing(this.db, "seen_messages", [
       // received: the bot started handling the message; handled: its
-      // durable hand-off (chat_inbound row, job, capture) completed. Rows
+      // durable hand-off (chat_inbound row, job) completed. Rows
       // from before the column existed were handled.
       ["status", "status TEXT NOT NULL DEFAULT 'handled'"],
-    ]);
-    addColumnsIfMissing(this.db, "pending_plans", [
-      // ADR-033 inbound idempotency. The WhatsApp message a plan was
-      // planned from, and the message that resolved it (with the action),
-      // so a message handled again after a crash finds its own plan
-      // instead of planning or applying a second time.
-      ["source_msg_id", "source_msg_id TEXT"],
-      ["resolved_by_msg", "resolved_by_msg TEXT"],
-      ["resolved_action", "resolved_action TEXT"],
-      // Apply progress: the accepted op ids, each finished op's result
-      // (op id → AppliedOp), and the final outcome sent to the chat.
-      ["apply_ids_json", "apply_ids_json TEXT"],
-      ["apply_progress_json", "apply_progress_json TEXT"],
-      ["outcome_json", "outcome_json TEXT"],
     ]);
     addColumnsIfMissing(this.db, "chat_turns", [
       // The operator message an autonomous turn answers (a background
@@ -375,10 +322,6 @@ export class ChatSessionStore {
         ON chat_inbound(chat_id, wa_msg_id) WHERE wa_msg_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_chat_inbound_wa_id
         ON chat_inbound(wa_msg_id) WHERE wa_msg_id IS NOT NULL;
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_plans_source_msg
-        ON pending_plans(chat_id, source_msg_id) WHERE source_msg_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_pending_plans_resolved_by
-        ON pending_plans(chat_id, resolved_by_msg) WHERE resolved_by_msg IS NOT NULL;
     `);
   }
 
@@ -494,125 +437,6 @@ export class ChatSessionStore {
   }
 }
 
-export interface ClassificationOption {
-  /** Display label shown to user, e.g. "4-Areas/Nucleus". Also serves as
-   *  the bucket path. */
-  label: string;
-  bucket: string;
-}
-
-export interface PendingClassification {
-  id: string;
-  chatId: string;
-  capturedAt: string;
-  captureText: string;
-  body: string;
-  filename: string;
-  options: ClassificationOption[];
-}
-
-/** Storage for brain-dump captures whose classification confidence was too
- *  low to file blindly. The bot sends a "where does this go?" question to
- *  the user, who replies with a number; we look up the most recent pending
- *  in that chat and resolve it.
- *
- *  Opens its own connection to the same SQLite file as ChatSessionStore
- *  (memory/whatsapp.db). WAL mode handles concurrent connections fine.
- *  The pending_classifications schema is created by ChatSessionStore's
- *  constructor — make sure you instantiate ChatSessionStore first. */
-export class PendingStore {
-  private db: DatabaseSync;
-
-  constructor(dbPath: string) {
-    this.db = openCheckedDb(dbPath);
-  }
-
-  insert(input: {
-    chatId: string;
-    captureText: string;
-    body: string;
-    filename: string;
-    options: ClassificationOption[];
-  }): string {
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO pending_classifications
-         (id, chat_id, captured_at, capture_text, body, filename, options_json, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
-      )
-      .run(
-        id,
-        input.chatId,
-        now,
-        input.captureText,
-        input.body,
-        input.filename,
-        JSON.stringify(input.options),
-      );
-    return id;
-  }
-
-  /** Look up the most recently created `pending` row for this chat, if any. */
-  mostRecentPending(chatId: string): PendingClassification | null {
-    const row = this.db
-      .prepare(
-        `SELECT id, chat_id, captured_at, capture_text, body, filename, options_json
-         FROM pending_classifications
-         WHERE chat_id = ? AND status = 'pending'
-         ORDER BY captured_at DESC LIMIT 1`,
-      )
-      .get(chatId) as
-      | {
-          id: string;
-          chat_id: string;
-          captured_at: string;
-          capture_text: string;
-          body: string;
-          filename: string;
-          options_json: string;
-        }
-      | undefined;
-    if (!row) return null;
-    return {
-      id: row.id,
-      chatId: row.chat_id,
-      capturedAt: row.captured_at,
-      captureText: row.capture_text,
-      body: row.body,
-      filename: row.filename,
-      options: JSON.parse(row.options_json),
-    };
-  }
-
-  markResolved(id: string, bucket: string, filedPath: string): void {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE pending_classifications
-         SET status = 'resolved', resolved_at = ?, resolved_bucket = ?, resolved_path = ?
-         WHERE id = ?`,
-      )
-      .run(now, bucket, filedPath, id);
-  }
-
-  /** Sweep `pending` rows older than `maxAgeMs` to status 'expired'. Returns
-   *  the count expired. The expired rows still hold the body so a future
-   *  manual recovery is possible. */
-  expireOlderThan(maxAgeMs: number): number {
-    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE pending_classifications
-         SET status = 'expired'
-         WHERE status = 'pending' AND captured_at < ?`,
-      )
-      .run(cutoff);
-    return Number(res.changes ?? 0);
-  }
-}
-
 export type OutboundKind = "text" | "image" | "document";
 
 export interface OutboundRow {
@@ -645,7 +469,7 @@ export const IN_FLIGHT_GRACE_MS = 120_000;
  *  inserts rows here. The bot's main process drains every 1s, resolves
  *  `target` to a JID via the allowlist, and sends via Baileys.
  *
- *  `target` is either a group name ("Alfred", "Brain Dump") OR a raw
+ *  `target` is either a group name ("Alfred") OR a raw
  *  JID. The drainer accepts both — but only if the resolved JID
  *  is on the allowlist (no sending to arbitrary chats).
  *
@@ -979,261 +803,4 @@ export class OutboundQueueStore {
       .all() as Array<{ media_path: string }>;
     return rows.map((r) => r.media_path);
   }
-}
-
-// ============================================================
-// PendingPlansStore — ADR-005a brain-dump review-before-apply
-// ============================================================
-
-export type PlanStatus =
-  | "pending"
-  /** Accepted ops are being filed (resumable: see applyProgress). */
-  | "applying"
-  | "applied"
-  | "partial"
-  | "rejected"
-  | "expired";
-
-export interface PendingPlanRow {
-  id: string;
-  chatId: string;
-  capturedAt: string;
-  captureText: string;
-  inputKind: "text" | "voice";
-  opsJson: string;
-  summary: string;
-  confidence: number;
-  status: PlanStatus;
-  /** WhatsApp message the plan was planned from (null: none recorded). */
-  sourceMsgId: string | null;
-  /** WhatsApp message that resolved or is applying the plan. */
-  resolvedByMsg: string | null;
-  /** What that message did: apply | reject | supersede. */
-  resolvedAction: PlanAction | null;
-  /** Op ids accepted for filing, once applying started. */
-  applyIds: number[] | null;
-  /** Result of every op already filed, by op id (0 = the fallback op). */
-  applyProgress: Record<string, unknown>;
-  /** The outcome of a finished apply (JSON), for re-sending its reply. */
-  outcomeJson: string | null;
-}
-
-/** What an operator message did to a plan. */
-export type PlanAction = "apply" | "reject" | "supersede";
-
-/** Storage for brain-dump plans that are pending operator review. The
- *  WhatsApp handler inserts on plan computation, looks up on operator
- *  reply, and marks resolved (applied/partial/rejected/expired) when
- *  the lifecycle ends. Schema is created by ChatSessionStore's CREATE
- *  block — instantiate that first. */
-export class PendingPlansStore {
-  private db: DatabaseSync;
-
-  constructor(dbPath: string) {
-    this.db = openCheckedDb(dbPath);
-  }
-
-  insert(input: {
-    chatId: string;
-    captureText: string;
-    inputKind: "text" | "voice";
-    opsJson: string;
-    summary: string;
-    confidence: number;
-    /** The WhatsApp message planned from. A second insert for the same
-     *  message returns the first plan's id. */
-    sourceMsgId?: string | null;
-  }): string {
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `INSERT OR IGNORE INTO pending_plans
-         (id, chat_id, captured_at, capture_text, input_kind,
-          ops_json, summary, confidence, status, source_msg_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-      )
-      .run(
-        id,
-        input.chatId,
-        now,
-        input.captureText,
-        input.inputKind,
-        input.opsJson,
-        input.summary,
-        input.confidence,
-        input.sourceMsgId ?? null,
-      );
-    if (Number(res.changes) === 0 && input.sourceMsgId) {
-      return this.bySourceMsg(input.chatId, input.sourceMsgId)!.id;
-    }
-    return id;
-  }
-
-  /** The plan planned from WhatsApp message `msgId` of `chatId`. */
-  bySourceMsg(chatId: string, msgId: string): PendingPlanRow | null {
-    const row = this.db
-      .prepare(`SELECT * FROM pending_plans WHERE chat_id = ? AND source_msg_id = ?`)
-      .get(chatId, msgId);
-    return row ? rowToPlan(row) : null;
-  }
-
-  /** Plans that WhatsApp message `msgId` of `chatId` resolved or is
-   *  applying, oldest first. */
-  resolvedByMsg(chatId: string, msgId: string): PendingPlanRow[] {
-    return (
-      this.db
-        .prepare(
-          `SELECT * FROM pending_plans WHERE chat_id = ? AND resolved_by_msg = ?
-            ORDER BY captured_at`,
-        )
-        .all(chatId, msgId) as any[]
-    ).map(rowToPlan);
-  }
-
-  /** Start filing a plan: status applying, the accepted ids and the
-   *  message that accepted them recorded before the first op is filed. */
-  beginApply(id: string, ids: number[], byMsgId: string | null): void {
-    this.db
-      .prepare(
-        `UPDATE pending_plans
-            SET status = 'applying', apply_ids_json = ?, apply_progress_json = '{}',
-                resolved_by_msg = ?, resolved_action = 'apply'
-          WHERE id = ?`,
-      )
-      .run(JSON.stringify(ids), byMsgId, id);
-  }
-
-  /** Record the result of one filed op (op id; 0 = the fallback op). */
-  recordApplied(id: string, opId: number, result: unknown): void {
-    const row = this.get(id);
-    if (!row) return;
-    const progress = { ...row.applyProgress, [String(opId)]: result };
-    this.db
-      .prepare(`UPDATE pending_plans SET apply_progress_json = ? WHERE id = ?`)
-      .run(JSON.stringify(progress), id);
-  }
-
-  get(id: string): PendingPlanRow | null {
-    const row = this.db
-      .prepare(`SELECT * FROM pending_plans WHERE id = ?`)
-      .get(id) as any;
-    if (!row) return null;
-    return rowToPlan(row);
-  }
-
-  /** Most recent pending plan for this chat, if any. */
-  mostRecentPending(chatId: string): PendingPlanRow | null {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM pending_plans
-         WHERE chat_id = ? AND status = 'pending'
-         ORDER BY captured_at DESC LIMIT 1`,
-      )
-      .get(chatId) as any;
-    if (!row) return null;
-    return rowToPlan(row);
-  }
-
-  /** Replace the persisted ops for a pending plan. Used when the operator
-   *  course-corrects an op during review (a `modify` interpretation): the
-   *  patched ops are what we actually apply, so persist them for audit. */
-  updateOps(id: string, opsJson: string): void {
-    this.db
-      .prepare(`UPDATE pending_plans SET ops_json = ? WHERE id = ?`)
-      .run(opsJson, id);
-  }
-
-  /** Set terminal status with resolution note. `by`: the WhatsApp
-   *  message that resolved the plan and what it did; `outcomeJson`: the
-   *  outcome of a finished apply. */
-  resolve(
-    id: string,
-    status: PlanStatus,
-    resolution: string,
-    by?: { msgId: string | null; action: PlanAction } | null,
-    outcomeJson?: string | null,
-  ): void {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE pending_plans
-            SET status = ?, resolved_at = ?, resolution = ?,
-                resolved_by_msg = COALESCE(?, resolved_by_msg),
-                resolved_action = COALESCE(?, resolved_action),
-                outcome_json = COALESCE(?, outcome_json)
-          WHERE id = ?`,
-      )
-      .run(status, now, resolution, by?.msgId ?? null, by?.msgId ? by.action : null, outcomeJson ?? null, id);
-  }
-
-  /** Expire all `pending` rows for this chat. Used on new-capture arrival
-   *  so a stale plan from the prior thought doesn't linger. Returns
-   *  the ids that were expired so the caller can notify. */
-  expirePendingForChat(chatId: string, reason: string, byMsgId: string | null = null): string[] {
-    const now = new Date().toISOString();
-    const rows = this.db
-      .prepare(
-        `SELECT id FROM pending_plans
-         WHERE chat_id = ? AND status = 'pending'`,
-      )
-      .all(chatId) as Array<{ id: string }>;
-    if (rows.length === 0) return [];
-    this.db
-      .prepare(
-        `UPDATE pending_plans
-            SET status = 'expired', resolved_at = ?, resolution = ?,
-                resolved_by_msg = ?, resolved_action = CASE WHEN ? IS NULL THEN NULL ELSE 'supersede' END
-          WHERE chat_id = ? AND status = 'pending'`,
-      )
-      .run(now, reason, byMsgId, byMsgId, chatId);
-    return rows.map((r) => r.id);
-  }
-
-  /** Sweep all `pending` rows older than `maxAgeMs` to `expired`. Returns
-   *  the rows that were expired (so caller can notify per-chat). */
-  sweepExpired(maxAgeMs: number): PendingPlanRow[] {
-    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM pending_plans
-         WHERE status = 'pending' AND captured_at < ?`,
-      )
-      .all(cutoff) as any[];
-    if (rows.length === 0) return [];
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE pending_plans
-            SET status = 'expired', resolved_at = ?, resolution = 'idle timeout'
-          WHERE status = 'pending' AND captured_at < ?`,
-      )
-      .run(now, cutoff);
-    return rows.map(rowToPlan);
-  }
-}
-
-function rowToPlan(row: any): PendingPlanRow {
-  return {
-    id: row.id,
-    chatId: row.chat_id,
-    capturedAt: row.captured_at,
-    captureText: row.capture_text,
-    inputKind: row.input_kind === "voice" ? "voice" : "text",
-    opsJson: row.ops_json,
-    summary: row.summary,
-    confidence: row.confidence,
-    status: row.status as PlanStatus,
-    sourceMsgId: row.source_msg_id ?? null,
-    resolvedByMsg: row.resolved_by_msg ?? null,
-    resolvedAction: (row.resolved_action ?? null) as PlanAction | null,
-    applyIds: row.apply_ids_json ? (JSON.parse(row.apply_ids_json) as number[]) : null,
-    applyProgress: row.apply_progress_json ? JSON.parse(row.apply_progress_json) : {},
-    outcomeJson: row.outcome_json ?? null,
-  };
-}
-
-/** Short display id: first 4 hex chars of the UUID. */
-export function shortPlanId(id: string): string {
-  return id.replace(/-/g, "").slice(0, 4);
 }

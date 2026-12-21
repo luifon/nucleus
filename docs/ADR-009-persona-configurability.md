@@ -1,5 +1,8 @@
 # ADR-009 — Persona configurability
 
+2026-12-20 (ADR-052, fifteenth round): the brain-dump persona context
+(`NUCLEUS_PERSONA_WHATSAPP_BRAINDUMP`) was removed.
+
 **Status:** Accepted (2026-05-18) — Implemented (2026-05-19)
 
 ## Context

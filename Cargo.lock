@@ -729,21 +729,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "distiller"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "nucleus-core",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1629,7 +1614,6 @@ dependencies = [
  "clap",
  "delete-guard",
  "deploy",
- "distiller",
  "dotenvy",
  "nucleus-core",
  "nucleus-dashboard",

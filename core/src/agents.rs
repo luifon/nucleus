@@ -32,8 +32,7 @@ pub enum AgentClass {
     Conversational,
     /// launchd-cron domain job that drives Claude for a specific task.
     Scheduled,
-    /// Reads other agents' output to improve the system (distiller;
-    /// skill-gap learner).
+    /// Scheduled upkeep of the stored data (vault check, backup).
     Maintenance,
     /// Host process / scheduler with no operator persona of its own.
     Infra,
@@ -221,14 +220,12 @@ persona_venue = "whatsapp"
 capabilities = ["rotates"]
 
 [[agent]]
-name = "distiller"
+name = "vault-check"
 class = "maintenance"
 launch = "launchd-cron"
-launchd_label = "dev.nucleus.distiller"
-tmux_session = "nucleus-distiller"
-schedule = "0 4 * * *"
-log_path = "memory/distiller.log"
-diary_key = "distiller"
+launchd_label = "dev.nucleus.vault-check"
+log_path = "memory/vault-check.log"
+diary_key = "vault-check"
 
 [[agent]]
 name = "skill-gap-learner"
@@ -253,7 +250,7 @@ enabled = false
         // enabled=false agents are excluded from .enabled()
         let enabled: Vec<_> = reg.enabled().map(|a| a.name.as_str()).collect();
         assert!(enabled.contains(&"whatsapp"));
-        assert!(enabled.contains(&"distiller"));
+        assert!(enabled.contains(&"vault-check"));
         assert!(!enabled.contains(&"skill-gap-learner"));
     }
 
@@ -282,7 +279,7 @@ launch = "in-process"
         let p = write_tmp(
             r#"
 [[agent]]
-name = "distiller"
+name = "vault-check"
 class = "scheduled"
 launch = "launchd-cron"
 "#,

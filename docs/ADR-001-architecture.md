@@ -1,5 +1,7 @@
 # ADR-001 — Architecture & Workspace Layout
 
+2026-12-20 (ADR-052, fifteenth round): the `distiller` crate was removed.
+
 **Status:** Accepted (2026-05-12)
 
 > **Roster has evolved — see `agents.toml`.** The crate/service table below

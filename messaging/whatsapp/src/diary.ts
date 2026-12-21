@@ -2,8 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 /** ROUTINE marks lifecycle bookkeeping (boot, reconnect, rotation): kept for
- *  triage, skipped by the distiller, and a day holding only routine entries
- *  is deleted at the next prune. Mirrors core `diary::Tag::Routine`. */
+ *  triage. Mirrors core `diary::Tag::Routine`. */
 export type DiaryTag = "FACT" | "FEEDBACK" | "OBSERVATION" | "NOTABLE" | "ROUTINE";
 
 const AGENT = "whatsapp";
@@ -23,8 +22,8 @@ function nowHHMM(): string {
 }
 
 /** Replace personal identifiers with placeholders before a line is written.
- *  Mirrors core's `diary::redact`: diaries feed every autonomous writer, so a
- *  JID or phone number here is one hop from T2 memory, the vault or a skill.
+ *  Mirrors core's `diary::redact`: sessions read the diaries, so a
+ *  JID or phone number here could be copied into T2 memory, the vault or a skill.
  *  Covered: WhatsApp JIDs (`<digits>[:n]@s.whatsapp.net` / `@lid` / group
  *  `@g.us`), emails, bare 10–13 digit phone numbers, home directories. */
 export function redact(text: string): string {

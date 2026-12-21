@@ -1,5 +1,8 @@
 # ADR-020 — Architecture hardening pass
 
+2026-12-20 (ADR-052, fifteenth round): `SessionProfile::one_shot_utility`
+was removed; the distiller was its only caller.
+
 **Status:** Accepted (2026-06-11) — Implemented (2026-06-11) — Amended
 2026-12-08 (ADR-052, seventh round): the Rust `SessionPool` (item 3) and
 `session_profile::interactive_pool` were removed with the dashboard chat,

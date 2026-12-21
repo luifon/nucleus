@@ -7,6 +7,8 @@ done on the branch that contains this ADR. Decision 3 is a plan
 for later rounds.
 2026-12-09: the ninth round (the dashboard's operator unlock and the
 diary page) is added and done on the branch that contains it.
+2026-12-20: the fifteenth round (the brain dump and the distiller) is added
+and done on the branch that contains it.
 
 ## Context
 
@@ -1060,7 +1062,110 @@ removed nothing calls it, so it went with the merge. The profiles, their
 `spawn` and `transcript_ends_with_clean_reply_async` (`Session::ended_clean`
 uses it) stay.
 
+## Fifteenth round (2026-12-20)
+
+On 2026-12-20 the operator decided that the brain-dump pipeline of the
+WhatsApp bot and the distiller are no longer used: sessions of the external
+agent platform write captures and notes now. Both are removed, with every
+part that only they used. Each part was checked with a search of the tree
+and with the compiler before its removal.
+
+**Removed: the brain dump.**
+
+- `braindump.ts` and `braindump_flow.ts` with their tests: the planning and
+  reply sessions, the review of a plan, the filing of its operations and
+  the expiry of old plans. The tmux session `nucleus-whatsapp-braindump` is
+  no longer started, nor closed at the bot's start.
+- The brain-dump group role: its routing, its place in the target policy
+  and its image and document archive. The bot ignores messages in that
+  group and refuses to send to it, as long as the group is in no other
+  list. A group that was in both kinds of list is an ordinary group now:
+  the bot answers there and may send to it. The install steps begin with a
+  check for this.
+- `ack.ts`, `npm run ack` and the `ack` action of `caller_guard.ts`.
+- `PendingPlansStore`, `PendingStore` (which nothing called any more), and
+  the creation of their tables `pending_plans` and
+  `pending_classifications`.
+- `vault_list_note.ts` with its test.
+- The brain-dump texts in `texts.ts`; the `.env` keys
+  `WHATSAPP_BRAINDUMP_GROUP_NAMES`, `WHATSAPP_BRAINDUMP_CHAT_IDS` and
+  `NUCLEUS_PERSONA_WHATSAPP_BRAINDUMP`; the brain-dump persona row of
+  `nucleus instance check`. No warning names the keys.
+
+**Removed: the distiller.**
+
+- The `chores/distiller` crate, `nucleus distiller`, its job in
+  `tools/jobs.toml` with the launchd and systemd templates, and its
+  `agents.toml` entry.
+- `core::memory` (`promote`, `merge`, `forget` and the `MEMORY.md` index
+  update): only the distiller called it.
+- The daily-session continuity of ADR-029:
+  `SessionProfile::daily_session`, the session's record of it and the
+  `daily_session` functions of `core::chore_state`. The migration that
+  creates the `daily_sessions` table stays, because applied migrations are
+  not edited; no code uses the table.
+- `SessionProfile::one_shot_utility`, `add_dirs` and `max_wait`.
+- In `core::diary`: `without_routine`, `has_substance` and
+  `prune_routine_only_days`. `[diary] retain_days` and the Rust
+  `DiaryConfig`; a file that still has the key loads with one line,
+  `warning: ignoring the removed retain_days of [diary] in nucleus.toml`.
+- The rules for writing a list note in `core::vault::list_note`
+  (`list_note_name`, `list_notes_in`, `leaf_for`).
+- The DURABLE section of the daily compaction's summary turn, its parser
+  `splitRotationReply`, its vectors and the `memory_flush` diary entry. The
+  section existed for the distiller to move into Tier 2.
+
+**Kept on purpose.**
+
+- The diary writers (the WhatsApp bot, `backup`, `vault-check`) and
+  `[diary] root`: the `bot-triage` skill reads the WhatsApp diary.
+- The daily compaction, its summary turn and the summary's diary entry.
+- The Tier 2 folder and `NUCLEUS_TIER2_DIR`: Claude Code loads the folder
+  into every session, and `nucleus secrets` scans it.
+- `core::vault::list_note::is_list_note_of` and `is_old_name`: the vault
+  check, the Home page and the Needs-me notes use them.
+- The watermarks of `core::chore_state`: `backup` and `vault-check` use
+  them.
+- `extractJsonBlock`, moved to `doc_jobs.ts`: the document jobs use it.
+- `transcribe.ts`: voice messages in the DM and the group use it.
+- The source names `whatsapp-braindump`, `alfred-braindump`,
+  `chat-braindump` and `distiller-contemplation` in `[vault_check]
+  source_vocabulary`: existing notes carry them, and without them the
+  weekly check would report those notes.
+- The warning for a leftover `[distiller]` section.
+
+**What the operator loses.**
+
+- A message to the brain-dump group is not filed. When the group is also in
+  an ordinary list, the bot answers it as a conversation.
+- Nothing deletes diary files any more. The distiller deleted files older
+  than seven days and days with only routine entries. The files under
+  `memory/diaries/` now grow by about 1 MB a month and stay until someone
+  deletes them.
+- Nothing in Nucleus moves an observation from the diaries to Tier 2 or to
+  the vault. A session that learns a lasting fact writes it itself
+  (CLAUDE.md Rule 9).
+
+**Files an install leaves.** `memory/distiller.log`,
+`memory/diaries/distiller/`, the `_pending.md` files in the diary folders,
+the two tables in `memory/whatsapp.db` and the distiller's rows in
+`memory/chore_state.db` stay on disk, and no step deletes them. No code
+uses them for the removed features. The backup still copies all of them
+with the rest of `memory/`, and `nucleus secrets` still scans the text in
+the two databases.
+
+The README section "Install round 15" lists the install steps. The
+WhatsApp bot needs a restart that is confirmed: `tools/restart-bots.sh`
+skips the bot with exit code 0 while the outbound queue has a pending
+message, and the old bot goes on filing captures until it is restarted.
+
 ## Consequences
+
+**At install after round 15.** The README section "Install round 15" lists
+the steps: check the ordinary group lists for the brain-dump group, remove
+the distiller job, install the binary, restart the WhatsApp bot and confirm
+that a new process runs the new code, close the two unused tmux sessions,
+check, and delete the settings nothing reads.
 
 **At install after round 14.** The README section "Install round 14"
 covers both parts in one run on each machine: the steps to stop and
@@ -1160,25 +1265,32 @@ with 4,239 lines added and 62,139 lines removed
 
 | ADR | Status line after this round |
 | --- | --- |
-| ADR-001 | Amended 2026-12-10 (round 14): slice S10 (ADR-007) is removed: the calendar half in the fourth round, the inbox sweep in round 14. |
-| ADR-004 | Amended 2026-12-09 (ninth round): the dashboard's diary page and its API were removed; the diaries, their writers and the distiller are unchanged. |
+| ADR-001 | Amended 2026-12-10 (round 14): slice S10 (ADR-007) is removed: the calendar half in the fourth round, the inbox sweep in round 14. Amended 2026-12-20 (fifteenth round): the `distiller` crate was removed. |
+| ADR-002 | Amended 2026-12-20 (fifteenth round): nothing in Nucleus writes Tier 2 any more (`core::memory` was removed); sessions write it. |
+| ADR-004 | Amended 2026-12-09 (ninth round): the dashboard's diary page and its API were removed; the diaries, their writers and the distiller are unchanged. Amended 2026-12-20 (fifteenth round): the distiller, the deletion of old diary files and `[diary] retain_days` were removed; the diaries and their writers stay. |
+| ADR-005 | Amended 2026-12-20 (fifteenth round): the brain-dump pipeline was removed; the vault layout and its rules stay. |
+| ADR-005a | Withdrawn 2026-12-20 (fifteenth round). The review step went with the brain dump. |
+| ADR-005b | Amended 2026-12-20 (fifteenth round): the brain-dump group and its persona context were removed; the DM mode is unchanged. |
 | ADR-006 | Withdrawn 2026-12-07. The reminders were removed in the fourth round. |
 | ADR-007 | Withdrawn 2026-12-10 (round 14): the inbox sweep, its job, its store registration and the `[gmail]` settings were removed; the calendar half had gone in the fourth round. `memory/gmail.db` stays on disk; only the scheduled backup still opens it, to copy it. |
 | ADR-008 | Amended 2026-12-07: skills stay; the reminder `system_prompt` extension (skill-fires) was removed in the fourth round. |
-| ADR-009 | Amended 2026-12-10 (round 14): the Gmail venue and `NUCLEUS_PERSONA_GMAIL` were removed; WhatsApp is the one venue. |
-| ADR-010 | Amended 2026-12-10 (round 14): the `gmail-metabolism` job, its agent entry and its settings were removed; the text still lists them as written. |
+| ADR-009 | Amended 2026-12-10 (round 14): the Gmail venue and `NUCLEUS_PERSONA_GMAIL` were removed; WhatsApp is the one venue. Amended 2026-12-20 (fifteenth round): the brain-dump persona context was removed. |
+| ADR-010 | Amended 2026-12-10 (round 14): the `gmail-metabolism` job, its agent entry and its settings were removed; the text still lists them as written. Amended 2026-12-20 (fifteenth round): the `distiller` job was removed; the text still lists it as written. |
 | ADR-012 | Withdrawn 2026-12-08 (seventh round). The canvas was removed with the dashboard chat. |
 | ADR-015 | Amended 2026-12-08 (seventh round): the chat page, its API, its daily compaction and its status page check and glance were removed. Amended 2026-12-08 (eighth round): the Blocked page, its sidebar entry and its badge were removed. Amended 2026-12-09 (ninth round): the operator access page and the browser unlock were removed (every read route refuses a cross-site request; no route needs an unlock), and the diary page with its API and the status page's diary glance. Amended 2026-12-09 (tenth round): the status page's empty glances route and its tile were removed. Amended 2026-12-10 (fourteenth round, second part): the status page and the usage page with their routes were removed; the dashboard serves Home, documents and the local pages. |
-| ADR-016 | Amended 2026-12-09 (tenth round): the unread `[distiller] cron` setting was removed; it loads with one warning. Amended 2026-12-10 (round 14): the `gmail-metabolism` agent was removed from the registry. Amended 2026-12-10 (fourteenth round, second part): the `/status` page, which summarized the agents, was removed. |
+| ADR-016 | Amended 2026-12-09 (tenth round): the unread `[distiller] cron` setting was removed; it loads with one warning. Amended 2026-12-10 (round 14): the `gmail-metabolism` agent was removed from the registry. Amended 2026-12-10 (fourteenth round, second part): the `/status` page, which summarized the agents, was removed. Amended 2026-12-20 (fifteenth round): the `distiller` agent was removed from the registry. |
 | ADR-017 | Withdrawn 2026-12-07. The skill learner was removed in the fourth round. |
-| ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. Amended 2026-12-10 (round 14): `SessionProfile::run_one_shot` and `OneShotOutcome` were removed; their last callers went in the round's two parts. |
+| ADR-018 | Amended 2026-12-20 (fifteenth round): the brain-dump role was removed; the DM and the group archive files as before. |
+| ADR-020 | Amended 2026-12-08 (seventh round): the Rust `SessionPool` and `interactive_pool` were removed with the dashboard chat. Amended 2026-12-10 (round 14): `SessionProfile::run_one_shot` and `OneShotOutcome` were removed; their last callers went in the round's two parts. Amended 2026-12-20 (fifteenth round): `SessionProfile::one_shot_utility` was removed; the distiller was its only caller. |
 | ADR-023 | Withdrawn 2026-12-07 (sixth round). The session index and `nucleus session-search` were removed. Amended 2026-12-10 (fourteenth round, second part): its status line no longer says the usage accounting reads `session_index.db`. |
 | ADR-024 | Withdrawn 2026-12-07. Condition watchers were removed with the reminders. |
-| ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. Amended 2026-12-08 (eighth round): the unused Rust compaction lock was removed; the bot's lock and `tools/restart-bots.sh` are unchanged. |
-| ADR-030 | Amended 2026-12-10 (round 14): `gmail-metabolism` (`messaging/gmail`) is no longer a subcommand of the binary. |
+| ADR-025 | Amended 2026-12-08 (seventh round): the dashboard chat's daily compaction was removed; the WhatsApp bot compacts as before. Amended 2026-12-08 (eighth round): the unused Rust compaction lock was removed; the bot's lock and `tools/restart-bots.sh` are unchanged. Amended 2026-12-20 (fifteenth round): the DURABLE section and its diary entry were removed; the summary turn and the compaction stay. |
+| ADR-029 | Amended 2026-12-20 (fifteenth round): the daily-session continuity and the distiller's watermarks were removed; the watermarks of `backup` and `vault-check` stay. |
+| ADR-030 | Amended 2026-12-10 (round 14): `gmail-metabolism` (`messaging/gmail`) is no longer a subcommand of the binary. Amended 2026-12-20 (fifteenth round): `distiller` is no longer a subcommand of the binary. |
 | ADR-031 | Withdrawn 2026-12-07 (sixth round). The news fetcher and page were removed. |
+| ADR-033 | Amended 2026-12-20 (fifteenth round): the brain-dump flow and `ack.ts` were removed; the turn engine and the tasks are unchanged. |
 | ADR-034 | Removed 2026-12-10 (fourteenth round, second part): `nucleus usage`, the usage page and its API, `core::usage`, `[usage]`, the distiller's refresh, the status line and the usage guard were removed; `memory/usage.db` stays on disk; only the scheduled backup still opens it, to copy it. Amended 2026-12-10 (eleventh round): the label reads of `chat.db`, `session_index.db` and `reminders.db` were removed; labels already in `usage.db` stay. |
-| ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. |
+| ADR-035 | Amended 2026-12-07: the dashboard vault page and its search were removed; the CLI search and the vault check stay. Amended 2026-12-20 (fifteenth round): the brain-dump planner and the distiller, which used the search, were removed; the search and the check are unchanged. |
 | ADR-036 | Withdrawn 2026-12-06. The work pipeline was removed in round 2. |
 | ADR-039 | Amended 2026-12-07: the off-site job reads its storage key from a systemd credential; the broker was removed in the fifth round. Amended 2026-12-08 (eighth round): off-site problems are no longer on a standing list; the alerts and `nucleus backup offsite report` stay. |
 | ADR-038 | Withdrawn 2026-12-07. Skill suggestions and the transcript sweep were removed in the fourth round. |

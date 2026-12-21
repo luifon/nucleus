@@ -170,7 +170,7 @@ test("runner: the folder trust screen fails a bot session at once with its named
 });
 
 // Review R2: the screen of an unknown start screen never reaches the error
-// (what the chat, jobs and brain-dump paths store and send), only the log.
+// (what the chat and jobs paths store and send), only the log.
 test("runner: an unknown screen fails at the timeout as not-ready, without its screen text", async () => {
   await withPane("nucleus-ts-runner-unk", "Choose the credential to use:\n  1. account-a SECRET_SENTINEL\n  2. account-b\n", async (target) => {
     const t = Date.now();

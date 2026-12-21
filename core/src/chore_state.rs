@@ -3,18 +3,15 @@
 //!
 //! Core owns `memory/chore_state.db` (ADR-020 DB-ownership). Two tables:
 //!
-//! - `daily_sessions` — one claude session per local day per key. A
-//!   high-frequency or multi-pass job (the */30 heartbeat, the distiller's
-//!   metabolism + contemplation)
-//!   resumes the day's session instead of spawning a fresh transcript every
-//!   time. Wired through [`crate::session_profile::SessionProfile::daily_session`].
+//! - `daily_sessions` — unused since the distiller was removed (ADR-052,
+//!   fifteenth round). The migration that creates it stays, because applied
+//!   migrations are never edited.
 //! - `watermarks` — the last point a job processed, so a run that failed
 //!   (or a machine that was off) is caught up by the next run instead of
 //!   being skipped. Values are opaque strings; date-keyed jobs store
 //!   `YYYY-MM-DD`.
 //!
-//! Losing this file costs one extra transcript and one wider catch-up
-//! window — it is never backed up.
+//! Losing this file costs one wider catch-up window — it is never backed up.
 //!
 //! **Per-machine watermarks** (ADR-047 review r4 L3). `chore_state.db` moves
 //! with the shared data clone (ADR-049). The watermarks of the jobs
@@ -100,61 +97,6 @@ async fn open_schema(workspace_root: &Path, schema: &crate::migrate::Schema) -> 
     let pool = crate::db::open(&workspace_root.join(schema.db)).await?;
     crate::migrate::migrate(&pool, schema).await?;
     Ok(pool)
-}
-
-/// Today's date in the local timezone, the key every daily-session lookup
-/// uses. One helper so callers and the profile agree on the boundary.
-pub fn today_local() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
-/// The claude session recorded for `key` on `date`, if any. A row for a
-/// different date is stale and reads as `None`.
-pub async fn daily_session(workspace_root: &Path, key: &str, date: &str) -> Result<Option<String>> {
-    let pool = open(workspace_root).await?;
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT session_id FROM daily_sessions WHERE key = ?1 AND session_date = ?2",
-    )
-    .bind(key)
-    .bind(date)
-    .fetch_optional(&pool)
-    .await?;
-    Ok(row.map(|(s,)| s))
-}
-
-/// Record the session `key` used on `date`. One row per key, overwritten
-/// when the date rolls — the next day's first spawn finds no match and
-/// starts fresh.
-pub async fn set_daily_session(
-    workspace_root: &Path,
-    key: &str,
-    date: &str,
-    session_id: &str,
-) -> Result<()> {
-    let pool = open(workspace_root).await?;
-    sqlx::query(
-        "INSERT INTO daily_sessions (key, session_date, session_id) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET
-             session_date = excluded.session_date,
-             session_id   = excluded.session_id",
-    )
-    .bind(key)
-    .bind(date)
-    .bind(session_id)
-    .execute(&pool)
-    .await?;
-    Ok(())
-}
-
-/// Forget the session for `key`. Used when resuming it failed to boot, so
-/// the day continues on a fresh session rather than retrying a dead one.
-pub async fn clear_daily_session(workspace_root: &Path, key: &str) -> Result<()> {
-    let pool = open(workspace_root).await?;
-    sqlx::query("DELETE FROM daily_sessions WHERE key = ?1")
-        .bind(key)
-        .execute(&pool)
-        .await?;
-    Ok(())
 }
 
 pub async fn watermark(workspace_root: &Path, key: &str) -> Result<Option<String>> {
@@ -277,7 +219,7 @@ mod tests {
         std::fs::create_dir_all(root.join("memory")).unwrap();
         set_watermark(&root, "backup.scheduled", "2026-11-11T05:30:00Z").await.unwrap();
         set_watermark(&root, "vault-sync.history", "x").await.unwrap();
-        set_watermark(&root, "distiller:day", "2026-11-10").await.unwrap();
+        set_watermark(&root, "vault-check:day", "2026-11-10").await.unwrap();
         assert!(root.join(MACHINE_DB_PATH).exists());
         // What a move carries is chore_state.db: replace it with another
         // machine's copy, as an import does.
@@ -287,28 +229,7 @@ mod tests {
         assert_eq!(watermark(&root, "backup.scheduled").await.unwrap().as_deref(), Some("2026-11-11T05:30:00Z"));
         assert_eq!(watermark(&root, "vault-sync.history").await.unwrap().as_deref(), Some("x"));
         assert_eq!(watermark_read_only(&root, "backup.scheduled").await.unwrap().as_deref(), Some("2026-11-11T05:30:00Z"));
-        assert_eq!(watermark(&root, "distiller:day").await.unwrap(), None, "the control plane's keys moved with chore_state.db");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn daily_session_is_scoped_to_its_date() {
-        let root = tmp_root();
-        set_daily_session(&root, "job", "2026-09-07", "sid-1").await.unwrap();
-        assert_eq!(
-            daily_session(&root, "job", "2026-09-07").await.unwrap().as_deref(),
-            Some("sid-1")
-        );
-        assert_eq!(daily_session(&root, "job", "2026-09-08").await.unwrap(), None);
-        // A new day overwrites the single row.
-        set_daily_session(&root, "job", "2026-09-08", "sid-2").await.unwrap();
-        assert_eq!(daily_session(&root, "job", "2026-09-07").await.unwrap(), None);
-        assert_eq!(
-            daily_session(&root, "job", "2026-09-08").await.unwrap().as_deref(),
-            Some("sid-2")
-        );
-        clear_daily_session(&root, "job").await.unwrap();
-        assert_eq!(daily_session(&root, "job", "2026-09-08").await.unwrap(), None);
+        assert_eq!(watermark(&root, "vault-check:day").await.unwrap(), None, "the control plane's keys moved with chore_state.db");
         let _ = std::fs::remove_dir_all(&root);
     }
 

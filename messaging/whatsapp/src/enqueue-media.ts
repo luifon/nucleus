@@ -80,7 +80,7 @@ async function main(): Promise<void> {
   refuseUnlessAllowed("enqueue-media", flags.has("doc") ? "document" : "send", config.dbPath);
 
   {
-    // Schema owner first (ack.ts convention), then the queue writer.
+    // Schema owner first, then the queue writer.
     new ChatSessionStore(config.dbPath);
     const queue = new OutboundQueueStore(config.dbPath);
 

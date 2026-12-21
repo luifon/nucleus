@@ -107,7 +107,7 @@ function loadDotEnv(workspaceRoot: string): void {
     const key = trimmed.slice(0, eq).trim();
     let value = trimmed.slice(eq + 1).trim();
     // Strip surrounding "double" or 'single' quotes — needed for values
-    // with spaces (e.g., WHATSAPP_BRAINDUMP_GROUP_NAMES="Brain Dump"),
+    // with spaces (e.g., WHATSAPP_ALLOWED_GROUP_NAMES="My Group"),
     // which bash also requires quoted to source the file. Without this,
     // the value would arrive in TS as the literal string with quotes.
     if (value.length >= 2) {
@@ -158,10 +158,6 @@ export interface Config {
   allowedChatIds: string[];
   /** Conversational allowlist by group name. */
   allowedGroupNames: string[];
-  /** Brain-dump capture allowlist: JID → role "braindump". */
-  brainDumpChatIds: string[];
-  /** Brain-dump capture allowlist by group name. */
-  brainDumpGroupNames: string[];
   /** DM allowlist (ADR-005b): normalized digit-only user parts of JIDs
    *  the bot accepts DMs from. Empty = DM listening disabled. Accepts any
    *  shape in the env var (full `@s.whatsapp.net` JID, full `@lid` JID,
@@ -191,10 +187,6 @@ export interface Config {
   /** Persona markdown body for DMs (ADR-005b: `dm` context). Resolved via
    *  NUCLEUS_PERSONA_WHATSAPP_DM, falling back to NUCLEUS_PERSONA_WHATSAPP. */
   appendSystemPromptDm: string;
-  /** Persona markdown body for brain-dump spawns (ADR-005b: `braindump`
-   *  context). Resolved via NUCLEUS_PERSONA_WHATSAPP_BRAINDUMP, falling
-   *  back to NUCLEUS_PERSONA_WHATSAPP. */
-  appendSystemPromptBraindump: string;
   /** Persona display name for the reply-signature footer. ADR-005b
    *  resolves persona *bodies* per context but keeps a single venue-level
    *  display name — the footer label is uniform across contexts. */
@@ -246,7 +238,6 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
   const personaDefault = resolvePersona(workspaceRoot, userName, "whatsapp");
   const personaGroup = resolvePersona(workspaceRoot, userName, "whatsapp", "group");
   const personaDm = resolvePersona(workspaceRoot, userName, "whatsapp", "dm");
-  const personaBraindump = resolvePersona(workspaceRoot, userName, "whatsapp", "braindump");
 
   const rawVault = (obsidian.vault_path ?? "~/Documents/Obsidian") as string;
   const vaultPath = rawVault.startsWith("~/")
@@ -261,8 +252,6 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     disallowedTools: claude.disallowed_tools ?? [],
     allowedChatIds: splitCsv(process.env.WHATSAPP_ALLOWED_CHAT_IDS),
     allowedGroupNames: splitCsv(process.env.WHATSAPP_ALLOWED_GROUP_NAMES),
-    brainDumpChatIds: splitCsv(process.env.WHATSAPP_BRAINDUMP_CHAT_IDS),
-    brainDumpGroupNames: splitCsv(process.env.WHATSAPP_BRAINDUMP_GROUP_NAMES),
     allowedDmSenders: new Set(
       splitCsv(process.env.WHATSAPP_ALLOWED_DM_JIDS)
         .map(normalizeSenderId)
@@ -282,7 +271,6 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     discoverMode: discover,
     appendSystemPromptGroup: personaGroup.body,
     appendSystemPromptDm: personaDm.body,
-    appendSystemPromptBraindump: personaBraindump.body,
     personaDisplayName: personaDefault.displayName,
     vaultPath,
     diaryRoot: path.resolve(workspaceRoot, diary.root ?? "memory/diaries"),

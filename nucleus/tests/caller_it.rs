@@ -144,7 +144,7 @@ async fn nucleus_sessions_are_recognized_from_the_process_tree() {
     assert!(out.contains("no tasks"), "{out}");
 
     // Any other Nucleus session is not the operator.
-    let agent = [("NUCLEUS_SESSION", "agent"), ("NUCLEUS_AGENT", "distiller")];
+    let agent = [("NUCLEUS_SESSION", "agent"), ("NUCLEUS_AGENT", "vault-check")];
     let (rc, out) = under_fake_claude(&node, &ws, &agent, &list);
     assert_ne!(rc, 0, "{out}");
     assert!(out.contains("cannot use background tasks"), "{out}");

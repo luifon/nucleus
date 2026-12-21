@@ -1,5 +1,8 @@
 # ADR-016 — Agent registry + consolidation
 
+2026-12-20 (ADR-052, fifteenth round): the `distiller` agent was removed
+from the registry.
+
 **Status:** Accepted (2026-05-23) — Implemented (2026-05-24)
 
 **Drives change in:**

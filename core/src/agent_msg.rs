@@ -619,8 +619,8 @@ tmux_session = "nucleus-whatsapp"
         assert!(format!("{err:#}").contains("not a registered agent"), "{err:#}");
         // A Nucleus session sends as its own agent (from the process tree);
         // a different --from is refused, including the operator's "main".
-        let distiller = session(Role::Session { kind: "agent".into() }, Some("distiller"));
-        let err = send_as(opts(ws.path(), TO_WHATSAPP_DM, "main", 0), &distiller).await.unwrap_err();
+        let agent = session(Role::Session { kind: "agent".into() }, Some("vault-check"));
+        let err = send_as(opts(ws.path(), TO_WHATSAPP_DM, "main", 0), &agent).await.unwrap_err();
         assert!(format!("{err:#}").contains("does not match"), "{err:#}");
         // A Nucleus session without an agent label cannot be attributed.
         let unlabeled = session(Role::Session { kind: "agent".into() }, None);
@@ -659,15 +659,15 @@ tmux_session = "nucleus-whatsapp"
     #[tokio::test]
     async fn whatsapp_dm_route_queues_the_sender_and_body() {
         let ws = workspace();
-        let distiller = session(Role::Session { kind: "agent".into() }, Some("distiller"));
-        let report = send_as(opts(ws.path(), TO_WHATSAPP_DM, "", 0), &distiller).await.unwrap();
+        let agent = session(Role::Session { kind: "agent".into() }, Some("vault-check"));
+        let report = send_as(opts(ws.path(), TO_WHATSAPP_DM, "", 0), &agent).await.unwrap();
         assert!(report.target.starts_with("whatsapp-dm (inbox #"));
-        assert!(report.header.starts_with("[agent-msg from:distiller at:"));
+        assert!(report.header.starts_with("[agent-msg from:vault-check at:"));
         let wa = crate::whatsapp_queue::open(ws.path()).await.unwrap();
         let (payload, sender): (String, String) =
             sqlx::query_as("SELECT payload, sender FROM session_inbox").fetch_one(&wa).await.unwrap();
         assert_eq!(payload, "context brief", "the bot builds the envelope");
-        assert_eq!(sender, "distiller");
+        assert_eq!(sender, "vault-check");
     }
 
     #[tokio::test]
@@ -700,7 +700,6 @@ tmux_session = "nucleus-whatsapp"
         let reg = Registry::load_from(&toml).unwrap();
         assert!(validate_target(&reg, "nucleus-whatsapp").is_ok());
         assert!(validate_target(&reg, "nucleus-whatsapp-dm:1").is_ok());
-        assert!(validate_target(&reg, "nucleus-whatsapp-braindump").is_ok());
         assert!(validate_target(&reg, "nucleus-whatsappdm").is_err());
         assert!(validate_target(&reg, "some-random-session").is_err());
         let _ = std::fs::remove_dir_all(&dir);

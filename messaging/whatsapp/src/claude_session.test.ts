@@ -18,7 +18,6 @@ import {
   envPrefix,
   draftStuck,
   waitForDraftGone,
-  splitRotationReply,
   addDirsWithPrivateSkills,
   sanitizeForTyping,
   typeChunks,
@@ -149,16 +148,16 @@ test("waitForTuiReady times out on an unknown stuck prompt", async () => {
   }
 });
 
-// --- end-of-turn gating (awaitTurnComplete) — braindump narration-leak regression ---
+// --- end-of-turn gating (awaitTurnComplete) — narration-leak regression ---
 
 // A transcript where the model emits a pre-tool narration line (stop_reason
 // "tool_use"), then a tool result, then the real JSON reply (stop_reason
-// "end_turn"). This is the shape that returned "Ack posted. Reading the two
-// reference braindumps…" as a braindump plan on 2026-05-28.
+// "end_turn"). This is the shape that returned the narration line as the reply
+// on 2026-05-28.
 const NARRATION_THEN_JSON = [
   JSON.stringify({
     type: "assistant",
-    message: { stop_reason: "tool_use", content: [{ type: "text", text: "Ack posted. Reading the two reference braindumps to mirror their structure." }] },
+    message: { stop_reason: "tool_use", content: [{ type: "text", text: "Reading the two reference notes to mirror their structure." }] },
   }),
   JSON.stringify({
     type: "assistant",
@@ -177,7 +176,7 @@ test("extractLastAssistantText (default) returns the last assistant text — inc
   const buffer = NARRATION_THEN_JSON.split("\n").slice(0, 2).join("\n");
   assert.equal(
     extractLastAssistantText(buffer),
-    "Ack posted. Reading the two reference braindumps to mirror their structure.",
+    "Reading the two reference notes to mirror their structure.",
   );
 });
 
@@ -266,27 +265,6 @@ test("waitForDraftGone detects a stuck draft, then a cleared live row", async ()
     assert.equal(gone, true, "cleared live row must report gone");
   } finally {
     await tmuxKill(session);
-  }
-});
-
-// The rotation-reply split (ADR-025), from the vector file in
-// core/testdata — add cases there.
-const ROTATION_VECTORS = JSON.parse(
-  readFileSync(
-    path.join(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "../../../core/testdata/rotation_reply_vectors.json",
-    ),
-    "utf8",
-  ),
-);
-
-test("splitRotationReply matches the shared rotation-reply vectors", () => {
-  assert.ok(ROTATION_VECTORS.split_rotation_reply.length > 0);
-  for (const c of ROTATION_VECTORS.split_rotation_reply) {
-    const { summary, durable } = splitRotationReply(c.reply);
-    assert.equal(summary, c.expect_summary, `summary vector: ${c.name}`);
-    assert.equal(durable, c.expect_durable, `durable vector: ${c.name}`);
   }
 });
 

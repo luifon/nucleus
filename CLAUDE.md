@@ -189,9 +189,9 @@ extension buckets (see ADR-005). 8 top-level folders, renumbered
 | 6 | `6-Slipbox` | Atomic evergreen ideas (Zettelkasten, flat, no sub-folders) |
 | 7 | `7-Archives` | Inactive items from any of the above |
 
-The brain-dump pipeline writes via a multi-op plan — each capture can
-emit multiple `create` / `append` / `move` ops. When you (or a bot)
-write into the vault, follow these rules:
+Sessions write captures and notes into the vault directly; Nucleus has no
+brain-dump pipeline and no distiller any more (ADR-052, fifteenth round).
+When you write into the vault, follow these rules:
 
 1. **Decompose by major theme.** A long capture should produce multiple
    files (one per major theme), not one big markdown. Sub-headings
@@ -218,15 +218,13 @@ write into the vault, follow these rules:
    `3-Projects/`, `4-Areas/`, or `5-Resources/` may be created ONLY when
    the capture itself explicitly directs it ("create a folder for X",
    "this is a project for Y", "Y is one of my projects, put it there").
-   Speculative creation by the bot is forbidden — when in doubt,
-   `0-Inbox/` (or `6-Slipbox/` for atomic ideas). The op carries a
-   `createsSubfolder: true` flag that the validator gates on; lying
-   about the flag means your op gets rejected. `6-Slipbox` is flat —
-   never create sub-folders there.
+   Speculative creation is forbidden — when in doubt, `0-Inbox/` (or
+   `6-Slipbox/` for atomic ideas). `6-Slipbox` is flat — never create
+   sub-folders there.
 
 4. **Prefer APPEND over CREATE** when an existing file already covers a
    theme. Look at existing notes' titles + frontmatter; if a captured
-   fragment overlaps, append to that file (the bot adds a dated
+   fragment overlaps, append to that file (under a dated
    separator) instead of creating a new duplicate. For `2-Daily-Notes`,
    if today's note already exists, ALWAYS append with a `## HH:MM`
    sub-heading rather than creating a new file.
@@ -235,9 +233,9 @@ write into the vault, follow these rules:
    (ADR-035; skill `vault-search`). It covers titles, headings, tags,
    frontmatter and text, and never returns credential notes.
 
-5. **META-CORRECTIONS use `move` ops.** When a capture is correcting a
+5. **Corrections move the file.** When a capture is correcting a
    prior misfile ("that note from earlier should be in Projects/X"),
-   use a `move` op to actually relocate the prior file. Don't create a
+   move the prior file. Don't create a
    new note describing what should happen — the correction does the work.
 
 6. **Link siblings.** Read the immediate sibling notes in the destination
@@ -250,14 +248,14 @@ write into the vault, follow these rules:
    ```yaml
    ---
    created: 2026-05-14
-   source: distiller-contemplation   # or alfred-braindump, obsidian-chat, etc.
+   source: claude-code   # a value of [vault_check] source_vocabulary
    tags: [optional, free-form]
    ---
    ```
    Append fragments don't need their own frontmatter (the target file
    already has one).
 
-8. **Multi-file plans get a list note.** When you create multiple files
+8. **New sub-folders get a list note.** When you create multiple files
    in a NEW sub-folder, also create a list note in that folder linking
    the siblings.
 
@@ -272,17 +270,17 @@ write into the vault, follow these rules:
    list note when it is `README.md` or `index.md`, or when its last word
    is `index` and every word of the folder's name is in it (letter case,
    accents and hyphens ignored); `Stock index.md` in `Needs-me` is an
-   ordinary note (`core::vault::list_note`,
-   `messaging/whatsapp/src/vault_list_note.ts`). A folder has one list
-   note: append to it. When a folder has more than one, the brain dump
-   and the distiller write to none of them and say so, and the Needs-me
-   job files none of them and records a problem.
+   ordinary note (`core::vault::list_note`). A folder has one list
+   note: append to it. When a folder has more than one, write to
+   none of them and say so; the Needs-me job files none of them and
+   records a problem.
 
-T2-vs-T3 promote rule: if the candidate is a short, recurring,
-behaviorally-binding fact ("user prefers terse replies"), promote to T2
+T2-versus-T3 rule, for any session that saves a fact: a short, recurring,
+behaviorally-binding fact ("user prefers terse replies") goes to T2
 (`$NUCLEUS_TIER2_DIR/`). If it's longer-form, narrative, or
 project/area-tied ("design notes for the news-fetcher rescore pipeline"),
-write to T3. Both can happen for the same candidate.
+write to T3. Both can apply to the same fact. No Nucleus job moves facts
+to T2 or T3 later; what the session does not write is not saved.
 
 ## Rule 10 — Reminders
 
@@ -394,7 +392,7 @@ JSON-parsed numbers.
   Do not work around these checks (detaching, editing the CLIs, writing the
   databases directly); ADR-033 records that they are not isolation.
 - Every path that puts a message on WhatsApp (the outbound queue drain,
-  `send.ts`, `ack.ts`, `enqueue-media.ts`) accepts only the operator's DM and
+  `send.ts`, `enqueue-media.ts`) accepts only the operator's DM and
   the configured groups, whoever the caller is
   (`messaging/whatsapp/src/target_policy.ts`). A new sending path uses the
   same policy.

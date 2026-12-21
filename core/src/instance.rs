@@ -173,7 +173,6 @@ const PERSONAS: &[(&str, &str, Option<&str>)] = &[
     ("WhatsApp persona", "whatsapp", None),
     ("WhatsApp group persona", "whatsapp", Some("group")),
     ("WhatsApp DM persona", "whatsapp", Some("dm")),
-    ("WhatsApp brain-dump persona", "whatsapp", Some("braindump")),
 ];
 
 fn add_persona_rows(

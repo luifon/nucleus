@@ -32,7 +32,7 @@
 // - Once a day (`compactAll`, ADR-025) every chat session active in the
 //   last 24 h with at least COMPACT_MIN_TURNS turns since its last
 //   compaction is compacted in place: the summary turn writes the diary
-//   entries, then `/compact` is typed into the same session. The session id
+//   entry, then `/compact` is typed into the same session. The session id
 //   does not change and no new session is spawned.
 //
 // Messages are found again in the transcript by a marker line typed with
@@ -56,7 +56,6 @@ import {
   classifyInfraReply,
   paneAwaitingChoice,
   sanitizeForTyping,
-  splitRotationReply,
   SUMMARY_PROMPT,
   transcriptPathFor,
   withDatePreamble,
@@ -1297,7 +1296,7 @@ class ChatActor {
    *  has fewer than COMPACT_MIN_TURNS turns since its last compaction.
    *  Otherwise: wait until no turn runs and nothing is queued (bounded),
    *  resume the stored session if it is closed (never a fresh one), run the
-   *  summary turn and write its diary entries, type `/compact` and wait for
+   *  summary turn and write its diary entry, type `/compact` and wait for
    *  its compact_boundary record, then follow the transcript from its end so
    *  none of these records become turns. The session id does not change. A
    *  session that was closed before is closed again unless a message is
@@ -1353,11 +1352,7 @@ class ChatActor {
         quiescentMs: 5_000,
         awaitTurnComplete: true,
       });
-      const { summary, durable } = splitRotationReply(reply);
-      diaryAppend(`daily_compact ${this.chatId}`, `Summary before the daily compaction:\n\n${summary.trim()}`);
-      if (durable !== null) {
-        diaryAppend(`memory_flush ${this.chatId}`, `Durable observations flushed before the compaction:\n\n${durable}`);
-      }
+      diaryAppend(`daily_compact ${this.chatId}`, `Summary before the daily compaction:\n\n${reply.trim()}`);
       await this.runCompact(s, step(COMPACTION_STEPS.compactMs, "/compact"), poll);
       this.e.log.info({ chatId: this.chatId, sessionId: s.sessionId.slice(0, 8), turns, resumed: !wasOpen }, "chat: session compacted in place");
       return "compacted";

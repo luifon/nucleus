@@ -74,7 +74,7 @@ extends to per-context overrides:
 ```
 NUCLEUS_PERSONA_WHATSAPP=assistant         # venue default
 NUCLEUS_PERSONA_WHATSAPP_DM=robot          # optional override for DMs
-NUCLEUS_PERSONA_WHATSAPP_BRAINDUMP=...     # optional override for brain-dump group
+NUCLEUS_PERSONA_WHATSAPP_GROUP=...         # optional override for groups
 ```
 
 Resolution order: more-specific key first, then venue default, then

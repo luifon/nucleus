@@ -3,7 +3,7 @@
 //! There used to be nine executables. macOS ties a privacy grant to the exact
 //! code hash of the binary it was given to, so each `cargo build --release`
 //! invalidated every grant and the next unattended run re-prompted — on
-//! 2026-09-09 that left the distiller blocked on a dialog for five hours while
+//! 2026-09-09 that left a nightly job blocked on a dialog for five hours while
 //! the operator slept. One binary, signed with a stable identity
 //! (`tools/build.sh`), means one grant that survives rebuilds.
 //!
@@ -22,7 +22,6 @@ nucleus — Nucleus services and operator tools
 Usage: nucleus <command> [args...]
 
 Services (run by launchd):
-  distiller             daily diary distillation pass
   vault-check           weekly structural check of the Obsidian vault
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
   dashboard             web dashboard + API
@@ -123,13 +122,8 @@ async fn run_main() -> Result<()> {
     }
 
     match name.as_str() {
-        // Services that take no arguments. Without this guard a typo or a
-        // `--help` silently STARTS them: `nucleus distiller --help` ran a full
-        // distillation pass, because the crate ignores argv.
-        "distiller" => {
-            no_args(&name, &sub, "run one daily diary distillation pass")?;
-            distiller::run(sub).await
-        }
+        // A service that takes no arguments. Without this guard a typo or a
+        // `--help` silently STARTS it, because the crate ignores argv.
         "dashboard" => {
             no_args(&name, &sub, "serve the web dashboard and its API")?;
             nucleus_dashboard::run(sub).await

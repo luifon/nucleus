@@ -181,12 +181,12 @@ seed_installed
 stub_check
 add_job nucleus-dashboard "" 1
 add_job vault-check 60
-add_job distiller "" 1 /elsewhere/checkout
+add_job backup "" 1 /elsewhere/checkout
 run_script "$BUILD"
 assert_eq "$RC" 0
 assert_contains "$(log_of launchctl)" "kickstart -k gui/$(id -u)/dev.nucleus.nucleus-dashboard"
 assert_not_contains "$(log_of launchctl)" "kickstart -k gui/$(id -u)/dev.nucleus.vault-check"
-assert_not_contains "$(log_of launchctl)" "dev.nucleus.distiller"
+assert_not_contains "$(log_of launchctl)" "dev.nucleus.backup"
 assert_contains "$OUT" "restarted dev.nucleus.nucleus-dashboard"
 assert_matches "$(log_of check)" "^check.sh --since [0-9]+ --repair --start --jobs (vault-check,nucleus-dashboard|nucleus-dashboard,vault-check)$"
 

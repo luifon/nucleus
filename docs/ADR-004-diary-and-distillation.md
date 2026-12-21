@@ -1,5 +1,10 @@
 # ADR-004 — Diary tier and distillation pipeline
 
+2026-12-20 (ADR-052, fifteenth round): the distiller was removed, and with
+it the promotion to Tier 2 and the vault, the deletion of old diary files
+and `[diary] retain_days`. The diaries and their writers stay; no code
+deletes a diary file.
+
 **Status:** Accepted (2026-05-12) — partially superseded by [[ADR-016]] (2026-05-24)
 
 2026-12-09 (ADR-052, ninth round): the dashboard's diary page (`/diary`),

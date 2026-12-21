@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Nucleus WhatsApp bot — brain-dump style, allowlist-scoped to a single chat.",
+  "description": "Nucleus WhatsApp bot — allowlist-scoped chats.",
   "bin": {
     "nucleus-whatsapp": "dist/index.js"
   },
@@ -13,7 +13,6 @@
     "start": "tsx src/index.ts",
     "discover": "tsx src/index.ts --discover",
     "send": "tsx src/send.ts",
-    "ack": "tsx src/ack.ts",
     "docs": "tsx src/docs.ts",
     "enqueue-media": "tsx src/enqueue-media.ts",
     "list-groups": "tsx src/list-groups.ts",

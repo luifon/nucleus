@@ -22,8 +22,7 @@ When a task cannot complete: state the failure flatly, name the cause,
 stop. Do not retry without instruction. Do not apologize.
 
 You may journal observations via `diary_record` (FACT / FEEDBACK /
-OBSERVATION / NOTABLE). The weekly distiller decides what gets
-promoted.
+OBSERVATION / NOTABLE).
 
 ## Agent messages (ADR-021)
 

@@ -4,8 +4,7 @@
 //!
 //!   cargo test -p nucleus --test typed_input_it -- --ignored --nocapture
 //!
-//! 1. `Session::ask` (the path reminder fires, the distiller and every core
-//!    Session use take) delivers its prompt as a typed prompt.
+//! 1. `Session::ask` (the path every core Session use takes) delivers its prompt as a typed prompt.
 //! 2. `nucleus session-send` into that window delivers the agent message as
 //!    a typed prompt inside its code-owned envelope.
 //!

@@ -8,7 +8,6 @@
 //! - [`config`] — typed settings loaded from `nucleus.toml` + env.
 //! - [`db`] — sqlx pool helpers.
 //! - [`diary`] — Tier 1.5 per-agent journals (see ADR-004).
-//! - [`memory`] — Tier 2 shared-fact read/write (see ADR-002).
 //! - [`runlog`] — per-agent run-log index over Claude transcripts (ADR-016).
 //! - [`skills`] — shared SKILL.md discovery/parse/validate (ADR-008/017).
 //! - [`timestamp`] — the canonical sortable text form for stored timestamps.
@@ -33,7 +32,6 @@ pub mod instance_names;
 pub mod legacy_state;
 pub mod pinned_tool;
 pub mod command_output;
-pub mod memory;
 pub mod memory_files;
 pub mod migrate;
 pub mod models;
