@@ -75,6 +75,13 @@ code accepts both layouts. The vault must be moved before this version runs
   credential note by its exact path. Those paths change with the move, so
   the command must run after the move and before Syncthing starts again;
   otherwise Syncthing sends the moved credential notes to the other machine.
+  The command now keeps every line it does not own, also inside its block;
+  before, it replaced the whole block and lost rules that a person or an
+  earlier version had put there.
+- **File names of offline notes.** A note that Nucleus writes leaves the
+  words of the exclusion floor out of its file name. A title such as "Reset
+  password" gave a name that Syncthing does not copy, so the note was never
+  filed. A note that a person names so is still not copied.
 - **Vault check.** The stale-inbox finding is removed, with its setting
   `inbox_max_age_days` (an install that still has it gets one warning line),
   its count in the report and its column in `memory/vault_check.db`

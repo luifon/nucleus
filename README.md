@@ -568,13 +568,54 @@ and writes only the new folders, and the older version only the old ones, so
 the move of the vault and the install belong together. The steps run once, in
 this order, from the workspace root of the machine they name.
 
-1. **Stop what writes into the vault or copies it**, on every machine: the
-   filing job of the offline notes (on the machine that has it:
-   `systemctl --user stop needs-me-file-notes.path needs-me-file-notes.timer`),
-   the vault check, the WhatsApp bot and Syncthing. Close Obsidian. The
-   dashboard may keep running. Between steps 2 and 4 a task that is added
-   while the homelab is not reachable is refused, because the older version
-   finds no `0-Inbox`.
+1. **Stop what reads, writes or copies the vault**, on every machine, in this
+   order. Close Obsidian too.
+   - **The Nucleus jobs, the dashboard included.** The older dashboard does
+     not know `4-Areas/Accounts`: after the move it would show the titles and
+     paths of the notes there. The 04:00 job `bot-restart` starts the bot
+     again when it is stopped, so it is stopped too. On macOS:
+
+     ```sh
+     for job in bot-restart nucleus-dashboard whatsapp vault-check backup; do
+       launchctl bootout "gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.$job"
+     done
+     ```
+
+     A login or a restart of the Mac loads the jobs again: run the loop again
+     then. Do not use `launchctl disable` (`tools/launchd/README.md`). On
+     Linux, `systemctl --user disable --now` for each installed
+     `nucleus-*.timer`, `nucleus-dashboard.service` and
+     `nucleus-whatsapp.service`.
+   - **The filing job of the offline notes**, on the machine that has it.
+     Stop what starts it, then wait for a run that has begun; do not stop the
+     service itself:
+
+     ```sh
+     systemctl --user stop needs-me-file-notes.path needs-me-file-notes.timer
+     until systemctl --user show needs-me-file-notes.service -p ActiveState --value | grep -qxE 'inactive|failed'; do sleep 5; done
+     ```
+
+     The folder `notes-taken/` next to the list's database must be empty.
+   - **Compare the offline notes of both machines** while Syncthing still
+     runs. Run this in the vault folder `0-Inbox/Needs-me` on each machine
+     (`sha256sum` on Linux); the two outputs must be equal:
+
+     ```sh
+     find . -type f ! -name .DS_Store -exec shasum -a 256 {} + | LC_ALL=C sort -k2
+     ```
+
+     A note that the job has taken but that is still on the other machine
+     would be moved and filed a second time. A note that is only on the Mac
+     would not reach the list until Syncthing runs again, and never when its
+     name holds a word that Syncthing leaves out (see step 9).
+   - **Syncthing.** With Homebrew: `brew services stop syncthing`; it also
+     removes the login entry, so launchd does not start it again.
+     `pgrep -x syncthing` must print nothing. On Linux:
+     `systemctl --user stop syncthing.service`. Then compare the notes once
+     more. Keep a copy of each machine's `.stignore` outside the vault.
+
+   Until step 4 a task that is added while the homelab is not reachable is
+   refused, because the older version finds no `0-Inbox`.
 2. **Move the vault** on one machine:
    - `0-Inbox/Needs-me/` becomes `2-Daily-Notes/_needs-me/`, with its list
      note and `filed/`. Move `filed/` too: Nucleus looks there for a note
@@ -600,8 +641,9 @@ this order, from the workspace root of the machine they name.
    note or folder moved. The keys of `NUCLEUS_HOME_PROJECT_REPOS` stay the
    project folder names.
 4. **Install the new code** on every machine that runs Nucleus:
-   `./tools/build.sh`. It copies `memory/vault_check.db` before it migrates it
-   and restarts the dashboard. The web app does not change.
+   `./tools/build.sh --no-job-check`. It copies `memory/vault_check.db` before
+   it migrates it. It does not start the stopped jobs, and the job check would
+   fail because they are stopped; step 8 runs it. The web app does not change.
 5. **Write the sync exclusions again**, on the machine where the vault was
    moved, before Syncthing starts:
 
@@ -613,26 +655,38 @@ this order, from the workspace root of the machine they name.
    The second command must print a line. The block in `.stignore` names
    credential notes by their exact path, and the move changed those paths.
    With the old block Syncthing sends the moved notes to the other machine.
-   Lines outside the block are not changed: correct by hand each one that
-   names a moved file. The accounts area is not synced after this step.
+   A line that the command did not write is kept, also inside the block:
+   correct by hand each one that names a moved file. The accounts area is not
+   synced after this step. Check the `.stignore` of the other machine for the
+   same pattern.
 6. **Change the filing job**, on the machine that files the offline notes:
    - `needs-me.toml` next to the `needs-me` program: `notes_dir` is
      `<vault>/2-Daily-Notes/_needs-me`;
    - `~/.config/systemd/user/needs-me-file-notes.path`: `PathChanged=` is the
      same folder; then run `systemctl --user daemon-reload`;
-   - copy `needs-me/agent-skill/needs-me/SKILL.md` again to where its agents
-     read it.
+   - when its agents read a copy of `needs-me/agent-skill/needs-me/SKILL.md`,
+     change the folder name in that copy.
 
    The `needs-me` program itself needs no new build.
-7. **Start Syncthing** and wait until both machines show the vault as up to
-   date. The folder of step 6 must exist there before the next step.
-8. **Start the rest**: the filing job
-   (`systemctl --user start needs-me-file-notes.path needs-me-file-notes.timer`),
-   the vault check and the WhatsApp bot. The bot's code does not change; its
-   sessions read CLAUDE.md when they start, so a bot that was not stopped in
-   step 1 is restarted with `./tools/restart-bots.sh`. Claude Code sessions
-   that were open before the install still have the old Rule 9: start them
-   again.
+7. **Start Syncthing** (`brew services start syncthing`,
+   `systemctl --user start syncthing.service`) and wait until both machines
+   show the vault as up to date. The folder of step 6 must exist there before
+   the next step.
+8. **Start the rest**, on each machine only after its step 4: the filing job
+   (`systemctl --user start needs-me-file-notes.path needs-me-file-notes.timer`)
+   and the Nucleus jobs of step 1. On macOS:
+
+   ```sh
+   for job in nucleus-dashboard whatsapp vault-check backup bot-restart; do
+     label="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.$job"
+     launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/"$label".plist
+   done
+   ./tools/launchd/check.sh
+   ```
+
+   On Linux, `systemctl --user enable --now` for the same units, then
+   `./tools/systemd/check.sh`. Claude Code sessions that were open before the
+   install still have the old Rule 9: start them again.
 9. **Check.**
 
    ```sh
@@ -646,14 +700,19 @@ this order, from the workspace root of the machine they name.
    first run rebuilds the index. The third does not return the account note.
    The Home page shows the active projects. A note written by hand into
    `2-Daily-Notes/_needs-me/` is on the list within half an hour and its copy
-   is in `filed/<YYYY-MM>/`.
+   is in `filed/<YYYY-MM>/`. This is not so for a note whose file name holds a
+   word of the exclusion floor (for example `password`, `senha`, `secret`):
+   Syncthing does not copy it, so give such a note another name. Notes that
+   Nucleus writes leave those words out of the file name.
 
-To go back, stop the same jobs, put the vault back to the state before step 2,
-undo steps 3 and 6, and put the copy of `memory/vault_check.db` from
+To go back, do step 1 again, put the vault back to the state before step 2 and
+undo steps 3 and 6. Put the saved copy of `.stignore` back on each machine
+before Syncthing starts: the older version has no rule for the accounts, and
+its `vault-sync stignore` removes rules that were written by hand inside the
+block, so do not run it. Put the copy of `memory/vault_check.db` from
 `memory/backups/pre-install-<date>/` back (the older version refuses the
-migrated file). Check out the commit named in `PREVIOUS_COMMIT` in that folder
-and run `./tools/build.sh`. Then run `nucleus vault-sync stignore` before
-Syncthing starts.
+migrated file), check out the commit named in `PREVIOUS_COMMIT` in that folder
+and run `./tools/build.sh --no-job-check`. Then do steps 7 and 8.
 
 ## Remove features retired by ADR-052
 

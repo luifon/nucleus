@@ -324,7 +324,10 @@ task as plain text: a `# title` line, `- Category:`, `- Do on:`,
 `- Source key:` when set, and the description as given. Its
 file name is words of the title followed by ` (op <operation id>).md`, the
 id of the add the command sent, at most 200 bytes (a Linux file name has at
-most 255). The note is created only under that name and never replaces a
+most 255). Words of the title that match the exclusion floor of ADR-035
+(`password`, `secret`, …) are left out of the name, because Syncthing does
+not copy a file with such a name; the text keeps the whole title (2026-12-21).
+The note is created only under that name and never replaces a
 file, so the same add written twice (a repeat inside the command, or the
 dashboard's request sent again while offline) is one note. When a note of
 that operation id exists, in the folder or filed, under the same name it is
