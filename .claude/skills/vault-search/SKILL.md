@@ -57,7 +57,7 @@ Text output, one block per note, best match first:
 
 ```
  1. Alpha/index.md — Alpha  created 2026-01-02
-    3-Projects/Alpha/index.md
+    3-Projects/Products/Alpha/index.md
     … hub for the [rocket] engine project …
 ```
 
