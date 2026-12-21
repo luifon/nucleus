@@ -61,7 +61,9 @@ which scans for **four** things: `.env` values (substring), the commit-guard
 denylist (through the same scanner), generic PII heuristics (emails / JIDs /
 phones / home paths), and operator-personal-skill names
 (`.nucleus/.claude/skills/` plus `~/.claude/skills/`, minus the repo-wired
-`.claude/skills/`). For a diff it scans the added lines and the new path of
+`.claude/skills/`; a machine-wide skill whose name is an ordinary word that
+tracked files use is exempted by a line in `~/.config/commit-guard/skill-allow`,
+outside every repo). For a diff it scans the added lines and the new path of
 every file. It also rejects any staged path under `.nucleus/`; a pre-push
 hook repeats that path check. Add an env var or a denylist line → all call
 sites cover it without code changes.

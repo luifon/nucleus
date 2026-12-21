@@ -108,6 +108,18 @@ fi
 # same name. obsidian is the name of the vault's application, used throughout
 # the code and documents; the machine-wide skill for the vault has that name.
 SKILL_ALLOW="test-skill handoff orchestration synced computer-use needs-me obsidian"
+# More allowed names come from a file outside every repository, one name per
+# line (`#` starts a comment), so that this public file does not list the
+# operator's machine-wide skills. It is for a skill whose name is an ordinary
+# word, or a public command's name, that tracked files use.
+SKILL_ALLOW_FILE="${NUCLEUS_GUARD_SKILL_ALLOW_FILE:-${HOME:-}/.config/commit-guard/skill-allow}"
+if [ -r "$SKILL_ALLOW_FILE" ]; then
+  while IFS= read -r allow_line || [ -n "$allow_line" ]; do
+    allow_line="${allow_line%%#*}"
+    allow_line="$(printf '%s' "$allow_line" | tr -d '[:space:]')"
+    [ -n "$allow_line" ] && SKILL_ALLOW="$SKILL_ALLOW $allow_line"
+  done < "$SKILL_ALLOW_FILE"
+fi
 if [ "$NO_GIT" = 1 ]; then
   MAIN_CHECKOUT="${NUCLEUS_GUARD_MAIN_CHECKOUT:-}"
 else
