@@ -105,8 +105,8 @@ impl SessionProfile {
     /// `--add-dir`, no `--allowed-tools`, and `dontAsk` in place of the
     /// configured permission mode, so a tool call that got through anyway
     /// is refused instead of approved. [`SpawnOptions::no_tools`] makes
-    /// the argv ignore `add_dirs` and `allowed_tools`, so the chainable
-    /// setters cannot widen it. 120s ceiling.
+    /// the argv ignore `add_dirs` and `allowed_tools`, so setting
+    /// them cannot widen it. 120s ceiling.
     pub fn one_shot_no_tools(ctx: &ProfileContext) -> Self {
         let mut spawn = base_spawn(ctx);
         spawn.permission_mode = Some(PermissionMode::DontAsk);
@@ -134,16 +134,6 @@ impl SessionProfile {
 
     pub fn window_name(mut self, n: impl Into<String>) -> Self {
         self.spawn.window_name = Some(n.into());
-        self
-    }
-
-    pub fn add_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
-        self.spawn.add_dirs = dirs;
-        self
-    }
-
-    pub fn max_wait(mut self, d: Duration) -> Self {
-        self.ask.max_wait = d;
         self
     }
 
@@ -282,11 +272,10 @@ mod tests {
         std::fs::create_dir_all(crate::skills::private_dir(ws.path())).unwrap();
         let (_, claude) = ctx_fixture();
         let ctx = ProfileContext { workspace_root: ws.path(), claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
-        let (spawn, ask) = SessionProfile::one_shot_no_tools(&ctx)
-            .add_dirs(vec![ws.path().join("extra")])
-            .into_parts();
+        let (spawn, ask) = SessionProfile::one_shot_no_tools(&ctx).into_parts();
         assert!(ask.await_turn_complete);
         let mut spawn = spawn;
+        spawn.add_dirs = vec![ws.path().join("extra")];
         spawn.allowed_tools = vec!["Bash".into(), "mcp__x__y".into()];
         let args = crate::claude_session::build_claude_args("sid", false, &spawn, None);
         let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
