@@ -326,7 +326,10 @@ Default to `.nucleus/.claude/skills/` for anything that names a real tool,
 contact, URL, or routine. Rule 1 still applies — identifiers don't go
 into committed files even via skill bodies. `~/.claude/skills/` holds only
 skills meant for every project on the machine; Nucleus tooling does not
-read or write it.
+read or write it. Since 2026-12-21 most of the operator's own skills are
+installed there from his separate skills repository, and the private tree
+keeps only the parts that must stay on this machine; change such a skill in
+its source repository, not in the installed copy.
 
 Every Nucleus-spawned session gets `--add-dir <workspace_root>/.nucleus`
 automatically (`build_claude_args` in Rust, `launchWindow` in TS).
