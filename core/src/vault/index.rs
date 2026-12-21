@@ -312,7 +312,7 @@ async fn delete_row(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// The path as words (`3-Projects/Alpha/api-notes.md` → `3 Projects Alpha
+/// The path as words (`3-Projects/Products/Alpha/api-notes.md` → `3 Projects Products Alpha
 /// api notes`), so folder names are searchable.
 fn path_words(rel: &str) -> String {
     rel.trim_end_matches(".md")
@@ -345,7 +345,7 @@ pub struct VaultSearchHit {
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchOpts<'a> {
-    /// Path prefix: a bucket (`3-Projects`) or a folder (`3-Projects/Alpha`).
+    /// Path prefix: a bucket (`3-Projects`) or a folder (`3-Projects/Products/Alpha`).
     pub bucket: Option<&'a str>,
     pub limit: i64,
 }
@@ -492,26 +492,26 @@ mod tests {
 
     /// Synthetic vault: every name and body here is invented.
     fn fixture(root: &Path) {
-        write(root, "0-Inbox/README.md", "# Inbox\nUnsorted captures.\n");
+        write(root, "5-Resources/README.md", "# Resources\nReference notes.\n");
         write(
             root,
-            "3-Projects/Alpha/index.md",
+            "3-Projects/Products/Alpha/index.md",
             "---\ncreated: 2026-01-02\nsource: manual\ntags: [rocket]\n---\n# Alpha\n\nHub for the rocket engine project. See [[engine-notes]].\n",
         );
         write(
             root,
-            "3-Projects/Beta/index.md",
+            "3-Projects/Products/Beta/index.md",
             "---\ncreated: 2026-02-03\nsource: manual\n---\n# Beta\n\nHub for the garden irrigation project.\n",
         );
         write(
             root,
-            "3-Projects/Alpha/engine-notes.md",
+            "3-Projects/Products/Alpha/engine-notes.md",
             "---\ncreated: 2026-01-05\nsource: whatsapp-braindump\n---\n# Engine notes\n\n## Orçamento\nThe orçamento for the turbopump was approved.\n",
         );
-        write(root, "6-Slipbox/deciding-under-uncertainty.md", "# Deciding\n\nWe decided to wait.\n");
+        write(root, "6-Pages/deciding-under-uncertainty.md", "# Deciding\n\nWe decided to wait.\n");
         write(root, "4-Areas/Homelab/router.md", "# Router\n\nrouter login notes\n");
         write(root, "4-Areas/Home/wifi.md", "# Wifi\n\n- **Password:** correct-horse\n");
-        write(root, "3-Projects/Alpha/attachments/spec.md", "# Spec\nrocket attachment\n");
+        write(root, "3-Projects/Products/Alpha/attachments/spec.md", "# Spec\nrocket attachment\n");
         write(root, ".obsidian/workspace.md", "rocket");
     }
 
@@ -547,8 +547,8 @@ mod tests {
         let opts = SearchOpts { bucket: None, limit: 10 };
         assert_eq!(search(old_caller.pool(), "kayaks OR decided", &opts, &old_rules).await.unwrap().hits.len(), 1);
 
-        // The operator excludes 6-Slipbox; a new caller rebuilds.
-        set_rules(&ws, &["**/attachments/**", "6-Slipbox/**"]);
+        // The operator excludes 6-Pages; a new caller rebuilds.
+        set_rules(&ws, &["**/attachments/**", "6-Pages/**"]);
         let new_caller = writer(tmp.path()).await;
         let (s, new_rules) = new_caller.update(&vault).await.unwrap();
         assert!(s.rebuilt);
@@ -559,7 +559,7 @@ mod tests {
         let (ra, rb) = (ra.unwrap(), rb.unwrap());
         assert!(!ra.0.rebuilt && !rb.0.rebuilt, "no rebuild back to the old rules");
         assert_eq!(ra.1.fingerprint(), new_rules.fingerprint());
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notes WHERE path LIKE '6-Slipbox/%'")
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notes WHERE path LIKE '6-Pages/%'")
             .fetch_one(old_caller.pool())
             .await
             .unwrap();
@@ -591,14 +591,14 @@ mod tests {
         let opts = SearchOpts { bucket: None, limit: 10 };
         // Title/tag weighting: the hub tagged `rocket` outranks the others.
         let r = search(pool, "rocket", &opts, &ex).await.unwrap();
-        assert_eq!(r.hits[0].path, "3-Projects/Alpha/index.md");
+        assert_eq!(r.hits[0].path, "3-Projects/Products/Alpha/index.md");
         assert_eq!(r.hits[0].display, "Alpha/index.md");
         assert_eq!(r.hits[0].title, "Alpha");
         assert!(r.hits.iter().all(|h| !h.path.contains("attachments")));
 
         // Diacritics folded, porter stemming.
         let r = search(pool, "orcamento", &opts, &ex).await.unwrap();
-        assert_eq!(r.hits[0].path, "3-Projects/Alpha/engine-notes.md");
+        assert_eq!(r.hits[0].path, "3-Projects/Products/Alpha/engine-notes.md");
         assert!(r.hits[0].snippet.contains(MATCH_START) && r.hits[0].snippet.contains(MATCH_END));
         let r = search(pool, "decides", &opts, &ex).await.unwrap();
         assert_eq!(r.hits.len(), 1);
@@ -610,7 +610,7 @@ mod tests {
         }
 
         // Bucket filter + fallback to any-term.
-        let r = search(pool, "project hub", &SearchOpts { bucket: Some("3-Projects/Beta"), limit: 5 }, &ex)
+        let r = search(pool, "project hub", &SearchOpts { bucket: Some("3-Projects/Products/Beta"), limit: 5 }, &ex)
             .await
             .unwrap();
         assert_eq!(r.hits.len(), 1);
@@ -625,17 +625,17 @@ mod tests {
         assert_eq!((r.mode.as_str(), r.hits.len()), ("all", 2));
 
         // Edit → reindexed; delete → removed; credential added → removed.
-        write(&vault, "6-Slipbox/deciding-under-uncertainty.md", "# Deciding\n\nNew body about kayaks.\n");
-        fs::remove_file(vault.join("3-Projects/Beta/index.md")).unwrap();
-        write(&vault, "3-Projects/Alpha/engine-notes.md", "# Engine\n\napi_key = abc123\n");
+        write(&vault, "6-Pages/deciding-under-uncertainty.md", "# Deciding\n\nNew body about kayaks.\n");
+        fs::remove_file(vault.join("3-Projects/Products/Beta/index.md")).unwrap();
+        write(&vault, "3-Projects/Products/Alpha/engine-notes.md", "# Engine\n\napi_key = abc123\n");
         let (s, _) = w.update(&vault).await.unwrap();
         assert_eq!((s.indexed, s.removed, s.content_excluded), (1, 1, 2), "{s:?}");
         assert_eq!(search(pool, "kayaks", &opts, &ex).await.unwrap().hits.len(), 1);
         assert!(search(pool, "irrigation", &opts, &ex).await.unwrap().hits.is_empty());
-        assert!(search(pool, "engine", &opts, &ex).await.unwrap().hits.iter().all(|h| h.path != "3-Projects/Alpha/engine-notes.md"));
+        assert!(search(pool, "engine", &opts, &ex).await.unwrap().hits.iter().all(|h| h.path != "3-Projects/Products/Alpha/engine-notes.md"));
 
         // Changing the exclusion rules rebuilds and drops the newly excluded.
-        set_rules(&ws, &["6-Slipbox/**"]);
+        set_rules(&ws, &["6-Pages/**"]);
         let (s, ex2) = w.update(&vault).await.unwrap();
         assert!(s.rebuilt);
         assert!(search(pool, "kayaks", &opts, &ex2).await.unwrap().hits.is_empty());
@@ -649,7 +649,7 @@ mod tests {
     async fn same_second_same_size_edits_are_reindexed() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path().join("vault");
-        write(&vault, "0-Inbox/n.md", "# N\nalpha\n");
+        write(&vault, "5-Resources/n.md", "# N\nalpha\n");
         set_rules(&tmp.path().join("ws"), &[]);
         let w = writer(tmp.path()).await;
         let (_, ex) = w.update(&vault).await.unwrap();
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(hits("alpha").await, 1);
 
         // Same length, immediately (same second), no sleep.
-        let p = vault.join("0-Inbox/n.md");
+        let p = vault.join("5-Resources/n.md");
         fs::write(&p, "# N\nbravo\n").unwrap();
         let (s, _) = w.update(&vault).await.unwrap();
         assert_eq!(s.indexed, 1, "{s:?}");
@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(hits("charl").await, 1);
 
         // Replaced by a different file (new inode) with the same size.
-        let other = vault.join("0-Inbox/other.tmp");
+        let other = vault.join("5-Resources/other.tmp");
         fs::write(&other, "# N\ndelta\n").unwrap();
         fs::rename(&other, &p).unwrap();
         let (s, _) = w.update(&vault).await.unwrap();
@@ -683,12 +683,30 @@ mod tests {
         assert_eq!(hits("delta").await, 1);
     }
 
+    /// ADR-055: a needs-me note in `2-Daily-Notes/_needs-me/` is found like
+    /// any other note; an account note never is.
+    #[tokio::test]
+    async fn needs_me_notes_are_found_and_account_notes_are_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        write(&vault, "2-Daily-Notes/_needs-me/Buy a rocket.md", "# Buy a rocket\n");
+        write(&vault, "4-Areas/Accounts/Rocket shop.md", "# Rocket shop\nThe account at the rocket shop.\n");
+        write(&vault, "7-Archives/4-Areas/Accounts/Old rocket shop.md", "# Old rocket shop\n");
+        set_rules(&tmp.path().join("ws"), &[]);
+        let w = writer(tmp.path()).await;
+        let (s, ex) = w.update(&vault).await.unwrap();
+        assert_eq!((s.indexed, s.path_excluded), (1, 2), "{s:?}");
+        let r = search(w.pool(), "rocket", &SearchOpts { bucket: None, limit: 10 }, &ex).await.unwrap();
+        let paths: Vec<_> = r.hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths, ["2-Daily-Notes/_needs-me/Buy a rocket.md"]);
+    }
+
     /// `%` and `_` in a bucket filter match only themselves.
     #[tokio::test]
     async fn bucket_filter_is_literal() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path().join("vault");
-        write(&vault, "3-Projects/Alpha/a.md", "# A\nrocket\n");
+        write(&vault, "3-Projects/Products/Alpha/a.md", "# A\nrocket\n");
         write(&vault, "3_Projects/b.md", "# B\nrocket\n");
         write(&vault, "30-Other/c.md", "# C\nrocket\n");
         set_rules(&tmp.path().join("ws"), &[]);
@@ -707,7 +725,7 @@ mod tests {
         assert!(hits("3%").await.is_empty());
         assert!(hits("%").await.is_empty());
         assert_eq!(hits("3_Projects").await, vec!["3_Projects/b.md"]);
-        assert_eq!(hits("3-Projects").await, vec!["3-Projects/Alpha/a.md"]);
+        assert_eq!(hits("3-Projects").await, vec!["3-Projects/Products/Alpha/a.md"]);
     }
 
     /// A note over the size ceiling is counted and never read or indexed.
@@ -715,9 +733,9 @@ mod tests {
     async fn oversized_notes_are_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path().join("vault");
-        write(&vault, "0-Inbox/small.md", "# Small\nrocket\n");
+        write(&vault, "5-Resources/small.md", "# Small\nrocket\n");
         let big = format!("# Big\nrocket\n{}", "x".repeat(super::super::MAX_NOTE_BYTES as usize));
-        write(&vault, "0-Inbox/big.md", &big);
+        write(&vault, "5-Resources/big.md", &big);
         set_rules(&tmp.path().join("ws"), &[]);
         let w = writer(tmp.path()).await;
         let (s, ex) = w.update(&vault).await.unwrap();

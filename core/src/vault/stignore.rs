@@ -213,13 +213,14 @@ mod tests {
         let v = tempfile::tempdir().unwrap();
         write_note(v.path(), "4-Areas/Router/setup.md", "# Router\n\nPassword: Tr0ub4dor&3xyz\n");
         write_note(v.path(), "4-Areas/Router/notes [old].md", "Senha: abc123def456\n");
-        write_note(v.path(), "3-Projects/Alpha/index.md", "# Alpha\n\nPassword policy: 12 characters\n");
+        write_note(v.path(), "3-Projects/Products/Alpha/index.md", "# Alpha\n\nPassword policy: 12 characters\n");
         write_note(v.path(), "5-Resources/credentials.md", "named, not read");
         write_note(v.path(), "attachments/a.md", "API_KEY=sk-live-abcdef0123456789");
         let ex = collect(v.path(), "").unwrap();
         assert!(!ex.globs.contains(&".*".to_string()), ".obsidian syncs");
         assert!(ex.globs.contains(&"*credential*".to_string()));
         assert!(ex.globs.contains(&"homelab".to_string()));
+        assert!(ex.globs.contains(&"**/4-Areas/Accounts".to_string()));
         // The floor-named note is covered by its glob, not listed; an
         // attachments folder is not excluded from sync, so its note is read.
         assert_eq!(
@@ -228,6 +229,8 @@ mod tests {
         );
         let b = block(&ex);
         assert!(b.contains("(?i)*credential*\n"));
+        // Syncthing matches `**/` at the root of the vault too.
+        assert!(b.contains("(?i)**/4-Areas/Accounts\n"));
         assert!(b.contains("/4-Areas/Router/notes \\[old\\].md\n"), "{b}");
         assert!(!b.contains("Alpha"));
     }
@@ -268,7 +271,7 @@ mod tests {
     fn renamed_new_and_folded_credential_notes_are_listed() {
         let v = tempfile::tempdir().unwrap();
         write_note(v.path(), "4-Areas/Router/setup.md", "# Router\n\nPassword: Tr0ub4dor&3xyz\n");
-        write_note(v.path(), "3-Projects/Alpha/plan.md", "# Plan\n");
+        write_note(v.path(), "3-Projects/Products/Alpha/plan.md", "# Plan\n");
         write_note(v.path(), "5-Resources/\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff53}.md", "named\n");
         write_note(v.path(), "5-Resources/pass\u{200b}words.md", "named\n");
         write_note(v.path(), "\u{ff53}\u{ff45}\u{ff43}\u{ff52}\u{ff45}\u{ff54}/inner.md", "named\n");
@@ -281,9 +284,9 @@ mod tests {
         assert!(b.contains("/5-Resources/pass\u{200b}words.md\n"), "{b}");
 
         std::fs::rename(v.path().join("4-Areas/Router/setup.md"), v.path().join("4-Areas/Router/wifi.md")).unwrap();
-        write_note(v.path(), "0-Inbox/Untitled.md", "");
+        write_note(v.path(), "5-Resources/Untitled.md", "");
         assert_eq!(c.collect(v.path()).unwrap().notes, vec!["4-Areas/Router/wifi.md"]);
-        write_note(v.path(), "0-Inbox/Untitled.md", "api key: sk-live-abcdef0123456789abcd\n");
-        assert_eq!(c.collect(v.path()).unwrap().notes, vec!["0-Inbox/Untitled.md", "4-Areas/Router/wifi.md"]);
+        write_note(v.path(), "5-Resources/Untitled.md", "api key: sk-live-abcdef0123456789abcd\n");
+        assert_eq!(c.collect(v.path()).unwrap().notes, vec!["4-Areas/Router/wifi.md", "5-Resources/Untitled.md"]);
     }
 }

@@ -9,7 +9,7 @@
 //!   [`index::Writer`] (ADR-020). Updated incrementally by mtime/size
 //!   before every query.
 //! - [`check`] — a deterministic structural check (duplicates, broken
-//!   links, orphans, stale inbox, frontmatter, source vocabulary, empty
+//!   links, orphans, frontmatter, source vocabulary, empty
 //!   files) with one safe fix (empty untitled files to a quarantine), and a run history at
 //!   `memory/vault_check.db` (also written only by this module).
 //!
@@ -62,7 +62,7 @@ pub fn read_capped(mut file: std::fs::File) -> std::io::Result<Option<String>> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// Top-level PARA bucket of a vault-relative path (`3-Projects/X/y.md` →
+/// Top-level PARA bucket of a vault-relative path (`3-Projects/Products/X/y.md` →
 /// `3-Projects`). Empty for files at the vault root.
 pub fn bucket_of(rel: &str) -> &str {
     match rel.split_once('/') {
@@ -72,7 +72,7 @@ pub fn bucket_of(rel: &str) -> &str {
 }
 
 /// Human label for a note path that disambiguates generic file names:
-/// `3-Projects/Foo/index.md` → `Foo/index.md`. Other paths are returned
+/// `3-Projects/Products/Foo/index.md` → `Foo/index.md`. Other paths are returned
 /// as the file name.
 pub fn display_name(rel: &str) -> String {
     let mut parts = rel.rsplitn(3, '/');
@@ -99,10 +99,10 @@ mod tests {
 
     #[test]
     fn display_name_shows_parent_for_generic_names() {
-        assert_eq!(display_name("3-Projects/Alpha/index.md"), "Alpha/index.md");
-        assert_eq!(display_name("3-Projects/Alpha/notes.md"), "notes.md");
+        assert_eq!(display_name("3-Projects/Products/Alpha/index.md"), "Alpha/index.md");
+        assert_eq!(display_name("3-Projects/Products/Alpha/notes.md"), "notes.md");
         assert_eq!(display_name("index.md"), "index.md");
-        assert_eq!(bucket_of("3-Projects/Alpha/index.md"), "3-Projects");
+        assert_eq!(bucket_of("3-Projects/Products/Alpha/index.md"), "3-Projects");
         assert_eq!(bucket_of("Home.md"), "");
     }
 }

@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn frontmatter_split_and_parse() {
         let text = "---\ncreated: 2026-05-14\nsource: manual\ntags: [a, b]\n---\n# Title\n\nBody #inline\n";
-        let n = parse("3-Projects/Alpha/notes.md", text);
+        let n = parse("3-Projects/Products/Alpha/notes.md", text);
         assert!(n.frontmatter.is_valid());
         assert_eq!(n.created().as_deref(), Some("2026-05-14"));
         assert_eq!(n.source().as_deref(), Some("manual"));
@@ -426,8 +426,8 @@ mod tests {
 
     #[test]
     fn title_falls_back_to_parent_for_index() {
-        assert_eq!(parse("3-Projects/Alpha/index.md", "no heading").title, "Alpha");
-        assert_eq!(parse("6-Slipbox/some-idea.md", "no heading").title, "some-idea");
+        assert_eq!(parse("3-Projects/Products/Alpha/index.md", "no heading").title, "Alpha");
+        assert_eq!(parse("6-Pages/some-idea.md", "no heading").title, "some-idea");
         assert_eq!(parse("x.md", "---\ntitle: Named\n---\n# H1").title, "Named");
     }
 

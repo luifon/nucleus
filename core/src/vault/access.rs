@@ -139,10 +139,11 @@ mod tests {
 
     /// Synthetic vault; names and bodies are invented.
     fn fixture(root: &Path) {
-        write(root, "3-Projects/Alpha/index.md", "# Alpha\n\nrocket\n");
+        write(root, "3-Projects/Products/Alpha/index.md", "# Alpha\n\nrocket\n");
         write(root, "4-Areas/Homelab/router.md", "# Router\n");
-        write(root, "6-Slipbox/keys.md", "api_key: abc\n");
-        write(root, "6-Slipbox/idea.md", "# Idea\n");
+        write(root, "4-Areas/Accounts/Example.md", "# Example account\n");
+        write(root, "6-Pages/keys.md", "api_key: abc\n");
+        write(root, "6-Pages/idea.md", "# Idea\n");
         write(root, "secrets/list.md", "# x\n");
         write(root, ".obsidian/app.md", "x");
     }
@@ -153,7 +154,7 @@ mod tests {
 
     #[test]
     fn parse_rel_accepts_only_normal_components() {
-        assert_eq!(parse_rel("3-Projects/Alpha/index.md").unwrap().1, "3-Projects/Alpha/index.md");
+        assert_eq!(parse_rel("3-Projects/Products/Alpha/index.md").unwrap().1, "3-Projects/Products/Alpha/index.md");
         for bad in ["", "/etc/passwd", "../x.md", "a/../b.md", "./a.md", "a/./b.md", "a\\b.md", "a\0.md"] {
             assert!(matches!(parse_rel(bad), Err(AccessError::Invalid)), "{bad:?}");
         }
@@ -167,32 +168,33 @@ mod tests {
         write(tmp.path(), "outside.md", "# outside\n");
         let e = ex();
 
-        let n = open_note(&vault, &e, "3-Projects/Alpha/index.md").unwrap();
-        assert_eq!(n.rel, "3-Projects/Alpha/index.md");
+        let n = open_note(&vault, &e, "3-Projects/Products/Alpha/index.md").unwrap();
+        assert_eq!(n.rel, "3-Projects/Products/Alpha/index.md");
         assert!(matches!(open_note(&vault, &e, "4-Areas/Homelab/router.md"), Err(AccessError::Excluded)));
-        assert!(matches!(open_note(&vault, &e, "6-Slipbox/keys.md"), Err(AccessError::Excluded)));
+        assert!(matches!(open_note(&vault, &e, "4-Areas/Accounts/Example.md"), Err(AccessError::Excluded)));
+        assert!(matches!(open_note(&vault, &e, "6-Pages/keys.md"), Err(AccessError::Excluded)));
         assert!(matches!(open_note(&vault, &e, ".obsidian/app.md"), Err(AccessError::Excluded)));
         assert!(matches!(open_note(&vault, &e, "../outside.md"), Err(AccessError::Invalid)));
-        let abs = vault.join("3-Projects/Alpha/index.md");
+        let abs = vault.join("3-Projects/Products/Alpha/index.md");
         assert!(matches!(open_note(&vault, &e, abs.to_str().unwrap()), Err(AccessError::Invalid)));
         assert!(matches!(open_note(&vault, &e, "3-Projects/nope.md"), Err(AccessError::NotFound)));
 
         // A symlink with an innocent name that points at an excluded note,
         // or out of the vault, is not followed: it answers as missing.
-        std::os::unix::fs::symlink(vault.join("4-Areas/Homelab/router.md"), vault.join("6-Slipbox/link.md")).unwrap();
-        assert!(matches!(open_note(&vault, &e, "6-Slipbox/link.md"), Err(AccessError::NotFound)));
-        std::os::unix::fs::symlink(tmp.path().join("outside.md"), vault.join("6-Slipbox/out.md")).unwrap();
-        assert!(matches!(open_note(&vault, &e, "6-Slipbox/out.md"), Err(AccessError::NotFound)));
+        std::os::unix::fs::symlink(vault.join("4-Areas/Homelab/router.md"), vault.join("6-Pages/link.md")).unwrap();
+        assert!(matches!(open_note(&vault, &e, "6-Pages/link.md"), Err(AccessError::NotFound)));
+        std::os::unix::fs::symlink(tmp.path().join("outside.md"), vault.join("6-Pages/out.md")).unwrap();
+        assert!(matches!(open_note(&vault, &e, "6-Pages/out.md"), Err(AccessError::NotFound)));
         // A symlinked folder is not followed either.
-        std::os::unix::fs::symlink(tmp.path(), vault.join("6-Slipbox/up")).unwrap();
-        assert!(matches!(open_note(&vault, &e, "6-Slipbox/up/outside.md"), Err(AccessError::NotFound)));
+        std::os::unix::fs::symlink(tmp.path(), vault.join("6-Pages/up")).unwrap();
+        assert!(matches!(open_note(&vault, &e, "6-Pages/up/outside.md"), Err(AccessError::NotFound)));
         // A folder named like a note is not a note.
-        fs::create_dir_all(vault.join("6-Slipbox/dir.md")).unwrap();
-        assert!(matches!(open_note(&vault, &e, "6-Slipbox/dir.md"), Err(AccessError::NotMarkdown)));
+        fs::create_dir_all(vault.join("6-Pages/dir.md")).unwrap();
+        assert!(matches!(open_note(&vault, &e, "6-Pages/dir.md"), Err(AccessError::NotMarkdown)));
 
         // Size ceiling.
-        write(&vault, "0-Inbox/big.md", &"x".repeat(MAX_NOTE_BYTES as usize + 1));
-        assert!(matches!(open_note(&vault, &e, "0-Inbox/big.md"), Err(AccessError::TooLarge)));
+        write(&vault, "5-Resources/big.md", &"x".repeat(MAX_NOTE_BYTES as usize + 1));
+        assert!(matches!(open_note(&vault, &e, "5-Resources/big.md"), Err(AccessError::TooLarge)));
     }
 
     /// Replace `path` atomically (rename over it) with a regular file
@@ -222,15 +224,15 @@ mod tests {
         use std::sync::Arc;
         let tmp = tempfile::tempdir().unwrap();
         let vault = tmp.path().join("vault");
-        write(&vault, "6-Slipbox/n.md", "inside\n");
-        write(&vault, "6-Slipbox/d/m.md", "inside\n");
+        write(&vault, "6-Pages/n.md", "inside\n");
+        write(&vault, "6-Pages/d/m.md", "inside\n");
         write(tmp.path(), "outside/secret.md", "OUTSIDE\n");
         write(tmp.path(), "outside/m.md", "OUTSIDE\n");
         let e = ex();
 
         // File swap.
         let stop = Arc::new(AtomicBool::new(false));
-        let (note, secret, s2) = (vault.join("6-Slipbox/n.md"), tmp.path().join("outside/secret.md"), stop.clone());
+        let (note, secret, s2) = (vault.join("6-Pages/n.md"), tmp.path().join("outside/secret.md"), stop.clone());
         let t = std::thread::spawn(move || {
             while !s2.load(Ordering::Relaxed) {
                 swap_to_link(&note, &secret);
@@ -239,7 +241,7 @@ mod tests {
         });
         let mut inside = 0;
         for _ in 0..3000 {
-            match open_note(&vault, &e, "6-Slipbox/n.md") {
+            match open_note(&vault, &e, "6-Pages/n.md") {
                 Ok(n) => {
                     assert_eq!(n.text, "inside\n");
                     inside += 1;
@@ -252,12 +254,12 @@ mod tests {
         t.join().unwrap();
         assert!(inside > 0, "the real note was never readable");
 
-        // Folder swap: `6-Slipbox/d` alternates between the real folder
+        // Folder swap: `6-Pages/d` alternates between the real folder
         // and a symlink to the outside folder.
-        let real = vault.join("6-Slipbox/d-real");
-        fs::rename(vault.join("6-Slipbox/d"), &real).unwrap();
+        let real = vault.join("6-Pages/d-real");
+        fs::rename(vault.join("6-Pages/d"), &real).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let (d, out_dir, real2, s2) = (vault.join("6-Slipbox/d"), tmp.path().join("outside"), real.clone(), stop.clone());
+        let (d, out_dir, real2, s2) = (vault.join("6-Pages/d"), tmp.path().join("outside"), real.clone(), stop.clone());
         let t = std::thread::spawn(move || {
             while !s2.load(Ordering::Relaxed) {
                 swap_to_link(&d, &out_dir);
@@ -265,7 +267,7 @@ mod tests {
             }
         });
         for _ in 0..3000 {
-            match open_note(&vault, &e, "6-Slipbox/d/m.md") {
+            match open_note(&vault, &e, "6-Pages/d/m.md") {
                 Ok(n) => panic!("read through a symlinked folder: {:?}", n.text),
                 Err(AccessError::NotFound) => {}
                 Err(other) => panic!("{other:?}"),

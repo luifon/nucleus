@@ -5,8 +5,9 @@
 //! 1. **Path globs.** A fixed floor ([`FLOOR`]) that configuration cannot
 //!    remove, plus `[vault_search] exclude` from nucleus.toml. The floor
 //!    covers dot folders (`.obsidian/`, `.trash/`, `.git/`), file and
-//!    folder names that look like credential stores, and the homelab area,
-//!    where operators keep service logins.
+//!    folder names that look like credential stores, the homelab area,
+//!    where operators keep service logins, and the accounts area
+//!    (`4-Areas/Accounts`), which holds account notes and recovery codes.
 //! 2. **Content.** [`looks_like_credentials`], a built-in detector that
 //!    cannot be turned off, plus an optional extra regex from
 //!    `[vault_search] credential_content_regex`. A note that holds a secret
@@ -40,6 +41,9 @@ pub const FLOOR: &[&str] = &[
     "*.pem",
     "*.key",
     "homelab",
+    // Account notes and recovery codes (ADR-055). `**/` also covers the
+    // archived path, `7-Archives/4-Areas/Accounts`.
+    "**/4-Areas/Accounts",
 ];
 
 #[derive(Debug, Clone)]
@@ -732,19 +736,37 @@ mod tests {
         assert!(e.path_excluded("4-Areas/Homelab/media-server.md"));
         assert!(e.path_excluded("4-Areas/homelab/README.md"));
         assert!(e.path_excluded("5-Resources/Credentials/bank.md"));
-        assert!(e.path_excluded("0-Inbox/wifi-passwords.md"));
-        assert!(e.path_excluded("0-Inbox/Senhas.md"));
-        assert!(e.path_excluded("3-Projects/X/deploy.pem"));
-        assert!(!e.path_excluded("3-Projects/Alpha/index.md"));
+        assert!(e.path_excluded("5-Resources/wifi-passwords.md"));
+        assert!(e.path_excluded("5-Resources/Senhas.md"));
+        assert!(e.path_excluded("3-Projects/Products/X/deploy.pem"));
+        assert!(!e.path_excluded("3-Projects/Products/Alpha/index.md"));
         // The name floor is deliberately broad: a false positive costs one
         // note missing from search, a false negative leaks a credential.
-        assert!(e.path_excluded("6-Slipbox/secretary-problem.md"));
+        assert!(e.path_excluded("6-Pages/secretary-problem.md"));
+    }
+
+    /// ADR-055: the accounts area is excluded where it is and in the
+    /// archive, in any letter case; a folder of that name elsewhere is not.
+    #[test]
+    fn floor_excludes_the_accounts_area() {
+        let e = ex(&[]);
+        for rel in [
+            "4-Areas/Accounts",
+            "4-Areas/Accounts/Example account.md",
+            "4-Areas/accounts/codes/example.txt",
+            "7-Archives/4-Areas/Accounts/old.md",
+            "4-Areas/Acc\u{200B}ounts/example.md",
+        ] {
+            assert!(e.path_excluded(rel), "should exclude {rel:?}");
+        }
+        assert!(!e.path_excluded("4-Areas/Accounts overview.md"));
+        assert!(!e.path_excluded("3-Projects/Products/Alpha/Accounts/plan.md"));
     }
 
     #[test]
     fn configured_globs_add_to_the_floor() {
         let e = ex(&["**/attachments/**", "7-Archives/Old/**"]);
-        assert!(e.path_excluded("3-Projects/Alpha/attachments/diagram.md"));
+        assert!(e.path_excluded("3-Projects/Products/Alpha/attachments/diagram.md"));
         assert!(e.path_excluded("7-Archives/Old/a/b.md"));
         assert!(!e.path_excluded("7-Archives/New/a.md"));
         // The floor is still there.
@@ -756,11 +778,11 @@ mod tests {
         let g = GlobSet::new(&["2-Daily-Notes/**".into(), "README.md".into(), "*/index.md".into()]).unwrap();
         assert!(g.matches("2-Daily-Notes/2026-01-01.md"));
         assert!(g.matches("2-Daily-Notes/2026/01.md"));
-        assert!(g.matches("0-Inbox/README.md"));
+        assert!(g.matches("5-Resources/README.md"));
         assert!(g.matches("readme.md"));
         assert!(g.matches("3-Projects/index.md"));
-        assert!(!g.matches("3-Projects/Alpha/index.md"));
-        assert!(!g.matches("3-Projects/Alpha/notes.md"));
+        assert!(!g.matches("3-Projects/Products/index.md"));
+        assert!(!g.matches("3-Projects/Products/Alpha/notes.md"));
     }
 
     #[test]
@@ -934,15 +956,15 @@ mod tests {
     fn path_floor_resists_evasion() {
         let e = ex(&[]);
         for rel in [
-            "0-Inbox/pass\u{200B}word-list.md",
-            "0-Inbox/pass\u{00AD}words.md",
-            "0-Inbox/\u{FF53}\u{FF45}\u{FF4E}\u{FF48}\u{FF41}.md",
+            "5-Resources/pass\u{200B}word-list.md",
+            "5-Resources/pass\u{00AD}words.md",
+            "5-Resources/\u{FF53}\u{FF45}\u{FF4E}\u{FF48}\u{FF41}.md",
             "4-Areas/Home\u{200D}lab/router.md",
             "\u{200B}.obsidian/app.json",
         ] {
             assert!(e.path_excluded(rel), "should exclude {rel:?}");
         }
-        assert!(!e.path_excluded("3-Projects/Caf\u{e9}/index.md"));
+        assert!(!e.path_excluded("3-Projects/Products/Caf\u{e9}/index.md"));
     }
 
     #[test]
