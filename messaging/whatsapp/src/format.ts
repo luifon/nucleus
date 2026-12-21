@@ -1,9 +1,4 @@
-// Shared outbound-message formatting (ADR-020 dedup — this lived as two
-// drifting copies in index.ts and ack.ts).
-//
-// Deliberately its own module rather than folded into ack.ts: ack.ts runs
-// main() at module top level, so importing it from index.ts would fire a
-// queue write on bot boot.
+// Shared outbound-message formatting (ADR-020).
 
 /** Format an outbound message so it's distinguishable from the user's own
  *  typed messages in the same self-group: bold body + persona signature.

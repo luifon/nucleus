@@ -30,9 +30,7 @@ const NAMED_GROUP = ["120363000000000003", "g.us"].join("@");
 const config: TargetConfig = {
   allowedDmSenders: new Set([OP]),
   allowedChatIds: [GROUP],
-  brainDumpChatIds: [],
-  allowedGroupNames: [],
-  brainDumpGroupNames: ["Capture Group"],
+  allowedGroupNames: ["Named Group"],
 };
 
 test("operator-only messages reach only the operator; replies stay in the writer's chat", async () => {
@@ -137,7 +135,7 @@ test("an operator LID is a sendable DM; another LID is not", () => {
 
 test("the drain and send.ts resolve only the operator's DM and configured groups", () => {
   const groups = new GroupAllowlist(config, [
-    { jid: NAMED_GROUP, subject: "Capture Group" },
+    { jid: NAMED_GROUP, subject: "Named Group" },
     { jid: FOREIGN_GROUP, subject: "Family" },
   ]);
   assert.equal(resolveTarget(OP, config, groups), `${OP}@s.whatsapp.net`);
@@ -146,7 +144,7 @@ test("the drain and send.ts resolve only the operator's DM and configured groups
   assert.equal(resolveTarget("dm", config, groups, () => `${OP}@s.whatsapp.net`), `${OP}@s.whatsapp.net`);
   assert.equal(resolveTarget(GROUP, config, groups), GROUP);
   assert.equal(resolveTarget(NAMED_GROUP, config, groups), NAMED_GROUP);
-  assert.equal(resolveTarget("capture group", config, groups), NAMED_GROUP);
+  assert.equal(resolveTarget("named group", config, groups), NAMED_GROUP);
 
   assert.equal(resolveTarget(OTHER, config, groups), null);
   assert.equal(resolveTarget(`${OTHER}@s.whatsapp.net`, config, groups), null);
@@ -160,7 +158,7 @@ test("queue writers refuse any other target at enqueue time", () => {
   assert.equal(enqueueRefusal("dm", config), null);
   assert.equal(enqueueRefusal(OP, config), null);
   assert.equal(enqueueRefusal(GROUP, config), null);
-  assert.equal(enqueueRefusal("capture group", config), null);
+  assert.equal(enqueueRefusal("named group", config), null);
   assert.match(enqueueRefusal(OTHER, config)!, /not the operator's DM/);
   assert.match(enqueueRefusal(FOREIGN_GROUP, config)!, /not in WHATSAPP_ALLOWED_CHAT_IDS/);
   assert.match(enqueueRefusal("Family", config)!, /group name is not in/);
@@ -190,9 +188,7 @@ function run(script: string, args: string[], ws: string) {
       NUCLEUS_PERSONA_WHATSAPP: "test",
       WHATSAPP_ALLOWED_DM_JIDS: OP,
       WHATSAPP_ALLOWED_CHAT_IDS: GROUP,
-      WHATSAPP_BRAINDUMP_GROUP_NAMES: "Capture Group",
-      WHATSAPP_ALLOWED_GROUP_NAMES: "",
-      WHATSAPP_BRAINDUMP_CHAT_IDS: "",
+      WHATSAPP_ALLOWED_GROUP_NAMES: "Named Group",
     },
   });
 }

@@ -3,13 +3,12 @@
 //
 //   - the outbound queue drain (outbound_drain.ts, through index.ts),
 //   - send.ts, which sends on its own connection,
-//   - the queue writers ack.ts and enqueue-media.ts, at enqueue time.
+//   - the queue writer enqueue-media.ts, at enqueue time.
 //
 // A target is allowed when it is the operator's DM (a number or JID whose
 // digits are in WHATSAPP_ALLOWED_DM_JIDS) or a configured group: a group JID
-// in WHATSAPP_ALLOWED_CHAT_IDS / WHATSAPP_BRAINDUMP_CHAT_IDS, or a group
-// whose name is in WHATSAPP_ALLOWED_GROUP_NAMES /
-// WHATSAPP_BRAINDUMP_GROUP_NAMES. Nothing else is sendable, so a caller that
+// in WHATSAPP_ALLOWED_CHAT_IDS, or a group whose name is in
+// WHATSAPP_ALLOWED_GROUP_NAMES. Nothing else is sendable, so a caller that
 // evades caller detection (caller_guard.ts) still cannot reach another chat.
 
 import { normalizeSenderId } from "./config.js";
@@ -21,9 +20,7 @@ export interface TargetConfig {
    *  LIDs its mapping resolved to the operator): sendable `@lid` DMs. */
   operatorLids?: ReadonlySet<string>;
   allowedChatIds: readonly string[];
-  brainDumpChatIds: readonly string[];
   allowedGroupNames: readonly string[];
-  brainDumpGroupNames: readonly string[];
 }
 
 /** Resolve the target before making a direct send. */
@@ -42,28 +39,22 @@ export interface GroupInfo {
   subject: string;
 }
 
-export type GroupRole = "whatsapp-group" | "braindump";
+export type GroupRole = "whatsapp-group";
 
 /** The allowed groups: configured JIDs, plus participating groups whose
- *  name is configured (case-insensitive). A JID in both lists is a
- *  brain-dump chat. */
+ *  name is configured (case-insensitive). */
 export class GroupAllowlist {
   readonly roles = new Map<string, GroupRole>();
   readonly byName = new Map<string, string>();
 
   constructor(config: TargetConfig, groups: readonly GroupInfo[] = []) {
     for (const jid of config.allowedChatIds) this.roles.set(jid, "whatsapp-group");
-    for (const jid of config.brainDumpChatIds) this.roles.set(jid, "braindump");
     const wantGroup = new Set(config.allowedGroupNames.map((n) => n.toLowerCase()));
-    const wantBrainDump = new Set(config.brainDumpGroupNames.map((n) => n.toLowerCase()));
     for (const g of groups) {
       const name = g.subject.trim();
       if (!name || !g.jid.endsWith("@g.us")) continue;
       const lower = name.toLowerCase();
-      if (wantBrainDump.has(lower)) {
-        this.roles.set(g.jid, "braindump");
-        this.byName.set(lower, g.jid);
-      } else if (wantGroup.has(lower)) {
+      if (wantGroup.has(lower)) {
         this.roles.set(g.jid, "whatsapp-group");
         this.byName.set(lower, g.jid);
       }
@@ -202,14 +193,14 @@ export function resolveTarget(
 export function enqueueRefusal(target: string, config: TargetConfig): string | null {
   if (target === "dm" || isOperatorDm(target, config)) return null;
   if (target.endsWith("@g.us")) {
-    return config.allowedChatIds.includes(target) || config.brainDumpChatIds.includes(target)
+    return config.allowedChatIds.includes(target)
       ? null
-      : "the group JID is not in WHATSAPP_ALLOWED_CHAT_IDS or WHATSAPP_BRAINDUMP_CHAT_IDS (a configured group may be named instead)";
+      : "the group JID is not in WHATSAPP_ALLOWED_CHAT_IDS (a configured group may be named instead)";
   }
   if (target.includes("@") || /^\d+$/.test(target)) {
     return "the number is not the operator's DM (WHATSAPP_ALLOWED_DM_JIDS)";
   }
   const lower = target.toLowerCase();
-  const named = [...config.allowedGroupNames, ...config.brainDumpGroupNames].some((n) => n.toLowerCase() === lower);
-  return named ? null : "the group name is not in WHATSAPP_ALLOWED_GROUP_NAMES or WHATSAPP_BRAINDUMP_GROUP_NAMES";
+  const named = config.allowedGroupNames.some((n) => n.toLowerCase() === lower);
+  return named ? null : "the group name is not in WHATSAPP_ALLOWED_GROUP_NAMES";
 }

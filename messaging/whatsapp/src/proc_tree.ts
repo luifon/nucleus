@@ -2,7 +2,7 @@
 // TypeScript counterpart of core/src/proc_tree.rs; both run the vectors in
 // core/testdata/caller_origin_vectors.json.
 //
-// The scripts that can put a message on WhatsApp (send.ts, ack.ts,
+// The scripts that can put a message on WhatsApp (send.ts and
 // enqueue-media.ts) decide who may run them from where they run. The
 // script's own environment is not evidence: a session's tool command can
 // remove or change any variable (`env -u NUCLEUS_TASK_WORKER …`). The facts

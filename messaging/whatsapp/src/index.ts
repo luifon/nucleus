@@ -36,7 +36,6 @@ import { appendEntry as diaryAppendEntry } from "./diary.js";
 import {
   ChatSessionStore,
   OutboundQueueStore,
-  PendingPlansStore,
 } from "./db.js";
 import { record as recordDiary } from "./diary.js";
 import { ConnectionSupervisor, DEFAULT_BREAKER, describeDisconnect } from "./breaker.js";
@@ -81,7 +80,6 @@ import { makeVaultManifestHook } from "./docstore_vault.js";
 import { transcribe } from "./transcribe.js";
 import { extractText, retryMessage } from "./message_content.js";
 import { GroupAllowlist, pickOperatorDm, resolveQueuedTarget } from "./target_policy.js";
-import { handleBrainDump, sweepExpiredPlans, type BraindumpDeps } from "./braindump_flow.js";
 import {
   WorkStore,
   admitDm,
@@ -94,7 +92,6 @@ import {
   type OperatorIds,
   storedInputKind,
 } from "./operator_dm.js";
-import { planCapture, applyPlan, interpretResponse, BRAINDUMP_TMUX_SESSION } from "./braindump.js";
 
 // Every tmux session this process spawns claude windows into. Defined once
 // and reused for both pool construction and the boot-time orphan wipe, so
@@ -106,7 +103,7 @@ const DM_TMUX_SESSION = "nucleus-whatsapp-dm";
 // ADR-013: the jobs session is IN the wipe list on purpose — a restart
 // kills in-flight job windows, which is what makes "orphaned" mean dead
 // rather than maybe-still-running.
-const ALL_TMUX_SESSIONS = [GROUP_TMUX_SESSION, DM_TMUX_SESSION, BRAINDUMP_TMUX_SESSION, JOBS_TMUX_SESSION];
+const ALL_TMUX_SESSIONS = [GROUP_TMUX_SESSION, DM_TMUX_SESSION, JOBS_TMUX_SESSION];
 
 // ADR-033: the socket of the CURRENT connection. Reconnects replace the
 // socket; anything that outlives one connection (the chat engine's presence
@@ -143,18 +140,15 @@ let baileysLogger = makeBaileysLogger(null);
  *   "whatsapp-group" — conversational. Messages go to the turn engine
  *                      (ChatEngine, ADR-033), which replies when the turn
  *                      ends. Voice memos are transcribed first.
- *   "braindump"      — capture-only. Inbound messages get classified and
- *                      filed into the PARA-organized vault (T3). Voice
- *                      memos are transcribed → filed as PARA notes. The
- *                      bot may reply with confirmation or escalate when
- *                      classification is uncertain (Phase 4).
+ *   "dm"             — a direct message from an allowed sender. The same
+ *                      turn engine, in the DM pool; images and documents
+ *                      also get the act-on-this path.
  *
- * Built at connection.open from the four allowlist sources in Config
- * (group chatIds + groupNames, braindump chatIds + groupNames). Empty
- * until populated. Held in module scope so the message handler can read it
+ * Built at connection.open from the group chatIds + groupNames in Config.
+ * Empty until populated. Held in module scope so the message handler can read it
  * without plumbing through args.
  */
-type ChatRole = "whatsapp-group" | "braindump" | "dm";
+type ChatRole = "whatsapp-group" | "dm";
 let groupAllowlist: GroupAllowlist | null = null;
 
 /** ADR-036: when each message reached the bot (stamped in the
@@ -212,13 +206,12 @@ function resolveRole(chatId: string, config: Config): ChatRole | undefined {
   return undefined;
 }
 
-// 1s so braindump-ack messages (queued by the planning Claude session
-// via src/ack.ts) land within ~1s — close to instant for the operator.
+// 1s, so a queued message is sent close to instantly.
 const OUTBOUND_DRAIN_INTERVAL_MS = 1_000;
 
 // Reconnects fire the connection.update("open") branch every time, which
-// re-invokes startOutboundDrain / startPlanExpirySweep. Without storing
-// the handles and clearing on re-entry, every reconnect leaked another
+// re-invokes startOutboundDrain. Without storing
+// the handle and clearing on re-entry, every reconnect leaked another
 // parallel setInterval — N reconnects → N concurrent drains racing on
 // the same row, multiplying a single transient send failure by N and
 // tripping the rot watchdog in milliseconds. Incident 2026-05-22.
@@ -226,14 +219,9 @@ const OUTBOUND_DRAIN_INTERVAL_MS = 1_000;
 // in-flight bookkeeping must survive reconnects, and it sends on the
 // socket of the current connection (liveSock).
 let outboundDrainTimer: NodeJS.Timeout | null = null;
-let planExpirySweepTimer: NodeJS.Timeout | null = null;
 
 // ADR-033: fixed texts ([whatsapp.texts]); set in main() from the config.
 let texts: BotTexts;
-
-// ADR-005a: braindump plan timeout + sweep cadence.
-const PLAN_TIMEOUT_MS = 30 * 60 * 1000;
-const PLAN_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 
 // ── ADR-013: act-on-media job settings ─────────────────────────────────────
 
@@ -255,7 +243,7 @@ deliver files, never use other tools.`;
 // ── ADR-018: document library wiring ──────────────────────────────────────
 
 /** Bash patterns the DM pool pre-approves so the session can look up and
- *  deliver documents without classifier prompting (ack.ts precedent). */
+ *  deliver documents without classifier prompting. */
 const DOC_TOOL_ALLOWLIST = [
   "Bash(npx --prefix messaging/whatsapp tsx messaging/whatsapp/src/docs.ts:*)",
   "Bash(npx --prefix messaging/whatsapp tsx messaging/whatsapp/src/enqueue-media.ts:*)",
@@ -365,8 +353,6 @@ async function main() {
       claudeBin: config.claudeBin,
       allowedChats: config.allowedChatIds,
       allowedGroups: config.allowedGroupNames,
-      brainDumpChats: config.brainDumpChatIds,
-      brainDumpGroups: config.brainDumpGroupNames,
       vaultPath: config.vaultPath,
       discover: config.discoverMode,
     },
@@ -374,10 +360,9 @@ async function main() {
   );
 
   const anyAlfred = config.allowedChatIds.length || config.allowedGroupNames.length;
-  const anyBrainDump = config.brainDumpChatIds.length || config.brainDumpGroupNames.length;
-  if (!anyAlfred && !anyBrainDump && !config.discoverMode) {
+  if (!anyAlfred && !config.discoverMode) {
     log.warn(
-      "whatsapp: no WHATSAPP_ALLOWED_* or WHATSAPP_BRAINDUMP_* groups/chats configured — bot will respond to nothing. Set at least one or run --discover.",
+      "whatsapp: no WHATSAPP_ALLOWED_* groups/chats configured — bot will respond to nothing. Set at least one or run --discover.",
     );
   }
 
@@ -390,10 +375,6 @@ async function main() {
     verified: (digits, atMs) => workStore.markOperatorLidVerified(digits, atMs),
     dropped: (digits) => workStore.forgetOperatorLid(digits),
   });
-  // Note: pending_classifications schema still lives in ChatSessionStore's
-  // CREATE block (kept for forward-compat); the multi-op braindump pipeline
-  // doesn't use it — corrections happen via follow-up captures + move ops
-  // (see CLAUDE.md Rule 9 + ADR-005).
   const outbound = new OutboundQueueStore(config.dbPath);
   // Sent-message content for Baileys retry requests (getMessage), kept 7
   // days; pruned at boot and daily.
@@ -412,8 +393,6 @@ async function main() {
   // markSent and unlink, terminal rows whose unlink failed, or an
   // enqueue-media crash between copy and INSERT.
   sweepOutboundStaging(config.outboundStagingDir, outbound.pendingMediaPaths());
-  // ADR-005a: holds brain-dump plans pending operator review.
-  const plansStore = new PendingPlansStore(config.dbPath);
   // ADR-018: the document library (inbound media archives here; the DM
   // session retrieves via the docs/enqueue-media CLIs).
   const docStore = new DocStore({
@@ -635,7 +614,7 @@ async function main() {
   });
 
   const inbound = new InboundGate(turnStore);
-  await connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent });
+  await connect({ config, store, engine, outbound, docStore, jobStore, turnStore, inbound, drain, workStore, sent });
 }
 
 /** Everything the connection and the message handlers use. */
@@ -644,7 +623,6 @@ interface Bot {
   store: ChatSessionStore;
   engine: ChatEngine;
   outbound: OutboundQueueStore;
-  plansStore: PendingPlansStore;
   docStore: DocStore;
   jobStore: JobStore;
   turnStore: TurnStore;
@@ -726,7 +704,7 @@ function drainSessionInbox(
 }
 
 async function connect(bot: Bot): Promise<void> {
-  const { config, store, plansStore, drain, sent } = bot;
+  const { config, store, drain, sent } = bot;
   const versionCache=waVersionCachePath(config.workspaceRoot);
   const authDir = path.join(config.workspaceRoot, "messaging", "whatsapp", "auth");
   fs.mkdirSync(authDir, { recursive: true });
@@ -805,7 +783,6 @@ async function connect(bot: Bot): Promise<void> {
           if (liveSock !== sock) return;
           drain.linkUp();
           startOutboundDrain(drain);
-          startPlanExpirySweep(braindumpDeps(sock, bot));
         })
         .catch((e) =>
           log.error({ err: e?.message }, "whatsapp: allowlist resolve failed"),
@@ -922,7 +899,7 @@ async function connect(bot: Bot): Promise<void> {
 async function resolveAllowlist(sock: WASocket, config: Config): Promise<void> {
   // Configured JIDs apply at once; configured names need the group list.
   groupAllowlist = new GroupAllowlist(config);
-  const requested = config.allowedGroupNames.length + config.brainDumpGroupNames.length;
+  const requested = config.allowedGroupNames.length;
   if (requested === 0) {
     log.info({ allowedJids: Object.fromEntries(groupAllowlist.roles) }, "whatsapp: allowlist resolved (no group lookups needed)");
     return;
@@ -936,7 +913,6 @@ async function resolveAllowlist(sock: WASocket, config: Config): Promise<void> {
     log.info(
       {
         requestedGroup: config.allowedGroupNames,
-        requestedBrainDump: config.brainDumpGroupNames,
         matched: Object.fromEntries(groupAllowlist.byName),
         allowedJids: Object.fromEntries(groupAllowlist.roles),
       },
@@ -1128,8 +1104,7 @@ async function handleAcceptedMessage(sock: WASocket, msg: WAMessage, bot: Bot, c
     // 4D. DM path (ADR-005b). The sender == chatId by definition; the JID
     //     is on `allowedDmSenders` because role resolution succeeded. No
     //     participant allowlist + no membership tripwire (single-party
-    //     chat). The role can't be `braindump` here — we never seed
-    //     @s.whatsapp.net JIDs as braindump — but assert defensively.
+    //     chat). A DM chat never has a group role; assert it defensively.
     if (role !== "dm") {
       log.warn({ chatId, role }, "whatsapp: DM with non-dm role — refusing");
       return;
@@ -1139,12 +1114,12 @@ async function handleAcceptedMessage(sock: WASocket, msg: WAMessage, bot: Bot, c
 
   // ADR-033: a WhatsApp message Baileys delivers again (a replay after a
   // reconnect) is dropped here, before any action — no second transcription,
-  // archive, capture, or instruction typed twice. The message is recorded as
+  // archive or instruction typed twice. The message is recorded as
   // received now and as handled after its durable hand-off (the chat_inbound
-  // row, the job or document record, the capture); one received but never
+  // row, the job or document record); one received but never
   // handed off (the bot stopped in between) is handled again. Every side
-  // effect of handling it is keyed by the message id (braindump_flow.ts,
-  // inbound_media_flow.ts), so handling it again creates nothing new.
+  // effect of handling it is keyed by the message id
+  // (inbound_media_flow.ts), so handling it again creates nothing new.
   const waMsgId = msg.key.id;
   if (waMsgId) {
     const gate = bot.inbound.begin(chatId, waMsgId);
@@ -1174,14 +1149,14 @@ async function dispatchInbound(
   role: ChatRole,
   bot: Bot,
 ): Promise<void> {
-  const { config, engine, plansStore, docStore, jobStore, outbound } = bot;
+  const { config, engine, docStore, jobStore, outbound } = bot;
 
   // ADR-033: a reply carries the message it quotes; the session gets it
   // typed above the new text.
   const replyContext = await replyContextFor(msg, chatId, bot);
 
   // ADR-018: inbound media (images/documents) intercepts BEFORE the
-  // braindump dispatch — media archives to the document library in every
+  // conversational path — media archives to the document library in every
   // role; only the DM role additionally gets the act-on-this path.
   // documentWithCaptionMessage normalization matters: Baileys delivers
   // captioned documents under that wrapper, and checking only
@@ -1200,15 +1175,6 @@ async function dispatchInbound(
       return;
     }
     await handleInboundMedia(mediaDeps(sock, bot), msg, chatId, role, replyContext);
-    return;
-  }
-
-  // Brain-dump dispatches before extraction — the role handler decides
-  // whether this is a reply (skip transcription, treat text as response)
-  // or a new capture (run the planning pipeline). Ack timing also differs
-  // between the two paths, so each branch owns its own acks.
-  if (role === "braindump") {
-    await handleBrainDump(braindumpDeps(sock, bot), msg, chatId);
     return;
   }
 
@@ -1275,11 +1241,6 @@ async function dispatchInbound(
 
   log.info({ chatId, role, kind: inputKind, len: text.length }, "whatsapp: processing message");
 
-  // Brain-dump capture is structurally group-only: a JID only carries the
-  // braindump role if it was seeded from a braindump group/CHAT_ID env var,
-  // and DM JIDs (@s.whatsapp.net) never appear in those lists. So there's
-  // nothing to reject here — the role split itself enforces it.
-  //
   // ADR-033: the engine types the message into the chat session at once
   // (queued by Claude Code if a turn is running) and delivers the reply
   // through the outbound queue when the turn really ends.
@@ -1375,53 +1336,6 @@ function mediaDeps(sock: WASocket, bot: Bot): MediaDeps {
     quickWindow: (p) => withQuickWindow(p, ACT_QUICK_WINDOW_MS),
     log,
   };
-}
-
-/** Brain-dump pipeline entry (ADR-005a review-before-apply).
- *
- *  Voice memos are always new captures (auto-expire prior plan, transcribe,
- *  plan). Text messages route based on pending-plan state:
- *    - pending plan exists → handlePlanResponse (interpret reply)
- *    - no pending plan      → handleNewCapture (run planning)
- *
- *  Each branch owns its own ack cadence.
- */
-/** The brain-dump flow's dependencies (braindump_flow.ts). Every message
- *  goes through the outbound queue (ADR-033); the socket is used only for
- *  presence and to download a voice memo. */
-function braindumpDeps(sock: WASocket, bot: Bot): BraindumpDeps {
-  const { config, plansStore, outbound } = bot;
-  return {
-    plansStore,
-    texts,
-    send: (chatId, body, dedupKey) => {
-      outbound.enqueue({ target: chatId, body: formatReply(body), source: "braindump", dedupKey });
-    },
-    presence: async (chatId, state) => {
-      await livePresence(state, chatId);
-    },
-    extractText,
-    transcribeVoice: async (msg) => {
-      const buffer = (await downloadMediaMessage(msg, "buffer", {}, {
-        logger: baileysLogger as any,
-        reuploadRequest: liveReupload,
-      })) as Buffer;
-      return (await transcribe(buffer)).text;
-    },
-    planCapture: (text, inputKind, chatId, sourceMsgId) =>
-      planCapture(text, inputKind, config, chatId, plansStore, sourceMsgId),
-    interpretResponse: (pending, replyText) => interpretResponse(pending, replyText, config),
-    applyPlan: (planId, ids, patches, byMsgId) => applyPlan(planId, ids, plansStore, config, patches, byMsgId),
-    diary: (line, tag) => recordDiary(config.diaryRoot, "braindump", line, tag),
-    log,
-  };
-}
-
-/** Periodic brain-dump plan expiry. Reconnects call it again; the handle
- *  is kept so only one timer runs. */
-function startPlanExpirySweep(d: BraindumpDeps): void {
-  if (planExpirySweepTimer) clearInterval(planExpirySweepTimer);
-  planExpirySweepTimer = setInterval(() => sweepExpiredPlans(d, PLAN_TIMEOUT_MS), PLAN_SWEEP_INTERVAL_MS);
 }
 
 /** Persona display name on every outbound message. Code identity stays

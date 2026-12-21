@@ -9,7 +9,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import pino from "pino";
-import { extractJsonBlock } from "./braindump.js";
 import type { Config } from "./config.js";
 import type { DocRecord, DocStore } from "./docstore.js";
 import { startJob, type JobStore } from "./jobs.js";
@@ -40,6 +39,18 @@ Emit ONLY one JSON object, nothing else (no prose, no fences):
 
 If the format cannot be read (e.g. docx, zip, corrupt), emit instead:
 {"unsupported": "<one-line reason>"}`;
+}
+
+/** The JSON block of a free-form model reply: the first fenced block, else
+ *  the text from the first `{` to the last `}`. Accepts prose around it. */
+function extractJsonBlock(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]) return fenced[1].trim();
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start >= 0 && end > start) return trimmed.slice(start, end + 1).trim();
+  return trimmed;
 }
 
 export function parseEnrichReply(raw: string): EnrichResult {
@@ -161,8 +172,7 @@ function localToday(): string {
 }
 
 /** TS writer: model proposes {slug,title,markdown}, code validates and
- *  writes (the braindump architecture — Rule 9 enforcement stays in
- *  code). Returns the vault-relative path. The single Imported/ subfolder
+ *  writes (Rule 9 enforcement stays in code). Returns the vault-relative path. The single Imported/ subfolder
  *  is operator-directed via ADR-013. */
 export function writeImportedNote(
   config: Config,

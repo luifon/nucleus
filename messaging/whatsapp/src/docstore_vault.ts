@@ -15,8 +15,7 @@
 //                            documents.db is lost (a real durability hedge
 //                            given the conscious single-disk deferral).
 //
-// Direct deterministic writes (diary.ts precedent) — NOT the braindump
-// review pipeline: there's nothing for a model to decide; the paths are
+// Direct deterministic writes (diary.ts precedent): there's nothing for a model to decide; the paths are
 // fixed and the content derives from the DB. Rule 9 note: creating the
 // 4-Areas/Documents/ sub-folder is operator-directed via ADR-018.
 

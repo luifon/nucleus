@@ -55,7 +55,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 /// Kind of Nucleus session, set by every Nucleus spawn (`chat`, `worker`,
-/// `braindump`, `job`, `agent`).
+/// `job`, `agent`).
 pub const ENV_SESSION: &str = "NUCLEUS_SESSION";
 /// Session kind of a background task worker.
 pub const SESSION_WORKER: &str = "worker";

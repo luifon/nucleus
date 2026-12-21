@@ -1,6 +1,6 @@
 // Document-library CLI (ADR-018) — what Claude sessions call via Bash.
 //
-// Conventions (ack.ts lineage): loadConfig for env, never opens Baileys,
+// Conventions (as in enqueue-media.ts): loadConfig for env, never opens Baileys,
 // stores ensure their own schema. Output is JSON LINES on stdout (one
 // object per row) so a session can parse without prose-stripping; errors
 // are {"error": "..."} on stderr + exit 2.

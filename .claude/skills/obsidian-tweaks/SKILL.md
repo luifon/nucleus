@@ -168,7 +168,7 @@ After editing `app.json`, the user has to **toggle any setting in the Files-and-
 ## Vault is read-mostly (ADR-014)
 
 The operator's interaction pattern with the vault is **read-mostly**:
-writes arrive via the WhatsApp brain-dump pipeline (ADR-005 + ADR-005a),
+writes arrive from sessions that write notes (CLAUDE.md Rule 9),
 reads are navigation and glancing. This shapes which customizations
 are in scope and which aren't.
 
@@ -183,8 +183,8 @@ are in scope and which aren't.
 
 ### What's deliberately NOT installed
 
-- **Templater / QuickAdd / Tasks** — capture-oriented. The brain-dump
-  pipeline owns this surface. Do not propose installing these unless
+- **Templater / QuickAdd / Tasks** — capture-oriented. Sessions
+  write the captures and notes. Do not propose installing these unless
   the operator's write pattern changes (i.e., they start typing
   directly into the vault as the primary write path).
 - **Marketplace themes** (Minimal, AnuPpuccin, Things, etc.) — conflicts

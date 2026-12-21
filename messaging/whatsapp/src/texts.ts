@@ -66,28 +66,6 @@ export interface BotTexts {
   noResponse: string;
   /** {instruction} {id} */
   jobOrphaned: string;
-
-  // ── brain dump (ADR-005a) ──
-  received: string;
-  /** {seconds} */
-  transcribing: string;
-  interpreting: string;
-  applying: string;
-  correcting: string;
-  nothingToFile: string;
-  notUnderstood: string;
-  /** {id} */
-  planCancelled: string;
-  /** {id} */
-  planSuperseded: string;
-  /** {id} */
-  planExpired: string;
-  /** {error} */
-  planFailed: string;
-  /** {error} */
-  interpretFailed: string;
-  /** {error} */
-  applyFailed: string;
 }
 
 export const DEFAULT_TEXTS: BotTexts = {
@@ -132,20 +110,6 @@ export const DEFAULT_TEXTS: BotTexts = {
   actFailedInWindow: "Archived, but I could not process the request:\n```\n{error}\n```",
   noResponse: "(no response)",
   jobOrphaned: "⚠️ Job interrupted by a restart: {instruction} (job {id}). Send it again if you still want it.",
-
-  received: "✓ received",
-  transcribing: "🎧 transcribing a {seconds}s memo…",
-  interpreting: "⚙️ interpreting…",
-  applying: "📂 applying…",
-  correcting: "✏️ correcting and applying…",
-  nothingToFile: "✓ nothing to file",
-  notUnderstood: "I did not understand; can you rephrase?",
-  planCancelled: "✓ plan #{id} cancelled",
-  planSuperseded: "⏱ plan #{id} cancelled — processing the new capture",
-  planExpired: "⏱ plan #{id} expired — send it again if you still want it",
-  planFailed: "⚠️ I could not plan that: {error}",
-  interpretFailed: "⚠️ I could not interpret the reply: {error}",
-  applyFailed: "⚠️ I could not apply the plan: {error}",
 };
 
 /** Replace `{name}` placeholders. Unknown placeholders stay as written. */
