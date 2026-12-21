@@ -1078,7 +1078,10 @@ and with the compiler before its removal.
   no longer started, nor closed at the bot's start.
 - The brain-dump group role: its routing, its place in the target policy
   and its image and document archive. The bot ignores messages in that
-  group and refuses to send to it.
+  group and refuses to send to it, as long as the group is in no other
+  list. A group that was in both kinds of list is an ordinary group now:
+  the bot answers there and may send to it. The install steps begin with a
+  check for this.
 - `ack.ts`, `npm run ack` and the `ack` action of `caller_guard.ts`.
 - `PendingPlansStore`, `PendingStore` (which nothing called any more), and
   the creation of their tables `pending_plans` and
@@ -1101,7 +1104,7 @@ and with the compiler before its removal.
   `daily_session` functions of `core::chore_state`. The migration that
   creates the `daily_sessions` table stays, because applied migrations are
   not edited; no code uses the table.
-- `SessionProfile::one_shot_utility`.
+- `SessionProfile::one_shot_utility`, `add_dirs` and `max_wait`.
 - In `core::diary`: `without_routine`, `has_substance` and
   `prune_routine_only_days`. `[diary] retain_days` and the Rust
   `DiaryConfig`; a file that still has the key loads with one line,
@@ -1133,7 +1136,8 @@ and with the compiler before its removal.
 
 **What the operator loses.**
 
-- A message to the brain-dump group is not filed.
+- A message to the brain-dump group is not filed. When the group is also in
+  an ordinary list, the bot answers it as a conversation.
 - Nothing deletes diary files any more. The distiller deleted files older
   than seven days and days with only routine entries. The files under
   `memory/diaries/` now grow by about 1 MB a month and stay until someone
@@ -1145,18 +1149,23 @@ and with the compiler before its removal.
 **Files an install leaves.** `memory/distiller.log`,
 `memory/diaries/distiller/`, the `_pending.md` files in the diary folders,
 the two tables in `memory/whatsapp.db` and the distiller's rows in
-`memory/chore_state.db` stay on disk. No code reads them and no step
-deletes them.
+`memory/chore_state.db` stay on disk, and no step deletes them. No code
+uses them for the removed features. The backup still copies all of them
+with the rest of `memory/`, and `nucleus secrets` still scans the text in
+the two databases.
 
 The README section "Install round 15" lists the install steps. The
-WhatsApp bot needs a restart.
+WhatsApp bot needs a restart that is confirmed: `tools/restart-bots.sh`
+skips the bot with exit code 0 while the outbound queue has a pending
+message, and the old bot goes on filing captures until it is restarted.
 
 ## Consequences
 
 **At install after round 15.** The README section "Install round 15" lists
-the steps: remove the distiller job, install the binary, close the two
-unused tmux sessions, restart the WhatsApp bot, check, and delete the
-settings nothing reads.
+the steps: check the ordinary group lists for the brain-dump group, remove
+the distiller job, install the binary, restart the WhatsApp bot and confirm
+that a new process runs the new code, close the two unused tmux sessions,
+check, and delete the settings nothing reads.
 
 **At install after round 14.** The README section "Install round 14"
 covers both parts in one run on each machine: the steps to stop and
