@@ -28,7 +28,7 @@ pub struct ProfileContext<'a> {
     pub workspace_root: &'a Path,
     /// `settings.claude` — permission_mode + disallowed_tools.
     pub claude: &'a ClaudeConfig,
-    /// Venue-based tmux session name (Rule 7), e.g. `nucleus-distiller`.
+    /// Venue-based tmux session name (Rule 7), e.g. `nucleus-tasks`.
     pub tmux_session: &'a str,
     /// Registry agent name for the run-log (ADR-016).
     pub agent_label: &'a str,
@@ -38,8 +38,6 @@ pub struct ProfileContext<'a> {
 pub struct SessionProfile {
     spawn: SpawnOptions,
     ask: AskOptions,
-    /// ADR-029 daily-session continuity key; `None` spawns fresh.
-    daily_key: Option<String>,
 }
 
 fn resolve_permission_mode(claude: &ClaudeConfig) -> Option<PermissionMode> {
@@ -86,20 +84,6 @@ fn base_spawn(ctx: &ProfileContext) -> SpawnOptions {
 }
 
 impl SessionProfile {
-    /// One-shot, no tools expected (JSON scoring, title generation,
-    /// distiller passes). 180s ceiling, 3s quiescence, end_turn-gated.
-    pub fn one_shot_utility(ctx: &ProfileContext) -> Self {
-        Self {
-            spawn: base_spawn(ctx),
-            ask: AskOptions {
-                max_wait: Duration::from_secs(180),
-                quiescent_window: Duration::from_secs(3),
-                await_turn_complete: true,
-            },
-            daily_key: None,
-        }
-    }
-
     /// One-shot, multi-step tool-using task (skill fires, skill writing).
     /// 300s ceiling, 5s quiescence, end_turn-gated — the model goes quiet
     /// between tool calls; quiescence alone tears it down mid-task (the
@@ -112,7 +96,6 @@ impl SessionProfile {
                 quiescent_window: Duration::from_secs(5),
                 await_turn_complete: true,
             },
-            daily_key: None,
         }
     }
 
@@ -135,7 +118,6 @@ impl SessionProfile {
                 quiescent_window: Duration::from_secs(3),
                 await_turn_complete: true,
             },
-            daily_key: None,
         }
     }
 
@@ -152,18 +134,6 @@ impl SessionProfile {
 
     pub fn window_name(mut self, n: impl Into<String>) -> Self {
         self.spawn.window_name = Some(n.into());
-        self
-    }
-
-    /// Daily-session continuity (ADR-029): spawn resumes the claude session
-    /// recorded for `key` today and the first successful ask records the
-    /// session for the rest of the day. A high-frequency or multi-pass job
-    /// (the */30 heartbeat, the distiller's two passes, the skill-gap
-    /// learner's arms) is then one transcript per local day instead of one
-    /// per invocation. Resuming a session that no longer boots falls back to
-    /// a fresh spawn and forgets the dead id.
-    pub fn daily_session(mut self, key: impl Into<String>) -> Self {
-        self.daily_key = Some(key.into());
         self
     }
 
@@ -194,8 +164,7 @@ impl SessionProfile {
         self
     }
 
-    /// Keep Nucleus's own files for this session (run-log, daily-session
-    /// record) under `root` instead of the working directory. For sessions
+    /// Keep Nucleus's own files for this session (the run-log) under `root` instead of the working directory. For sessions
     /// that run in another repository (ADR-036 worktrees).
     pub fn state_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.spawn.state_root = Some(root.into());
@@ -253,61 +222,20 @@ impl SessionProfile {
     }
 
     /// The options a profile resolved to. Test-only: production call sites
-    /// go through [`Self::spawn`] so the daily-session wiring can't be
-    /// skipped.
+    /// go through [`Self::spawn`].
     #[cfg(test)]
     pub fn into_parts(self) -> (SpawnOptions, AskOptions) {
         (self.spawn, self.ask)
     }
 
     /// Spawn the session this profile describes and hand back the ask
-    /// options to use on it. For call sites that manage the lifecycle
-    /// themselves (the distiller runs many asks on one session, then closes
-    /// it). Honors `daily_session`.
+    /// options to use on it. The caller manages the lifecycle
+    /// (asks, then closes the session).
     pub async fn spawn(self) -> Result<(Session, AskOptions)> {
         let label = self.spawn.agent_label.clone().unwrap_or_default();
-        let Some(key) = self.daily_key else {
-            let session = Session::spawn(self.spawn)
-                .await
-                .with_context(|| format!("spawning session ({label})"))?;
-            return Ok((session, self.ask));
-        };
-        let root = self.spawn.state_root.clone().unwrap_or_else(|| self.spawn.workspace_root.clone());
-        let date = crate::chore_state::today_local();
-        let recorded = crate::chore_state::daily_session(&root, &key, &date)
+        let session = Session::spawn(self.spawn)
             .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(key, err = %e, "daily-session lookup failed — spawning fresh");
-                None
-            });
-        let mut session = match recorded {
-            Some(id) => {
-                let mut opts = self.spawn.clone();
-                opts.resume_session_id = Some(id.clone());
-                match Session::spawn(opts).await {
-                    Ok(s) => s,
-                    // Package S3: a start that waited at the send gate keeps
-                    // the day's session (nothing is wrong with it).
-                    Err(e) => {
-                        // The recorded session is dead (transcript gone, TUI
-                        // stuck on a prompt we don't handle). Forget it and
-                        // continue the day on a fresh one.
-                        tracing::warn!(
-                            key, session_id = %id, err = %format!("{e:#}"),
-                            "resuming today's session failed — spawning fresh"
-                        );
-                        let _ = crate::chore_state::clear_daily_session(&root, &key).await;
-                        Session::spawn(self.spawn)
-                            .await
-                            .with_context(|| format!("spawning session ({label})"))?
-                    }
-                }
-            }
-            None => Session::spawn(self.spawn)
-                .await
-                .with_context(|| format!("spawning session ({label})"))?,
-        };
-        session.set_daily_session(key, date);
+            .with_context(|| format!("spawning session ({label})"))?;
         Ok((session, self.ask))
     }
 
@@ -340,16 +268,11 @@ mod tests {
             tmux_session: "nucleus-test",
             agent_label: "test",
         };
-        for profile in [
-            SessionProfile::one_shot_utility(&ctx),
-            SessionProfile::one_shot_agentic(&ctx),
-        ] {
-            let (spawn, ask) = profile.into_parts();
-            assert!(ask.await_turn_complete, "one-shots must be end_turn-gated");
-            assert_eq!(spawn.disallowed_tools, vec!["Bash(rm *)".to_string()]);
-            assert_eq!(spawn.permission_mode, Some(PermissionMode::Auto));
-            assert_eq!(spawn.agent_label.as_deref(), Some("test"));
-        }
+        let (spawn, ask) = SessionProfile::one_shot_agentic(&ctx).into_parts();
+        assert!(ask.await_turn_complete, "one-shots must be end_turn-gated");
+        assert_eq!(spawn.disallowed_tools, vec!["Bash(rm *)".to_string()]);
+        assert_eq!(spawn.permission_mode, Some(PermissionMode::Auto));
+        assert_eq!(spawn.agent_label.as_deref(), Some("test"));
     }
 
     #[test]
@@ -375,8 +298,8 @@ mod tests {
             assert!(!args.iter().any(|a| a == flag), "{flag} in {args:?}");
         }
         assert!(!args.iter().any(|a| a.contains("Bash") && a != "Bash(rm *)"), "{args:?}");
-        // The ordinary utility profile does add the private tree.
-        let (plain, _) = SessionProfile::one_shot_utility(&ctx).into_parts();
+        // The ordinary profile does add the private tree.
+        let (plain, _) = SessionProfile::one_shot_agentic(&ctx).into_parts();
         let plain_args = crate::claude_session::build_claude_args("sid", false, &plain, None);
         assert!(plain_args.iter().any(|a| a == "--add-dir"), "{plain_args:?}");
     }
@@ -390,7 +313,7 @@ mod tests {
             tmux_session: "nucleus-test",
             agent_label: "test",
         };
-        let (spawn, _) = SessionProfile::one_shot_utility(&ctx)
+        let (spawn, _) = SessionProfile::one_shot_agentic(&ctx)
             .extend_disallowed_tools(vec!["Bash(mv *)".into()])
             .into_parts();
         assert_eq!(spawn.disallowed_tools.len(), 2);
@@ -407,7 +330,7 @@ mod tests {
             tmux_session: "nucleus-test",
             agent_label: "test",
         };
-        let (spawn, _) = SessionProfile::one_shot_utility(&ctx).into_parts();
+        let (spawn, _) = SessionProfile::one_shot_agentic(&ctx).into_parts();
         assert_eq!(spawn.permission_mode, Some(PermissionMode::Auto));
     }
 }

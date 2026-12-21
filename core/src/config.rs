@@ -16,7 +16,6 @@ pub struct Settings {
     /// `NUCLEUS_NTFY_TOPIC` and `NUCLEUS_NTFY_TOKEN` are all set.
     pub ntfy: Option<crate::ntfy::NtfyConfig>,
     pub obsidian: ObsidianConfig,
-    pub diary: DiaryConfig,
     pub vault_search: VaultSearchConfig,
     pub vault_check: VaultCheckConfig,
     pub backup: BackupConfig,
@@ -80,12 +79,6 @@ pub fn expand_home(path: &str) -> std::path::PathBuf {
         }
         None => std::path::PathBuf::from(path),
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct DiaryConfig {
-    pub root: String,
-    pub retain_days: u32,
 }
 
 fn default_true_bool() -> bool {
@@ -264,6 +257,8 @@ fn default_required_frontmatter() -> Vec<String> {
 /// Operators add their own writers in nucleus.toml.
 pub fn default_source_vocabulary() -> Vec<String> {
     [
+        // The next four are the sources of existing notes. Their writers,
+        // the brain dump and the distiller, were removed (ADR-052).
         "whatsapp-braindump",
         "alfred-braindump",
         "chat-braindump",
@@ -771,7 +766,6 @@ struct TomlConfig {
     _legacy_services: (),
     claude: ClaudeConfig,
     obsidian: ObsidianConfig,
-    diary: DiaryConfig,
     #[serde(default)]
     vault_search: VaultSearchConfig,
     #[serde(default)]
@@ -820,7 +814,7 @@ const REMOVED_SECTIONS: [&str; 21] = [
     // passkeys, device cookie and read mode).
     "operator_auth",
     // ADR-052 tenth round: no code read any [distiller] key; the
-    // distiller's schedule is its job in tools/jobs.toml. The warning
+    // distiller itself was removed in the fifteenth round. The warning
     // covers an empty table and the older `model` key too.
     "distiller",
     // ADR-052 round 14: the inbox sweep. The warning covers its
@@ -877,6 +871,12 @@ fn warn_retired_settings(text: &str) {
     }) {
         static WARN: Once = Once::new();
         WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed dashboard search settings in [vault_search] in nucleus.toml")));
+    }
+    // ADR-052 fifteenth round: the distiller deleted old diary files; no
+    // code deletes them now.
+    if value.get("diary").is_some_and(|diary| diary.get("retain_days").is_some()) {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| warn_line(format_args!("warning: ignoring the removed retain_days of [diary] in nucleus.toml")));
     }
 }
 
@@ -1003,7 +1003,6 @@ impl Settings {
             whatsapp,
             ntfy: crate::ntfy::NtfyConfig::from_env(),
             obsidian: toml.obsidian,
-            diary: toml.diary,
             vault_search: toml.vault_search,
             vault_check: toml.vault_check,
             backup,

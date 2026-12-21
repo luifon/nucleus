@@ -91,7 +91,6 @@ widgets = [
 
 [diary]
 root = "memory/diaries"
-retain_days = 7
 
 # Model provider lists and the optional Claude Code fallback (ADR-049).
 [models]
@@ -158,6 +157,8 @@ inbox_max_age_days = 14
 required_frontmatter = ["created", "source"]   # CLAUDE.md Rule 9.7
 # Allowed `source:` values. `x*` is a prefix; `a+b` passes when each part does.
 # Add your own writers (skills, imports) here.
+# The first four are the sources of existing notes; the writers that used
+# them, the brain dump and the distiller, were removed (ADR-052).
 source_vocabulary = [
   "whatsapp-braindump", "alfred-braindump", "chat-braindump",
   "distiller-contemplation", "obsidian-chat", "whatsapp-docstore",
