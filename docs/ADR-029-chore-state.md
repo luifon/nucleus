@@ -1,5 +1,9 @@
 # ADR-029 — Chore state: daily-session continuity and watermarks
 
+2026-12-20 (ADR-052, fifteenth round): the daily-session continuity and the
+distiller's watermarks were removed. The watermarks of `backup` and
+`vault-check` stay.
+
 **Status:** Accepted (2026-09-07) — Implemented (2026-09-07)
 
 **Builds on:**

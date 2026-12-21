@@ -12,9 +12,8 @@ brain is your existing Claude subscription — no separate API billing.
 
 | Surface | What you get |
 |---|---|
-| **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, brain-dump classified and routed (TODOs → tasks, facts → memory, etc.). Iron-tight allowlist scoping. |
+| **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, sent images and documents archived in a local document library. Iron-tight allowlist scoping. |
 | **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (Home, documents) at `nucleus.<your-domain>`. See ADR-015/016. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
-| **Distiller** | Single daily 4am pass (consolidated per ADR-016; absorbed the old preference learner) that promotes diary observations to long-term memory (PROMOTE / MERGE / ARCHIVE / DROP, Mem0-style ops). |
 
 ## Architecture at a glance
 
@@ -28,12 +27,8 @@ brain is your existing Claude subscription — no separate API billing.
                           │ nucleus-dashboard    │  ←── Obsidian vault
                           │ axum :8092           │
                           │ + React SPA          │
-                          └──────────┬───────────┘
-                                     │ SQLite
-   WhatsApp ←─┐                      │
-              │  ┌───────────────────▼──────┐
-              │  │ distiller (daily)        │ ← claude session
-              │  └──────────────────────────┘
+                          └──────────────────────┘
+   WhatsApp ←─┐
               │   (all agents declared in agents.toml — ADR-016)
               │
               │  ┌──────────────────────────────────────────────┐
@@ -41,8 +36,7 @@ brain is your existing Claude subscription — no separate API billing.
    whatsapp ──┘  │  - claude_session::Session                   │
    (TS,          │       (tmux-hosted long-lived claude — only  │
    Baileys,      │        path to the brain)                    │
-   whisper.cpp)  │  - memory (Tier 2 promote/read)              │
-                 │  - diary (Tier 1.5 per-agent journals)       │
+   whisper.cpp)  │  - diary (Tier 1.5 per-agent journals)       │
                  └──────────────────────────────────────────────┘
 ```
 
@@ -80,13 +74,13 @@ reaper keeps the tmux server tidy.
 - **A Cloudflare tunnel** (optional, but nucleus-dashboard expects to be
   reachable via a subdomain; you can also just hit `localhost:8092` if you
   don't care about remote access).
-- **An Obsidian vault, PARA-organized** — required for brain-dump capture
-  and the dashboard's Home page. The default vault path is
+- **An Obsidian vault, PARA-organized** — required for the vault search, the
+  weekly vault check and the dashboard's Home page. The default vault path is
   `~/Documents/Obsidian/` (override in `nucleus.toml` under
   `[obsidian].vault_path`). The vault MUST have these eight top-level
   folders, each containing a list note named `<folder words> index.md`
-  that describes what belongs there (the bots read these notes to classify
-  captures; a vault not yet renamed has `README.md` in their place, which
+  that describes what belongs there (a session that writes a note reads
+  these to choose the folder; a vault not yet renamed has `README.md` in their place, which
   still works). A new note is never named `README.md` or `index.md`
   (CLAUDE.md Rule 9):
   ```
@@ -134,7 +128,7 @@ echo "source $PWD/tools/claude-wrapper.zsh" >> ~/.zshenv
 ### 2. Build
 
 Everything ships as one signed binary, `target/release/nucleus`, which
-dispatches to every service (`nucleus distiller`, `nucleus dashboard`, …).
+dispatches to every service (`nucleus dashboard`, `nucleus backup`, …).
 It holds a macOS Full Disk Access grant, and that grant is pinned to the signing
 identity — so build through `tools/build.sh`, never bare `cargo build
 --release`, or the grant stops applying and vault reads fail (ADR-030).
@@ -209,15 +203,15 @@ npm run discover    # prints a QR code as PNG (opens in Preview) + ASCII
 > # then re-run install.sh — it will load dev.nucleus.whatsapp fresh
 > ```
 
-> **Upgrading from a pre-ADR-016 install?** The distiller's two jobs were
-> consolidated into one daily job, and preference-learner was sunset. Unload
+> **Upgrading from a pre-ADR-016 install?** The distiller's two jobs and
+> preference-learner were removed. Unload
 > the retired services before re-running `install.sh`:
 >
 > ```bash
 > P=gui/$UID/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}
 > launchctl bootout $P.distiller-hourly $P.distiller-weekly $P.preference-learner 2>/dev/null
 > tmux kill-session -t nucleus-jarvis 2>/dev/null   # renamed → nucleus-gmail
-> # then re-run install.sh — it loads dev.nucleus.distiller fresh
+> # then re-run install.sh
 > ```
 
 Verify:
@@ -288,11 +282,10 @@ NUCLEUS_USER_NAME=YourName
 NUCLEUS_WORKSPACE_ROOT=/absolute/path/to/nucleus
 NUCLEUS_TIER2_DIR=/absolute/path/to/.claude/projects/<encoded-cwd>/memory
 NUCLEUS_TZ=Region/City           # plist scheduling TZ; auto-detected if unset
-WHATSAPP_ALLOWED_GROUP_NAMES=Alfred
-WHATSAPP_BRAINDUMP_GROUP_NAMES="Brain Dump"
+WHATSAPP_ALLOWED_GROUP_NAMES="My Group"
 ```
 
-Values with spaces must be quoted (`"Brain Dump"`) so the install.sh
+Values with spaces must be quoted (`"My Group"`) so the install.sh
 shell sourcing handles them correctly. The whatsapp config also strips
 matching surrounding quotes at parse time.
 
@@ -300,7 +293,7 @@ See `.env.example` for the full template and `docs/SECRETS.md` for the policy.
 
 ### `nucleus.toml` (commit-safe — non-identifying tunables)
 
-Cron schedules, retention windows, ports, permission mode, the disallowed-
+Cron schedules, ports, permission mode, the disallowed-
 tools denylist, behavior toggles.
 
 ```toml
@@ -339,14 +332,13 @@ Four tiers, each with a clear lifetime:
 | Tier | Where | Lifetime | Who reads |
 |---|---|---|---|
 | **T1** Session DBs | `memory/*.db` | Per-chat continuity | The owning bot only |
-| **T1.5** Diaries | `memory/diaries/<agent>/YYYY-MM-DD.md` | 7-day rolling | Distiller |
+| **T1.5** Diaries | `memory/diaries/<agent>/YYYY-MM-DD.md` | Kept; no code deletes them (about 1 MB a month) | The operator and sessions, for triage |
 | **T2** Shared facts | `$NUCLEUS_TIER2_DIR/*.md` | Auto-loaded into every `claude` session | All Claude spawns |
-| **T3** Second brain | `~/Documents/Obsidian/{0-Inbox, 1-Main-Notes, 2-Daily-Notes, 3-Projects, 4-Areas, 5-Resources, 6-Slipbox, 7-Archives}/` | Forever | User browses; bots read via `--add-dir` and write via the multi-op brain-dump pipeline (see ADR-005) |
+| **T3** Second brain | `~/Documents/Obsidian/{0-Inbox, 1-Main-Notes, 2-Daily-Notes, 3-Projects, 4-Areas, 5-Resources, 6-Slipbox, 7-Archives}/` | Forever | User browses; bots read via `--add-dir` and sessions write notes by the rules of CLAUDE.md Rule 9 (see ADR-005) |
 
-Distillation pipeline (`chores/distiller`) runs as one daily 4am pass
-(extract → judge, emitting PROMOTE / MERGE / ARCHIVE / DROP operations
-against T2 / T3; consolidated from the old hourly + weekly split per
-ADR-016).
+Nothing in Nucleus moves a fact from one tier to another. A session that
+learns a lasting fact writes it itself, to T2 or T3 (CLAUDE.md Rule 9). The
+daily distiller that did this was removed (ADR-052, fifteenth round).
 
 Full design: `docs/ADR-002-memory.md` and `docs/ADR-004-diary-and-distillation.md`.
 
@@ -424,14 +416,16 @@ nucleus/
 ├── .env                    identifiers + secrets (gitignored)
 ├── .nucleus/               operator-private skills, own local git repo (gitignored, ADR-032)
 ├── agents.toml             agent registry — single source of truth (ADR-016)
-├── core/                   shared Rust lib — claude wrapper, config, memory, diary, agents, runlog, …
+├── core/                   shared Rust lib — claude wrapper, config, diary, agents, runlog, …
 ├── messaging/
 │   └── whatsapp/           WhatsApp bot (TS, Baileys, whisper.cpp)
 ├── nucleus-dashboard/      unified operator app (ADR-015) — axum API + React SPA;
 │                           subsumes the old dashboard/, chat/ and news/api/ crates
 │                           (the chat was removed in ADR-052, seventh round)
 ├── chores/
-│   ├── distiller/          one daily distillation pass (ADR-016; was hourly+weekly)
+│   ├── backup/             daily encrypted backup (ADR-039)
+│   ├── deploy/             job templates from tools/jobs.toml (ADR-047)
+│   └── vault-check/        weekly vault check (ADR-035)
 ├── tools/
 │   └── launchd/            plist templates + install.sh
 ├── docs/                   ADRs + roadmap + secrets policy
@@ -443,9 +437,9 @@ nucleus/
 - `docs/ADR-001-architecture.md` — workspace layout, stack, slice roadmap
 - `docs/ADR-002-memory.md` — tier model + path conventions
 - `docs/ADR-003-permissions.md` — bot security posture (its Discord parts are history, ADR-052)
-- `docs/ADR-004-diary-and-distillation.md` — journal pattern, promotion ops
-- `docs/ADR-005-second-brain.md` — T3 = PARA-organized Obsidian vault; multi-op brain-dump pipeline
-- `docs/ADR-005a-braindump-review.md` — brain-dump review-before-apply (WhatsApp, in-band)
+- `docs/ADR-004-diary-and-distillation.md` — the diaries; the distillation part is removed (ADR-052 fifteenth round)
+- `docs/ADR-005-second-brain.md` — T3 = PARA-organized Obsidian vault (its brain-dump pipeline was removed, ADR-052 fifteenth round)
+- `docs/ADR-005a-braindump-review.md` — brain-dump review-before-apply (removed, ADR-052 fifteenth round)
 - `docs/ADR-005b-whatsapp-dm-mode.md` — WhatsApp DM mode: operator-only conversational channel
 - `docs/ADR-006-reminders.md` — reminders (removed, ADR-052 fourth round)
 - `docs/ADR-007-gmail-calendar-via-mcp.md` — Gmail + Calendar via Claude.ai MCP (removed: the calendar half in ADR-052's fourth round, the inbox sweep in its round 14)
@@ -457,7 +451,7 @@ nucleus/
 - `docs/ADR-013-vault-ingestion.md` — PDFs/Word/HTML → markdown in the PARA tree (deferred)
 - `docs/ADR-014-obsidian-vault-customization.md` — vault appearance/config for read-mostly operator use
 - `docs/ADR-015-nucleus-dashboard-unified-operator-app.md` — the single operator app + aesthetic guardrails
-- `docs/ADR-016-agent-registry-and-log-capture.md` — `agents.toml` registry, run-log capture, distiller consolidation (its `/agents` page was removed, ADR-052)
+- `docs/ADR-016-agent-registry-and-log-capture.md` — `agents.toml` registry, run-log capture (its `/agents` page and the distiller were removed, ADR-052)
 - `docs/ADR-017-skill-gap-learner.md` — the skill learner (removed, ADR-052 fourth round)
 - `docs/ADR-018-whatsapp-media.md` — WhatsApp media + personal document library, encrypted Drive (proposed)
 - `docs/ADR-019-image-generation-surface.md` — local Bonsai image gen + dashboard gallery (withdrawn 2026-09-26)
@@ -466,7 +460,7 @@ nucleus/
 - `docs/ADR-022-concurrent-browser-automation.md` — Playwright MCP isolated contexts + shared storage state; `tools/playwright-auth/` owns logins
 - `docs/ADR-023-session-search.md` — FTS5 transcript retrieval and junk-session pruning (removed, ADR-052 sixth round; `memory/session_index.db` stays on disk)
 - `docs/ADR-024-reminder-condition-watchers.md` — reminder condition watchers (removed with the reminders, ADR-052 fourth round)
-- `docs/ADR-025-pre-rotation-memory-flush.md` — the 04:00 job compacts each chat session in place (`/compact`, same session id) after a summary turn whose DURABLE section is the memory flush; the compaction lock that makes the 04:00 restart wait
+- `docs/ADR-025-pre-rotation-memory-flush.md` — the 04:00 job compacts each chat session in place (`/compact`, same session id) after a summary turn that goes to the diary; the compaction lock that makes the 04:00 restart wait
 - `docs/ADR-026-heartbeat.md` — HEARTBEAT.md checklist sweep + reply-gated silent fires
 - `docs/ADR-027-adapter-circuit-breaker.md` — WhatsApp connection supervisor: close-reason taxonomy, backoff ladder, open-circuit alerts (proposed)
 - `docs/ADR-035-vault-search-and-vault-check.md` — FTS5 vault search (`vault-search` CLI, credential exclusions; the dashboard search was removed, ADR-052 fourth round) and the weekly deterministic `vault-check` report
@@ -502,8 +496,6 @@ tail -f memory/nucleus-dashboard.log
 
 # Watch a bot think live (the tmux window claude is running in)
 tmux attach -t nucleus-whatsapp          # detach: Ctrl-b d
-# One-shot scheduled jobs only have a tmux session while they're running:
-tmux attach -t nucleus-distiller          # daily distillation pass
 
 # Reload a specific service after a code change
 ./tools/build.sh && ./tools/launchd/install.sh --jobs whatsapp
@@ -512,7 +504,7 @@ tmux attach -t nucleus-distiller          # daily distillation pass
 ./tools/launchd/install.sh --uninstall
 
 # Manually trigger a scheduled job (re-uses the launchd-configured environment)
-launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.distiller       # daily pass (prunes diaries + writes memory/vault)
+launchctl kickstart -k gui/$(id -u)/${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}.vault-check     # runs the check only when its cron is due
 
 # Force a stuck per-chat session to respawn fresh (next message cold-spawns,
 # but with --resume so prior turns are still there)
@@ -885,7 +877,8 @@ The dashboard's operator access page (`/operator`) and its unlock, the
 stays and keeps its unit. Round 9 deletes no diary file: the diaries
 under `memory/diaries/` are still written, and the distiller still
 deletes a day older than today that holds only routine entries, as
-before.
+before. (2026-12-20: round 15 removed the distiller; no code deletes a
+diary file any more.)
 
 Follow the steps in this order. The old dashboard keeps running and
 reading the unlock's files until the new one is installed, so nothing is
@@ -1032,7 +1025,7 @@ unit changes.
 
 - In `nucleus.toml`, delete the `[distiller]` section with everything
   under it (`cron`, or the older `model`). No code read it; the
-  distiller runs on its job's schedule. A file that still has the
+  distiller ran on its job's schedule (round 15 removed it). A file that still has the
   section, even an empty one, loads with one warning line (`warning:
   ignoring the removed [distiller] section in nucleus.toml`) until it is
   removed. `[gmail] metabolism_cron` and
@@ -1749,6 +1742,57 @@ root. Each block works in bash and in zsh. No step deletes a data file.
     there prints the changed files and ends with exit code 1), so the
     code the bot runs is the same as at the end of round 13. `build.sh`
     does not restart it.
+
+### Install round 15 (2026-12-20)
+
+Round 15 removed the brain-dump pipeline of the WhatsApp bot and the
+distiller (ADR-052, fifteenth round). The steps run once on each machine,
+in this order, from the workspace root. No step deletes a data file.
+
+1. **Remove the distiller job**, before the install, for the reason given
+   in step 1 of "Install round 14". The installer checks the files and the
+   loaded job before it stops or deletes anything; add `--dry-run` to see
+   what it would do.
+
+   On a Mac: `./tools/launchd/install.sh --remove-job distiller`
+
+   On Linux: `./tools/systemd/install.sh --remove-job distiller`
+
+   It ends with exit code 0; it prints `already removed:` when the job was
+   not there. Do not go on after an error.
+2. **Install the new code:** `./tools/build.sh`. The web app does not
+   change.
+3. **Close the two tmux sessions that nothing uses any more**, if they
+   exist. The new bot does not close the brain-dump session at its start:
+
+   ```sh
+   tmux kill-session -t =nucleus-whatsapp-braindump
+   tmux kill-session -t =nucleus-distiller
+   ```
+4. **Restart the WhatsApp bot:** `./tools/restart-bots.sh`. The bot runs
+   the code it loaded at its start, so until then it still files brain
+   dumps.
+5. **Check.** `./target/release/nucleus distiller` prints the usage text
+   and ends with an error. `./target/release/nucleus deploy units check`
+   reports that the templates match. `memory/whatsapp.log` shows the bot
+   connected, and it answers a message in its DM or group.
+6. **Delete the settings nothing reads.** In `.env`:
+   `WHATSAPP_BRAINDUMP_GROUP_NAMES`, `WHATSAPP_BRAINDUMP_CHAT_IDS` and
+   `NUCLEUS_PERSONA_WHATSAPP_BRAINDUMP`. In `nucleus.toml`: `retain_days`
+   under `[diary]` (one warning line until then), any `[distiller]`
+   section, and any brain-dump text under `[whatsapp.texts]`
+   (`received`, `transcribing`, `interpreting`, `applying`, `correcting`,
+   `nothing_to_file`, `not_understood`, `plan_*`, `interpret_failed`,
+   `apply_failed`). Keep the four retired names in `[vault_check]
+   source_vocabulary`: existing notes carry them. Keep `[diary] root`.
+
+The bot ignores messages in the brain-dump group and sends nothing to it;
+the group can be deleted in WhatsApp. These stay on disk and no code reads
+them: `memory/distiller.log`, `memory/diaries/distiller/`, the
+`_pending.md` files in the diary folders, the tables `pending_plans` and
+`pending_classifications` in `memory/whatsapp.db`, and the distiller's
+rows in `memory/chore_state.db`. A diary file is no longer deleted
+automatically.
 
 ### Remove retired settings
 

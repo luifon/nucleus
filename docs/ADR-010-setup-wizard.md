@@ -1,5 +1,8 @@
 # ADR-010 — Setup wizard: guided one-shot Nucleus install
 
+2026-12-20 (ADR-052, fifteenth round): the `distiller` job was removed; the
+text below still lists it as written.
+
 **Status:** Proposed (2026-05-18)
 
 > **Post-ADR-015/016/017 reframing (2026-05-24).** When this lands, the

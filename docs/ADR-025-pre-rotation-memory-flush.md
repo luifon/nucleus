@@ -1,5 +1,9 @@
 # ADR-025 — Pre-rotation memory flush: persist before the 4 am recycle
 
+2026-12-20 (ADR-052, fifteenth round): the DURABLE section (the memory
+flush) and its diary entry were removed. The summary turn, its diary entry
+and the compaction stay.
+
 Date: 2026-07-18
 Status: accepted + built (2026-07-18); the rotation became a compaction in
 place on 2026-10-15 (next section). Amended 2026-12-08 (ADR-052, seventh

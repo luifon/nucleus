@@ -1,5 +1,8 @@
 # ADR-018 — WhatsApp media + personal document library (local library)
 
+2026-12-20 (ADR-052, fifteenth round): the brain-dump role was removed. The
+DM and the group archive files as before.
+
 **Status:** Accepted (shipped 2026-06-12) — third revision; supersedes the
 encrypted-Drive draft (2026-06-01), which superseded the vault-binding draft.
 **Date:** 2026-06-12

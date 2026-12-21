@@ -1,5 +1,8 @@
 # ADR-005b — WhatsApp DM mode (operator-only, conversational)
 
+2026-12-20 (ADR-052, fifteenth round): the brain-dump group and its persona
+context were removed. The DM mode is unchanged.
+
 **Status:** Accepted (2026-05-19) — Implemented (2026-05-19)
 **Addendum to:** [[ADR-005]] — second brain / PARA vault
 **Sibling of:** [[ADR-005a]] — brain-dump review-before-apply

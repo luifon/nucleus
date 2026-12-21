@@ -1,5 +1,9 @@
 # ADR-033 — Conversational turn engine and background task ledger
 
+2026-12-20 (ADR-052, fifteenth round): the brain-dump flow, its `braindump`
+session kind and `ack.ts` were removed. The turn engine and the tasks are
+unchanged.
+
 **Status:** Accepted (2026-09-24) — Implemented (2026-09-24), live verification pending.
 Revised the same day after an adversarial review (security model for tasks,
 idempotent delivery, atomic restart handling, typed input for every prompt,

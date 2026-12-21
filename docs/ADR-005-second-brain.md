@@ -1,5 +1,9 @@
 # ADR-005 — T3 = PARA-Organized Second Brain in Obsidian
 
+2026-12-20 (ADR-052, fifteenth round): the brain-dump pipeline and the
+distiller were removed. The vault layout and its rules (CLAUDE.md Rule 9)
+stay; sessions write the notes.
+
 **Status:** Accepted (2026-05-14)
 
 ## Context

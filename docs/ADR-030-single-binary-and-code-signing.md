@@ -1,5 +1,8 @@
 # ADR-030 — One signed binary, one permanent permission grant
 
+2026-12-20 (ADR-052, fifteenth round): `distiller` is no longer a subcommand
+of the binary.
+
 **Status:** Accepted (2026-09-09) — Implemented (2026-09-09)
 
 **Builds on:**

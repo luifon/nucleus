@@ -1,5 +1,8 @@
 # ADR-014 — Obsidian vault customization for read-mostly operator use
 
+2026-12-20 (ADR-052, fifteenth round): the brain-dump pipeline named below
+was removed; sessions write the notes. The vault customization is unchanged.
+
 **Status:** Accepted (2026-05-23) — Implemented (2026-05-23)
 
 ## Context
