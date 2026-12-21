@@ -2,8 +2,15 @@
 
 2026-12-21: [[ADR-055]] changed the folder structure that this ADR calls
 locked. `0-Inbox` is gone, with its icon and the "Recent inbox" section, and
-`6-Pages` has the place and the color of `6-Slipbox`. The current tables are in the
-`obsidian-tweaks` skill.
+`6-Pages` has the place and the color of `6-Slipbox`.
+
+2026-12-21, later: the `obsidian-tweaks` skill named below was removed from
+this repository. The skill `obsidian` of the operator's agents repository
+replaces it and holds the current tables. Since this ADR, the vault's folder
+colors changed: `nucleus-terminal.css` and `nucleus-folder-depth.css` color
+the folder names, `nucleus-para-colors.css` is off, and `graph.json` uses the
+same colors. The rainbow palette below is history; `nucleus-polish.css` still
+uses it for callouts.
 
 2026-12-20 (ADR-052, fifteenth round): the brain-dump pipeline named below
 was removed; sessions write the notes. The vault customization is unchanged.

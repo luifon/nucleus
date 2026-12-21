@@ -195,7 +195,8 @@ review process:
 3. **Color palette is locked.** Near-black `#0a0a0a` background, amber
    accent `#e6b450` (matches ADR-014's polish snippet), text in
    `var(--text-normal)` / faint variants. Status colors borrow from
-   the locked PARA rainbow (ADR-014, `obsidian-tweaks` skill table).
+   the locked PARA rainbow (ADR-014; the `obsidian-tweaks` skill that
+   held its table was removed on 2026-12-21).
 4. **Terminal-flavor flourishes** stay. ASCII brackets (`[nucleus]`,
    `┌──`, `▸`), bracketed-uppercase status pills (`[OK]`, `[DOWN]`,
    `[FIRING]`), monospace tabular numerals.

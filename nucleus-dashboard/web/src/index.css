@@ -16,7 +16,7 @@
   --color-nucleus-faint: #707070;
   --color-nucleus-accent: #e6b450;
 
-  /* PARA-rainbow status colors (ADR-014 obsidian-tweaks skill table). */
+  /* PARA-rainbow status colors (the palette of ADR-014). */
   --color-status-ok: #1e8449;
   --color-status-warn: #e6b450;
   --color-status-down: #c0392b;
