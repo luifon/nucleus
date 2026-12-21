@@ -711,7 +711,8 @@ before Syncthing starts: the older version has no rule for the accounts, and
 its `vault-sync stignore` removes rules that were written by hand inside the
 block, so do not run it. Put the copy of `memory/vault_check.db` from
 `memory/backups/pre-install-<date>/` back (the older version refuses the
-migrated file), check out the commit named in `PREVIOUS_COMMIT` in that folder
+migrated file) after deleting `memory/vault_check.db-wal` and
+`memory/vault_check.db-shm`, check out the commit named in `PREVIOUS_COMMIT` in that folder
 and run `./tools/build.sh --no-job-check`. Then do steps 7 and 8.
 
 ## Remove features retired by ADR-052
