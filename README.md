@@ -77,24 +77,25 @@ reaper keeps the tmux server tidy.
 - **An Obsidian vault, PARA-organized** — required for the vault search, the
   weekly vault check and the dashboard's Home page. The default vault path is
   `~/Documents/Obsidian/` (override in `nucleus.toml` under
-  `[obsidian].vault_path`). The vault MUST have these eight top-level
+  `[obsidian].vault_path`). The vault MUST have these seven top-level
   folders, each containing a list note named `<folder words> index.md`
   that describes what belongs there (a session that writes a note reads
-  these to choose the folder; a vault not yet renamed has `README.md` in their place, which
-  still works). A new note is never named `README.md` or `index.md`
-  (CLAUDE.md Rule 9):
+  these to choose the folder). A new note is never named `README.md` or
+  `index.md` (CLAUDE.md Rule 9):
   ```
   ~/Documents/Obsidian/
-  ├── 0-Inbox/Inbox index.md               capture-now-organize-later landing pad
-  ├── 1-Main-Notes/Main Notes index.md     hubs / MOCs / recurring-question answers
-  ├── 2-Daily-Notes/Daily Notes index.md   time-anchored journal (YYYY-MM-DD.md)
-  ├── 3-Projects/Projects index.md         short-term efforts with deadline + outcome
-  ├── 4-Areas/Areas index.md               ongoing responsibilities to maintain
-  ├── 5-Resources/Resources index.md       reference material on topics of interest
-  ├── 6-Slipbox/Slipbox index.md           atomic evergreen notes (Zettelkasten)
-  └── 7-Archives/Archives index.md         inactive items from the other buckets
+  ├── 1-Main-Notes/<subject>/              current-state notes; handoff/ holds the notes between sessions
+  ├── 2-Daily-Notes/                       time-anchored journal (YYYY-MM-DD.md), flat
+  │   └── _needs-me/                       tasks waiting for the operator's list; filed/ below it
+  ├── 3-Projects/<group>/<project>/        the group is Contracts, Personal or Products
+  ├── 4-Areas/<area>/                      ongoing responsibilities; Accounts is never searched or shown
+  ├── 5-Resources/<topic>/                 reference material on topics of interest
+  ├── 6-Pages/<owner>/                     every HTML page, each with a note of the same name
+  └── 7-Archives/                          inactive items, under the full path they had
   ```
-  See `docs/ADR-005-second-brain.md` for the PARA model and writing rules.
+  See `docs/ADR-055-vault-layout.md` for the layout, `docs/ADR-005-second-brain.md`
+  for the PARA model and CLAUDE.md Rule 9 for the writing rules. A vault with
+  the older folders is moved first: "Install the new vault layout" below.
 - **Optional, for WhatsApp voice memos:**
   - `brew install whisper-cpp ffmpeg`
   - Whisper model (~3GB for large-v3):
@@ -334,7 +335,7 @@ Four tiers, each with a clear lifetime:
 | **T1** Session DBs | `memory/*.db` | Per-chat continuity | The owning bot only |
 | **T1.5** Diaries | `memory/diaries/<agent>/YYYY-MM-DD.md` | Kept; no code deletes them (about 1 MB a month) | The operator and sessions, for triage |
 | **T2** Shared facts | `$NUCLEUS_TIER2_DIR/*.md` | Auto-loaded into every `claude` session | All Claude spawns |
-| **T3** Second brain | `~/Documents/Obsidian/{0-Inbox, 1-Main-Notes, 2-Daily-Notes, 3-Projects, 4-Areas, 5-Resources, 6-Slipbox, 7-Archives}/` | Forever | User browses; bots read via `--add-dir` and sessions write notes by the rules of CLAUDE.md Rule 9 (see ADR-005) |
+| **T3** Second brain | `~/Documents/Obsidian/{1-Main-Notes, 2-Daily-Notes, 3-Projects, 4-Areas, 5-Resources, 6-Pages, 7-Archives}/` | Forever | User browses; bots read via `--add-dir` and sessions write notes by the rules of CLAUDE.md Rule 9 (see ADR-055) |
 
 Nothing in Nucleus moves a fact from one tier to another. A session that
 learns a lasting fact writes it itself, to T2 or T3 (CLAUDE.md Rule 9). The
@@ -480,6 +481,7 @@ nucleus/
 - `docs/ADR-047-multi-machine-nodes.md` records the replaced node and placement design.
 - `docs/ADR-052-reduction-after-external-agent-platform.md` — what was removed on 2026-12-05 and 2026-12-06 and why, what stays in Nucleus, and the plan for moving agent functions to a self-hosted multi-agent platform
 - `docs/ADR-054-calendar-from-a-delivered-file.md` — the Home calendar tile reads a calendar file delivered into the vault's hidden `.calendar` folder when `NUCLEUS_HOME_CALENDAR_FILE` (in `.env`, beside `NUCLEUS_HOME_CALENDAR_APP`) names its full view `calendar.json`; the file's states (fresh, late, old, none), the days it does not cover, and the agents' read script `calendar-feed/agent-skill/calendar/read.py`
+- `docs/ADR-055-vault-layout.md` — the vault's seven folders (no inbox, no slipbox; project groups, current-state and handoff notes, HTML pages, mirrored archive) and what changed in the needs-me notes, the vault check, the search exclusions and the Home feeds
 - `agents.toml` — the agent registry (single source of truth); add/remove an agent by editing it
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit
 - `CLAUDE.md` — workspace-level rules auto-loaded into every claude session
@@ -558,6 +560,100 @@ launchctl bootout gui/$(id -u)/"${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}".whatsapp
 cd messaging/whatsapp && npm run discover
 # scan QR, update .env if the group changed, then re-install via install.sh
 ```
+
+## Install the new vault layout
+
+ADR-055 (2026-12-21) changed the folders of the vault. The new version reads
+and writes only the new folders, and the older version only the old ones, so
+the move of the vault and the install belong together. The steps run once, in
+this order, from the workspace root of the machine they name.
+
+1. **Stop what writes into the vault or copies it**, on every machine: the
+   filing job of the offline notes (on the machine that has it:
+   `systemctl --user stop needs-me-file-notes.path needs-me-file-notes.timer`),
+   the vault check, the WhatsApp bot and Syncthing. Close Obsidian. The
+   dashboard may keep running. Between steps 2 and 4 a task that is added
+   while the homelab is not reachable is refused, because the older version
+   finds no `0-Inbox`.
+2. **Move the vault** on one machine:
+   - `0-Inbox/Needs-me/` becomes `2-Daily-Notes/_needs-me/`, with its list
+     note and `filed/`. Move `filed/` too: Nucleus looks there for a note
+     that was written before.
+   - every other note of `0-Inbox/` and `6-Slipbox/` goes to its place by
+     CLAUDE.md Rule 9, account notes and recovery codes to
+     `4-Areas/Accounts/`; then delete the two empty folders;
+   - every project goes into a group: `3-Projects/<group>/<project>/`;
+   - HTML pages go to `6-Pages/<owner>/`, and archived items to the full path
+     they had, below `7-Archives/`.
+3. **Change `nucleus.toml`** on every machine:
+   - `[vault_check]`: delete `inbox_max_age_days` (Nucleus prints one warning
+     line until then) and take `"0-Inbox/**"` out of `orphan_exempt`. When the
+     file has its own `duplicate_exempt`, add `"**/handoff/**"`: a list in the
+     file replaces the default. Change every glob that names a moved folder;
+     it matches nothing now.
+   - `[needs_me]`: when `notes_dir` is set, change it to
+     `<vault>/2-Daily-Notes/_needs-me`. When it is not set, change nothing.
+   - `[home]`: in a widget's `filters`, replace a removed top folder. Project
+     names stay as they are, without the group.
+
+   In `.env`, change each `NUCLEUS_HOME_*_NOTE` and `NUCLEUS_HOME_*_DIR` whose
+   note or folder moved. The keys of `NUCLEUS_HOME_PROJECT_REPOS` stay the
+   project folder names.
+4. **Install the new code** on every machine that runs Nucleus:
+   `./tools/build.sh`. It copies `memory/vault_check.db` before it migrates it
+   and restarts the dashboard. The web app does not change.
+5. **Write the sync exclusions again**, on the machine where the vault was
+   moved, before Syncthing starts:
+
+   ```sh
+   ./target/release/nucleus vault-sync stignore
+   grep -nF '**/4-Areas/Accounts' ~/Documents/Obsidian/.stignore
+   ```
+
+   The second command must print a line. The block in `.stignore` names
+   credential notes by their exact path, and the move changed those paths.
+   With the old block Syncthing sends the moved notes to the other machine.
+   Lines outside the block are not changed: correct by hand each one that
+   names a moved file. The accounts area is not synced after this step.
+6. **Change the filing job**, on the machine that files the offline notes:
+   - `needs-me.toml` next to the `needs-me` program: `notes_dir` is
+     `<vault>/2-Daily-Notes/_needs-me`;
+   - `~/.config/systemd/user/needs-me-file-notes.path`: `PathChanged=` is the
+     same folder; then run `systemctl --user daemon-reload`;
+   - copy `needs-me/agent-skill/needs-me/SKILL.md` again to where its agents
+     read it.
+
+   The `needs-me` program itself needs no new build.
+7. **Start Syncthing** and wait until both machines show the vault as up to
+   date. The folder of step 6 must exist there before the next step.
+8. **Start the rest**: the filing job
+   (`systemctl --user start needs-me-file-notes.path needs-me-file-notes.timer`),
+   the vault check and the WhatsApp bot. The bot's code does not change; its
+   sessions read CLAUDE.md when they start, so a bot that was not stopped in
+   step 1 is restarted with `./tools/restart-bots.sh`. Claude Code sessions
+   that were open before the install still have the old Rule 9: start them
+   again.
+9. **Check.**
+
+   ```sh
+   ./target/release/nucleus vault-check
+   ./target/release/nucleus vault-search <a word of a moved note>
+   ./target/release/nucleus vault-search <a word of an account note>
+   ```
+
+   The first prints no line about a stale inbox and no warning about
+   `inbox_max_age_days`. The second finds the note under its new path; its
+   first run rebuilds the index. The third does not return the account note.
+   The Home page shows the active projects. A note written by hand into
+   `2-Daily-Notes/_needs-me/` is on the list within half an hour and its copy
+   is in `filed/<YYYY-MM>/`.
+
+To go back, stop the same jobs, put the vault back to the state before step 2,
+undo steps 3 and 6, and put the copy of `memory/vault_check.db` from
+`memory/backups/pre-install-<date>/` back (the older version refuses the
+migrated file). Check out the commit named in `PREVIOUS_COMMIT` in that folder
+and run `./tools/build.sh`. Then run `nucleus vault-sync stignore` before
+Syncthing starts.
 
 ## Remove features retired by ADR-052
 

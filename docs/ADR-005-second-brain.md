@@ -1,5 +1,12 @@
 # ADR-005 — T3 = PARA-Organized Second Brain in Obsidian
 
+2026-12-21: the folder layout is superseded by [[ADR-055]]. The vault has no
+`0-Inbox` and no `6-Slipbox`; `6-Pages` holds the HTML pages, projects are in
+groups, Main Notes holds current-state and handoff notes, and the archive
+keeps full paths. The PARA model and the reasons below stay; the folder
+lists, the example tree and the rules about the two removed folders describe
+the earlier layout.
+
 2026-12-20 (ADR-052, fifteenth round): the brain-dump pipeline and the
 distiller were removed. The vault layout and its rules (CLAUDE.md Rule 9)
 stay; sessions write the notes.

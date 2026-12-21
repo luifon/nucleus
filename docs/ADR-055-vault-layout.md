@@ -1,0 +1,107 @@
+# ADR-055 — The vault layout without an inbox and a slipbox
+
+Date: 2026-12-21
+Status: accepted, implemented.
+
+Supersedes the folder list, the unclassified-note rule and the Slipbox
+part of [[ADR-005]]. Changes [[ADR-035]] (search exclusions, vault check),
+[[ADR-051]] (folder of the offline notes, Projects widget) and [[ADR-014]]
+(folder names).
+
+## Context
+
+The vault had eight top folders. Two of them were hardly used: `0-Inbox`
+held a few account notes and the needs-me notes, and `6-Slipbox` held only
+its own list note. Four kinds of note had no place of their own:
+
+- The current record of a subject, which a session must read before it acts,
+  was stored in a project, in an area or in Main Notes.
+- Handoff notes between sessions were in many folders.
+- HTML pages were in project and area folders, next to notes of every kind.
+- All projects were in one list, whether they were client work, tools for
+  the operator's own use or product ideas.
+
+## Decision
+
+Seven top folders. CLAUDE.md Rule 9 has the writing rules.
+
+| Folder | Holds |
+|---|---|
+| `1-Main-Notes/<subject>/` | Current-state notes; `handoff/` below it holds the handoff notes between sessions |
+| `2-Daily-Notes/` | Daily notes, flat. One subfolder, `_needs-me/` (with `filed/` below it), holds the offline notes of the operator's list |
+| `3-Projects/<group>/<project>/` | Projects. The group is `Contracts`, `Personal` or `Products` |
+| `4-Areas/<area>/` | Responsibilities that belong to no single project. `Accounts` holds account notes and recovery codes |
+| `5-Resources/<topic>/` | Reference material |
+| `6-Pages/<owner>/` | Every HTML page, each with a note of the same name |
+| `7-Archives/` | Inactive items under the full path they had |
+
+Two rules hold for every session: it updates a current-state note when the
+note's subject changes, and it writes a handoff note at its end or before its
+context is compacted, when work stays open. No Nucleus code enforces them.
+
+A note that fits no folder is no longer put aside. The session asks the
+operator; when nobody can answer, it appends the text to the daily note of
+the day and says that the place is undecided.
+
+## What changed in Nucleus
+
+The change is a hard cut: no code reads or writes the old folders, and no
+code accepts both layouts. The vault must be moved before this version runs
+(README, "Install the new vault layout").
+
+- **Offline notes of the operator's list.** The default folder is
+  `2-Daily-Notes/_needs-me/` (`core/src/attention/remote.rs`,
+  `NOTES_FOLDER`). The program that files them reads its folder from
+  `notes_dir` in `needs-me.toml`, and the path unit watches the folder it
+  names, so both files change on the machine that files. That program needs
+  no new build: it accepts any folder.
+- **Projects of the Home page.** A project is a folder two levels below
+  `3-Projects` with a hub note. A list note of a group and a note directly
+  in `3-Projects` are not projects. The widget's `filters` and the keys of
+  `NUCLEUS_HOME_PROJECT_REPOS` still name the project folder alone, without
+  its group; two projects with one name in different groups share an entry.
+- **Recent notes** come from the folders `1-` to `6-`. As before, a path with
+  a part that starts with `_` is left out, so the notes in `_needs-me/` are
+  not recent notes. In `0-Inbox/Needs-me/` they were.
+- **Search exclusions.** The floor has a new entry, `**/4-Areas/Accounts`.
+  It covers the area and its archived path. Nothing in it is searched,
+  listed by the vault check, or opened by the dashboard. The Areas tile
+  shows the area's name with a folder link and no note, as it does for the
+  homelab area. The changed floor rebuilds the search index once, at the
+  next search.
+- **Sync exclusions.** `nucleus vault-sync stignore` writes the floor into
+  Syncthing's ignore file, so the accounts area is not synced to other
+  machines, like the homelab area. The same command lists every other
+  credential note by its exact path. Those paths change with the move, so
+  the command must run after the move and before Syncthing starts again;
+  otherwise Syncthing sends the moved credential notes to the other machine.
+- **Vault check.** The stale-inbox finding is removed, with its setting
+  `inbox_max_age_days` (an install that still has it gets one warning line),
+  its count in the report and its column in `memory/vault_check.db`
+  (migration 4; the old counts of that column are deleted, the other counts
+  of every run stay). `orphan_exempt` no longer names the inbox.
+  `duplicate_exempt` is no longer empty by default: it holds
+  `**/handoff/**`, because the handoff notes of a subject are a dated series
+  by design.
+- **Daily notes in the vault check.** Only a note directly in
+  `2-Daily-Notes/` is a daily note. The duplicate checks skip daily notes and
+  read the notes in `_needs-me/`, as they did in the old folder. The orphan
+  check exempts both.
+
+## Alternatives
+
+- **Keep `0-Inbox` for the needs-me notes only.** Rejected: sessions would go
+  on putting unclassified notes there.
+- **Exclude every folder named `accounts`.** The homelab rule works by the
+  name at any depth. `Accounts` is also an ordinary name for a project
+  folder, so the rule names the area.
+- **Accept both layouts for a while.** Rejected: a writer that falls back to
+  the old folder creates it again, and nothing files the notes in it.
+
+## Limits
+
+- `[vault_check]` lists in an installed `nucleus.toml` replace the defaults.
+  A glob that names a moved folder matches nothing until it is changed by
+  hand.
+- The names of the three groups are a rule for writers. The Home page reads
+  every folder directly below `3-Projects` as a group.

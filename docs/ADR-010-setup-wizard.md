@@ -1,5 +1,8 @@
 # ADR-010 — Setup wizard: guided one-shot Nucleus install
 
+2026-12-21: the vault folders that the wizard would create are the ones of
+[[ADR-055]], not the ones listed below.
+
 2026-12-20 (ADR-052, fifteenth round): the `distiller` job was removed; the
 text below still lists it as written.
 

@@ -1,5 +1,11 @@
 # ADR-035 — Vault search and the weekly vault check
 
+2026-12-21 (ADR-055): the vault has a new layout without an inbox. The
+stale-inbox finding and its setting `inbox_max_age_days` were removed, the
+exclusion floor also covers `4-Areas/Accounts`, only a note directly in
+`2-Daily-Notes/` counts as a daily note, and `duplicate_exempt` holds the
+handoff notes by default. The rules below are updated.
+
 2026-12-20 (ADR-052, fifteenth round): the brain-dump planner and the
 distiller, which used the search, were removed. The search and the check are
 unchanged; the check still accepts their source names, which existing notes
@@ -106,8 +112,9 @@ dashboard. Two layers, shared by search, check and the dashboard:
 - **Path globs.** A floor in code that configuration cannot remove: dot
   folders (`.obsidian/`, `.trash/`), names containing `credential`,
   `credencia`, `password`, `passwd`, `senha`, `secret`, `api-key`, `apikey`,
-  `*.pem`, `*.key`, and any folder named `homelab`, where operators keep
-  service logins. `[vault_search] exclude` adds globs (default:
+  `*.pem`, `*.key`, any folder named `homelab` and the area
+  `4-Areas/Accounts` (also in the archive), where operators keep
+  service logins and recovery codes. `[vault_search] exclude` adds globs (default:
   attachment and asset folders). Non-markdown files are never indexed.
 - **Content.** A built-in detector, also not removable:
   - well-known key formats and PEM private keys anywhere;
@@ -208,11 +215,10 @@ Findings:
 | `similar_title` | Parsed titles (frontmatter `title`, else the first H1, else the file stem) with the date removed whose word sets have Jaccard similarity ≥ 0.8. |
 | `duplicate_content` | Bodies of 60+ words whose 5-word shingle sets have estimated Jaccard ≥ 0.6 (64-hash MinHash). |
 | `broken_link` | A `[[target]]` that resolves to no file. Fenced and inline code and escaped `\[[text]]` are skipped; an alias after a pipe (including the backslash-escaped pipe used inside tables), `#heading` and `#^block` are handled; resolution follows Obsidian (case-insensitive, by file name anywhere or by path suffix; a link to an excluded file counts as resolved). When a folder that is not excluded has the target's name, the finding says so; an excluded folder is never named. |
-| `orphan` | A note no other note links to (wiki-links and relative markdown links count, including `[text](<name with spaces.md>)`). Exempt by default: `README.md`, `index.md`, `Home.md`, `_`-prefixed pipeline files, `0-Inbox`, `1-Main-Notes`, `2-Daily-Notes`, `7-Archives`. |
-| `stale_inbox` | A `0-Inbox` note older than `inbox_max_age_days` (14), by `created`, else file birth time, else mtime. `README.md` is never stale. |
+| `orphan` | A note no other note links to (wiki-links and relative markdown links count, including `[text](<name with spaces.md>)`). Exempt by default: `README.md`, `index.md`, `Home.md`, files and folders whose name starts with `_`, `1-Main-Notes`, `2-Daily-Notes`, `7-Archives`. |
 | `frontmatter` | No frontmatter block, invalid YAML, or a key from `required_frontmatter` (`created`, `source`; Rule 9.7) missing or present with no value (reported as `empty:`). Exempt by default: `README.md`, `Home.md`. |
 
-**Renamed list notes (2026-12-11).** A list note named after its folder (CLAUDE.md Rule 9.9: last word `index`, every word of the folder's name in it, so `Inbox index.md` in `0-Inbox` and `Team index.md` in `Team`) is exempt from `orphan`, `frontmatter`, `stale_inbox` and the duplicate findings in code (`is_renamed_list_note` in `core/src/vault/check.rs`), as `README.md` and `index.md` are by the default globs and by the generic-name rule. A configuration written before the rename therefore needs no new glob. A glob such as `* index.md` would also exempt ordinary notes such as `Database index.md`, which are checked like any other note.
+**Renamed list notes (2026-12-11).** A list note named after its folder (CLAUDE.md Rule 9.9: last word `index`, every word of the folder's name in it, so `Archives index.md` in `7-Archives` and `Team index.md` in `Team`) is exempt from `orphan`, `frontmatter` and the duplicate findings in code (`is_renamed_list_note` in `core/src/vault/check.rs`), as `README.md` and `index.md` are by the default globs and by the generic-name rule. A configuration written before the rename therefore needs no new glob. A glob such as `* index.md` would also exempt ordinary notes such as `Database index.md`, which are checked like any other note.
 | `unknown_source` | A `source:` value outside `source_vocabulary`, grouped by value. An entry ending in `*` is a prefix; `a+b` passes when each part does. The shipped vocabulary names only the writers Nucleus ships plus generic origins; operators add their own. |
 | `empty_file` | A 0-byte file, a note with no text after its frontmatter, or a canvas with no nodes. |
 | `oversized` | A note larger than 2 MiB; it is not read or checked. |
@@ -220,7 +226,7 @@ Findings:
 
 A `duplicate_name`, `dated_series`, `similar_title` or `duplicate_content`
 finding is suppressed when every member note matches `duplicate_exempt`
-(empty by default). The globs use the orphan-exempt matcher: a pattern
+(by default only `**/handoff/**`, ADR-055). The globs use the orphan-exempt matcher: a pattern
 without `/` matches any path component (so `contract.md` covers every
 `*/contract.md`), one with `/` matches the whole path. This keeps the
 operator's intentional repeats out of the report without a rename or a
