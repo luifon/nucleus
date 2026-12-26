@@ -33,6 +33,7 @@ Services (run by launchd):
 Operator tools:
   vault-search          FTS5 search over the Obsidian vault
   session-send          send a message into another agent session
+  whatsapp-send         queue a text message for the operator's WhatsApp DM
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   home attention        the Home attention feed as JSON
   needs-me <sub>        actions that need the operator (list|add|edit|…)
@@ -111,6 +112,7 @@ async fn run_main() -> Result<()> {
             | "home"
             | "needs-me"
             | "session-send"
+            | "whatsapp-send"
             | "secrets"
             | "deploy"
             | "instance"
@@ -132,6 +134,7 @@ async fn run_main() -> Result<()> {
         "vault-check" => vault_check::run(sub).await,
         "backup" => backup::run(sub).await,
         "session-send" => nucleus_core::cmd::session_send::run(sub).await,
+        "whatsapp-send" => nucleus_core::cmd::whatsapp_send::run(sub).await,
         "home" => nucleus_core::cmd::home::run(sub).await,
         "needs-me" => nucleus_core::cmd::attention::run(sub).await,
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
