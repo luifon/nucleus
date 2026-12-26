@@ -22,11 +22,12 @@
 //     boot sweep.
 
 import type { WAMessage } from "@whiskeysockets/baileys";
-import { classifyCaption } from "./caption.js";
+import { classifyCaption, type CaptionDecision } from "./caption.js";
 import { importResultLine } from "./doc_jobs.js";
 import type { OutboundQueueStore } from "./db.js";
 import { DocumentTransferPending, type DocRecord, type DocStore } from "./docstore.js";
 import type { JobOutcome, JobRow, JobStore } from "./jobs.js";
+import type { InboundFile } from "./operator_dm.js";
 import { fill, type BotTexts } from "./texts.js";
 
 export type MediaRole = "whatsapp-group" | "dm";
@@ -61,46 +62,53 @@ export interface MediaDeps {
   };
 }
 
-/** `replyContext`: the block naming the message this one replies to
- *  (reply_context.ts), or "" when it is not a reply; the act prompt carries
- *  it above the instruction. */
-export async function handleInboundMedia(
-  d: MediaDeps,
-  msg: WAMessage,
-  chatId: string,
-  role: MediaRole,
-  replyContext = "",
-): Promise<void> {
+/** A file from WhatsApp stored in the library, or why it was not. */
+type Archived = {
+  isImage: boolean;
+  /** As sent. */
+  caption: string;
+  /** The name the file was sent with, or one made for it. */
+  filename: string;
+  mimetype: string;
+} & (
+  | { ok: true; record: DocRecord; deduped: boolean; decision: CaptionDecision }
+  | { ok: false; reason: "too-large" | "download-failed" | "archive-failed"; note: string }
+);
+
+/** Check, download and store the file of `msg`, and start its enrichment.
+ *  Sends nothing. `note` is the text for the sender when it fails. Null
+ *  when the message has no file. */
+async function archiveMedia(d: MediaDeps, msg: WAMessage, chatId: string, role: MediaRole): Promise<Archived | null> {
   const m = msg.message;
   const docMsg = m?.documentMessage ?? m?.documentWithCaptionMessage?.message?.documentMessage;
   const imgMsg = m?.imageMessage;
   const media = docMsg ?? imgMsg;
-  if (!media) return;
+  if (!media) return null;
   const msgId = msg.key?.id ?? null;
-  const key = (purpose: string) => (msgId ? `${msgId}:${purpose}` : null);
-
-  // The exact chat the file came from; the drain re-checks it against the
-  // allowlist (an @lid DM stays @lid).
-  const reply = (body: string, source: string, purpose: string) =>
-    d.outbound.enqueue({ target: chatId, source, body: d.formatReply(body), dedupKey: key(purpose) });
 
   const isImage = !docMsg;
-  const caption = (docMsg?.caption ?? imgMsg?.caption ?? "").trim();
+  const caption = docMsg?.caption ?? imgMsg?.caption ?? "";
   const origName = docMsg?.fileName ?? null;
   const mimetype = media.mimetype ?? (isImage ? "image/jpeg" : "application/octet-stream");
+  const named = () => {
+    const decision = classifyCaption(caption.trim());
+    const localToday = new Date().toISOString().slice(0, 10);
+    const logicalName =
+      decision.name ?? (origName ? origName.replace(/\.[a-z0-9]{1,8}$/i, "") : `unnamed-${localToday}`);
+    const filename = origName ?? `${logicalName}.${isImage ? "jpg" : "bin"}`;
+    return { decision, logicalName, filename };
+  };
+  const failed = (reason: "too-large" | "download-failed" | "archive-failed", note: string): Archived =>
+    ({ ok: false, isImage, caption, filename: named().filename, mimetype, reason, note });
 
   // Size pre-check before downloading — fileLength is advisory but honest.
   const declared = Number(media.fileLength ?? 0);
   if (declared > d.mediaMaxBytes) {
-    reply(
-      fill(d.texts.fileTooLarge, {
-        mb: Math.round(declared / 1024 / 1024),
-        cap: Math.round(d.mediaMaxBytes / 1024 / 1024),
-      }),
-      "media-note",
-      "too-large",
-    );
-    return;
+    const note = fill(d.texts.fileTooLarge, {
+      mb: Math.round(declared / 1024 / 1024),
+      cap: Math.round(d.mediaMaxBytes / 1024 / 1024),
+    });
+    return failed("too-large", note);
   }
 
   let buffer: Buffer;
@@ -108,16 +116,10 @@ export async function handleInboundMedia(
     buffer = await d.download(msg);
   } catch (e) {
     d.log.error({ chatId, err: (e as Error).message }, "whatsapp: media download failed");
-    reply(fill(d.texts.downloadFailed, { error: (e as Error).message }), "media-note", "download-failed");
-    return;
+    return failed("download-failed", fill(d.texts.downloadFailed, { error: (e as Error).message }));
   }
 
-  const decision = classifyCaption(caption);
-  const localToday = new Date().toISOString().slice(0, 10);
-  const logicalName =
-    decision.name ?? (origName ? origName.replace(/\.[a-z0-9]{1,8}$/i, "") : `unnamed-${localToday}`);
-  const filename = origName ?? `${logicalName}.${isImage ? "jpg" : "bin"}`;
-
+  const { decision, logicalName, filename } = named();
   let record: DocRecord;
   let deduped = false;
   try {
@@ -136,8 +138,7 @@ export async function handleInboundMedia(
     // the transfer can finish its normal durable hand-off.
     if (e instanceof DocumentTransferPending) throw e;
     d.log.error({ chatId, err: (e as Error).message }, "whatsapp: docstore add failed");
-    reply(fill(d.texts.archiveFailed, { error: (e as Error).message }), "media-note", "archive-failed");
-    return;
+    return failed("archive-failed", fill(d.texts.archiveFailed, { error: (e as Error).message }));
   }
 
   d.log.info(
@@ -152,8 +153,94 @@ export async function handleInboundMedia(
   // commit and the enrich job) is enriched now; the job key makes a repeat
   // of this message a no-op.
   if (!decision.noEnrich && (!deduped || record.enrichStatus == null)) {
-    d.fireEnrich(record, chatId, key("enrich"));
+    d.fireEnrich(record, chatId, msgId ? `${msgId}:enrich` : null);
   }
+  return { ok: true, isImage, caption, filename, mimetype, record, deduped, decision };
+}
+
+/** What is written down for a file stored without an answer. */
+export interface StoredMedia {
+  kind: "document" | "image";
+  caption: string;
+  file: InboundFile;
+}
+
+/** Choose how a file is handled. With the DM chat session off, the
+ *  operator's file is only stored and recorded (ADR-056), and another
+ *  contact's file is left alone. Every other file takes the usual path. */
+export async function routeInboundMedia(
+  d: MediaDeps,
+  msg: WAMessage,
+  chatId: string,
+  role: MediaRole,
+  o: {
+    replyContext: string;
+    dmChatOff: () => boolean;
+    isOperator: () => Promise<boolean>;
+    record: (m: StoredMedia) => void;
+  },
+): Promise<void> {
+  if (role !== "dm" || !o.dmChatOff()) {
+    await handleInboundMedia(d, msg, chatId, role, o.replyContext);
+  } else if (await o.isOperator()) {
+    await storeMediaOnly(d, msg, chatId, o.record);
+  } else {
+    d.log.info({ chatId }, "whatsapp: DM chat session is off; media message left alone");
+  }
+}
+
+/** ADR-056: a file in the operator's DM while the chat session is off. It
+ *  is stored as `handleInboundMedia` stores it, and `record` gets what to
+ *  write down. Nothing is sent and no act or import job starts, whatever
+ *  the caption says. A file that could not be stored is recorded with the
+ *  reason. */
+async function storeMediaOnly(
+  d: MediaDeps,
+  msg: WAMessage,
+  chatId: string,
+  record: (m: StoredMedia) => void,
+): Promise<void> {
+  const a = await archiveMedia(d, msg, chatId, "dm");
+  if (!a) return;
+  if (!a.ok) d.log.error({ chatId, reason: a.reason }, "whatsapp: DM chat session is off; the file could not be stored");
+  record({
+    kind: a.isImage ? "image" : "document",
+    caption: a.caption,
+    file: {
+      docId: a.ok ? a.record.id : null,
+      name: a.filename,
+      type: a.mimetype,
+      error: a.ok ? null : a.note,
+    },
+  });
+}
+
+/** `replyContext`: the block naming the message this one replies to
+ *  (reply_context.ts), or "" when it is not a reply; the act prompt carries
+ *  it above the instruction. */
+export async function handleInboundMedia(
+  d: MediaDeps,
+  msg: WAMessage,
+  chatId: string,
+  role: MediaRole,
+  replyContext = "",
+): Promise<void> {
+  const msgId = msg.key?.id ?? null;
+  const key = (purpose: string) => (msgId ? `${msgId}:${purpose}` : null);
+
+  // The exact chat the file came from; the drain re-checks it against the
+  // allowlist (an @lid DM stays @lid).
+  const reply = (body: string, source: string, purpose: string) =>
+    d.outbound.enqueue({ target: chatId, source, body: d.formatReply(body), dedupKey: key(purpose) });
+
+  const archived = await archiveMedia(d, msg, chatId, role);
+  if (!archived) return;
+  if (!archived.ok) {
+    reply(archived.note, "media-note", archived.reason);
+    return;
+  }
+  const { isImage, record, deduped, decision } = archived;
+
   reply(
     fill(deduped ? d.texts.archivedDuplicate : d.texts.archived, {
       name: record.logicalName,

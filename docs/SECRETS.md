@@ -26,6 +26,8 @@ are doing right now, and that drifts daily. Keep those local + gitignored.
 - `NUCLEUS_WORKSPACE_ROOT` — absolute path to this repo on disk
 - `NUCLEUS_TIER2_DIR` — absolute path to shared-memory dir
 - `WHATSAPP_ALLOWED_CHAT_IDS`
+- `WHATSAPP_EXTERNAL_RECEIVER_COMMAND` — the command that receives the
+  operator's DM messages (ADR-056)
 
 Template lives in `.env.example` with placeholders.
 

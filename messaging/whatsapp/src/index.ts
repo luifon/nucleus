@@ -47,6 +47,7 @@ import {
   replyBlock,
   replyRef,
   resolveReply,
+  type ReplyContext,
   sameAccount,
   sameChat,
   type Identity,
@@ -72,17 +73,20 @@ let hasConnectedOnce = false;
 
 import { formatReply as sharedFormatReply } from "./format.js";
 import { DRAIN_WATCHDOG_MS, sweepOutboundStaging } from "./outbound.js";
-import { handleInboundMedia, type MediaDeps } from "./inbound_media_flow.js";
+import { routeInboundMedia, type MediaDeps } from "./inbound_media_flow.js";
 import { fireEnrichJob, runImportJob } from "./doc_jobs.js";
 import { JobStore, JOBS_TMUX_SESSION, startJob, withQuickWindow } from "./jobs.js";
 import { DocStore } from "./docstore.js";
 import { makeVaultManifestHook } from "./docstore_vault.js";
 import { transcribe } from "./transcribe.js";
-import { extractText, retryMessage } from "./message_content.js";
+import { extractText, isForwarded, retryMessage, unwrapped } from "./message_content.js";
 import { GroupAllowlist, pickOperatorDm, resolveQueuedTarget } from "./target_policy.js";
+import { ExternalReceiver } from "./external_receiver.js";
 import {
   WorkStore,
   admitDm,
+  dmChatOff,
+  nextBatchMs,
   isOperatorId,
   OperatorLidCache,
   OPERATOR_LID_TTL_MS,
@@ -90,6 +94,7 @@ import {
   type Arrival,
   type InputKind,
   type OperatorIds,
+  type QuotedMessage,
   storedInputKind,
 } from "./operator_dm.js";
 
@@ -109,6 +114,8 @@ const ALL_TMUX_SESSIONS = [GROUP_TMUX_SESSION, DM_TMUX_SESSION, JOBS_TMUX_SESSIO
 // socket; anything that outlives one connection (the chat engine's presence
 // updates) reads it here instead of capturing a socket that may be closed.
 let liveSock: WASocket | null = null;
+/** ADR-056: runs the external receiver; null when none is configured. */
+let receiver: ExternalReceiver | null = null;
 /** Presence on the current connection. */
 async function livePresence(state: "recording" | "composing" | "paused" | "available" | "unavailable", chatId: string): Promise<void> {
   await wa.sendPresence(liveSock, state, chatId);
@@ -341,6 +348,7 @@ async function main() {
     } catch {
       /* already closed */
     }
+    return receiver?.stop();
   }, log);
   baileysLogger = makeBaileysLogger(path.join(path.dirname(config.dbPath), "whatsapp-baileys.log"));
   supervisor = new ConnectionSupervisor(config.breaker);
@@ -613,6 +621,28 @@ async function main() {
     },
   });
 
+  // ADR-056: hand the operator's recorded DM messages to the external
+  // receiver. Independent of the WhatsApp connection.
+  if (config.externalReceiver) {
+    if ("error" in config.externalReceiver) {
+      log.error({ err: config.externalReceiver.error }, "whatsapp: external receiver not usable — its messages are kept until the setting is corrected");
+    }
+    const r = new ExternalReceiver({
+      setting: config.externalReceiver,
+      timeoutMs: config.externalReceiverTimeoutMs,
+      cwd: config.workspaceRoot,
+      store: workStore,
+      docs: docStore,
+      rules: () => secretRules.current(),
+      log,
+    });
+    receiver = r;
+    process.once("exit", () => r.kill());
+    setInterval(() => {
+      r.tick().catch((e) => log.error({ err: (e as Error).message }, "whatsapp: external receiver tick failed"));
+    }, 1_000);
+  }
+
   const inbound = new InboundGate(turnStore);
   await connect({ config, store, engine, outbound, docStore, jobStore, turnStore, inbound, drain, workStore, sent });
 }
@@ -874,11 +904,20 @@ async function connect(bot: Bot): Promise<void> {
   wa.onEvent(sock,"messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
     const accepted = messages.filter((message) => Boolean(message.key.remoteJid));
-    for (const [m, a] of stampBatch(accepted, (x) => x.messageTimestamp)) arrivals.set(m, a);
+    for (const [m, a] of stampBatch(accepted, (x) => x.messageTimestamp, nextBatchMs())) arrivals.set(m, a);
+    // ADR-056: a later message must not reach the external receiver before
+    // a direct message that is still being handled here.
+    const release = new Map<WAMessage, () => void>();
+    for (const m of accepted) {
+      if (receiver && !m.key.fromMe && chatType(m.key.remoteJid!) === "dm") {
+        release.set(m, receiver.hold(arrivals.get(m)!.atMs));
+      }
+    }
     for (const msg of accepted) {
       await handleMessage(sock, msg, bot).catch((e) => {
         log.error({ err: e?.message }, "whatsapp: handler failed");
       });
+      release.get(msg)?.();
     }
   });
 
@@ -1153,7 +1192,14 @@ async function dispatchInbound(
 
   // ADR-033: a reply carries the message it quotes; the session gets it
   // typed above the new text.
-  const replyContext = await replyContextFor(msg, chatId, bot);
+  const chatOffAtStart = role === "dm" && dmChatOff(config.workspaceRoot);
+  if (chatOffAtStart && await isOperatorId(chatId, botOperatorIds(config), pnForLid)) {
+    const arrival = arrivals.get(msg);
+    msg = unwrapped(msg, config.externalReceiver !== null);
+    if (arrival) arrivals.set(msg, arrival);
+  }
+  const reply = await replyTo(msg, chatId, bot, chatOffAtStart);
+  const replyContext = reply ? replyBlock(reply.ctx) : "";
 
   // ADR-018: inbound media (images/documents) intercepts BEFORE the
   // conversational path — media archives to the document library in every
@@ -1166,15 +1212,26 @@ async function dispatchInbound(
     msg.message?.documentWithCaptionMessage?.message?.documentMessage;
   const inboundImg = msg.message?.imageMessage;
   if (inboundDoc || inboundImg) {
-    // 2026-12-06: while the marker `memory/whatsapp-dm-chat.off` exists, a
-    // file sent in a DM is not archived and not answered here. Another
-    // program linked to the same number handles the operator's chat then,
-    // and two answers to one file must not happen.
-    if (role === "dm" && fs.existsSync(path.join(config.workspaceRoot, "memory", "whatsapp-dm-chat.off"))) {
-      log.info({ chatId }, "whatsapp: DM chat session is off; media message left alone");
-      return;
-    }
-    await handleInboundMedia(mediaDeps(sock, bot), msg, chatId, role, replyContext);
+    await routeInboundMedia(mediaDeps(sock, bot), msg, chatId, role, {
+      replyContext,
+      dmChatOff: () => dmChatOff(config.workspaceRoot),
+      isOperator: () => isOperatorId(chatId, botOperatorIds(config), pnForLid),
+      record: (m) => {
+        bot.workStore.recordInbound({
+          chatId,
+          waMsgId: msg.key.id ?? `${Date.now()}`,
+          text: m.caption,
+          inputKind: m.kind,
+          contentKind: m.kind,
+          forwarded: isForwarded(msg.message),
+          file: m.file,
+          quoted: reply && quotedMessage(reply),
+          deliver: config.externalReceiver !== null,
+          arrival: arrivals.get(msg),
+        });
+        log.info({ chatId, kind: m.kind, stored: m.file.docId !== null }, "whatsapp: DM chat session is off; file recorded");
+      },
+    });
     return;
   }
 
@@ -1218,23 +1275,27 @@ async function dispatchInbound(
   if (!text.trim()) return;
 
   const operatorDm = role === "dm" && await isOperatorId(chatId, botOperatorIds(config), pnForLid);
+  // 2026-12-06, the operator's order: while the marker file
+  // `memory/whatsapp-dm-chat.off` exists, his DM messages start no chat
+  // session turn at all (no model use). The message is stored in
+  // `work_inbound`; when an external receiver is configured, it is queued
+  // for it in the same step (ADR-056).
+  const chatOff = operatorDm && dmChatOff(config.workspaceRoot);
   if (operatorDm) {
+    const forwarded = typedKind(msg) === "forwarded";
     bot.workStore.recordInbound({
       chatId,
       waMsgId: msg.key.id ?? `${Date.now()}`,
       text,
-      inputKind: storedInputKind(inputKind === "voice", typedKind(msg) === "forwarded"),
+      inputKind: storedInputKind(inputKind === "voice", forwarded),
+      contentKind: inputKind,
+      forwarded,
+      quoted: reply && quotedMessage(reply),
+      deliver: chatOff && config.externalReceiver !== null,
       arrival: arrivals.get(msg),
     });
   }
-
-  // 2026-12-06, the operator's order: while the marker file
-  // `memory/whatsapp-dm-chat.off` exists, his DM messages start no chat
-  // session turn at all (no model use). The message is already stored in
-  // `work_inbound` above, where another session of his reads it and answers
-  // through the outbound queue. The file is checked per message, so creating
-  // or removing it needs no restart.
-  if (operatorDm && fs.existsSync(path.join(config.workspaceRoot, "memory", "whatsapp-dm-chat.off"))) {
+  if (chatOff) {
     log.info({ chatId, kind: inputKind, len: text.length }, "whatsapp: DM chat session is off; message stored only");
     return;
   }
@@ -1262,20 +1323,34 @@ function identity(config: Config): Identity {
   return { pnForLid, isOperator: operatorCheck(botOperatorIds(config), pnForLid) };
 }
 
-/** ADR-033: the block naming the message `msg` replies to, or "" when it
- *  is not a reply (reply_context.ts). */
-async function replyContextFor(msg: WAMessage, chatId: string, bot: Bot): Promise<string> {
+interface Reply {
+  msgId: string;
+  ctx: ReplyContext;
+}
+
+/** ADR-056: the quoted message as stored for the external receiver. */
+function quotedMessage(r: Reply): QuotedMessage {
+  const author = r.ctx.author === "bot" ? "bot" : r.ctx.author === "sender" ? "operator" : "unknown";
+  return { msgId: r.msgId, author, text: r.ctx.text || null };
+}
+
+/** ADR-033: the message `msg` replies to, or null when it is not a reply
+ *  (reply_context.ts). With `chatOff`, messages the chat session never got
+ *  are looked up in `work_inbound` too (ADR-056). */
+async function replyTo(msg: WAMessage, chatId: string, bot: Bot, chatOff: boolean): Promise<Reply | null> {
   const ref = replyRef(msg.message);
-  if (!ref) return "";
+  if (!ref) return null;
   const dm = chatType(chatId) === "dm";
   const id = identity(bot.config);
   const sender = msg.key.participant ?? "";
   const ctx = await resolveReply(ref, {
     sent: (msgId) => bot.sent.lookup(msgId) ?? null,
-    inbound: (msgId) =>
-      bot.turnStore
+    inbound: (msgId) => [
+      ...bot.turnStore
         .inboundByWaMsgId(msgId)
         .map((r) => ({ chatId: r.chatId, text: r.text, inputKind: r.inputKind })),
+      ...(chatOff ? bot.workStore.textsByWaMsgId(msgId) : []),
+    ],
     sameChat: (jid) => sameChat(chatId, jid, id),
     isBot: (jid) => isSelf(jid, selfIds()),
     isSender: (jid) => (sender ? sameAccount(jid, sender, id) : Promise.resolve(false)),
@@ -1285,7 +1360,7 @@ async function replyContextFor(msg: WAMessage, chatId: string, bot: Bot): Promis
     { chatId, quotedId: ref.id, source: ctx.source, author: ctx.author, chars: ctx.text.length },
     "whatsapp: message is a reply",
   );
-  return replyBlock(ctx);
+  return { msgId: ref.id, ctx };
 }
 
 /** ADR-036: `text` for a message the operator typed, `forwarded` for a

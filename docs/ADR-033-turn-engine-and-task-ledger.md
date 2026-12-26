@@ -4,6 +4,11 @@
 session kind and `ack.ts` were removed. The turn engine and the tasks are
 unchanged.
 
+2026-12-25 (ADR-056): while `memory/whatsapp-dm-chat.off` exists, the turn
+engine gets no message of the operator's DM. The message is recorded in
+`work_inbound` and, when an external receiver is configured, handed to its
+command. The bot also writes the table `external_delivery` (§4).
+
 **Status:** Accepted (2026-09-24) — Implemented (2026-09-24), live verification pending.
 Revised the same day after an adversarial review (security model for tasks,
 idempotent delivery, atomic restart handling, typed input for every prompt,

@@ -482,6 +482,7 @@ nucleus/
 - `docs/ADR-052-reduction-after-external-agent-platform.md` — what was removed on 2026-12-05 and 2026-12-06 and why, what stays in Nucleus, and the plan for moving agent functions to a self-hosted multi-agent platform
 - `docs/ADR-054-calendar-from-a-delivered-file.md` — the Home calendar tile reads a calendar file delivered into the vault's hidden `.calendar` folder when `NUCLEUS_HOME_CALENDAR_FILE` (in `.env`, beside `NUCLEUS_HOME_CALENDAR_APP`) names its full view `calendar.json`; the file's states (fresh, late, old, none), the days it does not cover, and the agents' read script `calendar-feed/agent-skill/calendar/read.py`
 - `docs/ADR-055-vault-layout.md` — the vault's seven folders (no inbox, no slipbox; project groups, current-state and handoff notes, HTML pages, mirrored archive) and what changed in the needs-me notes, the vault check, the search exclusions and the Home feeds
+- `docs/ADR-056-external-receiver-for-the-operator-dm.md` — while the DM chat session is off (`memory/whatsapp-dm-chat.off`): files are stored without an answer, and each DM message of the operator goes to the command in `WHATSAPP_EXTERNAL_RECEIVER_COMMAND` as JSON, in order and with retries
 - `agents.toml` — the agent registry (single source of truth); add/remove an agent by editing it
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit
 - `CLAUDE.md` — workspace-level rules auto-loaded into every claude session
@@ -525,6 +526,16 @@ tmux attach -t nucleus-tasks                        # watch the workers
 
 # Give the WhatsApp DM session context without a message from you (ADR-021/033)
 ./target/release/nucleus session-send --to whatsapp-dm --from main --message "<brief>"
+
+# Queue a text for the operator's own WhatsApp DM (the running bot sends it)
+./target/release/nucleus whatsapp-send --source <label> --text "<message>"
+
+# External receiver of the operator's DM (ADR-056). It works while this file
+# exists, with WHATSAPP_EXTERNAL_RECEIVER_COMMAND set in .env; a change of
+# .env needs a bot restart, the file does not.
+touch memory/whatsapp-dm-chat.off
+# Messages the receiver has not accepted yet, with the last error
+sqlite3 -readonly memory/whatsapp.db "select inbound_id, attempts, last_error from external_delivery where status = 'pending'"
 
 # Find vault notes by content (ADR-035; the index refreshes on every run)
 ./target/release/nucleus vault-search "weekly review" --bucket 3-Projects

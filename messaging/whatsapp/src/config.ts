@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolvePersona } from "./persona.js";
 import { textsFrom } from "./texts.js";
+import { RECEIVER_ENV_KEY, parseReceiverCommand } from "./external_receiver.js";
 
 /** Minimal TOML reader — supports tables (dotted names nest), arrays of
  * tables (`[[a.b]]`), scalars, single-line AND multi-line string arrays.
@@ -210,6 +211,11 @@ export interface Config {
   breaker: import("./breaker.js").BreakerConfig;
   /** ADR-033 turn engine knobs ([whatsapp.turns] in nucleus.toml). */
   turns: import("./chat_engine.js").TurnsConfig;
+  /** ADR-056: the command that receives the operator's DM messages while the
+   *  chat session is off (WHATSAPP_EXTERNAL_RECEIVER_COMMAND); null = none. */
+  externalReceiver: import("./external_receiver.js").ReceiverSetting;
+  /** Time limit of one run ([whatsapp.external_receiver] timeout_secs). */
+  externalReceiverTimeoutMs: number;
   /** ADR-027 amendment: link knobs ([whatsapp.link] in nucleus.toml). */
   link: LinkConfig;
   /** ADR-033: the `nucleus` binary (tasks CLI, skill review). */
@@ -285,6 +291,8 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     jobsDbPath: path.join(workspaceRoot, "memory/jobs.db"),
     breaker: breakerConfig(parsed.whatsapp?.breaker ?? {}),
     turns: turnsConfig(parsed.whatsapp?.turns ?? {}, parsed.whatsapp?.texts ?? {}),
+    externalReceiver: parseReceiverCommand(process.env[RECEIVER_ENV_KEY]),
+    externalReceiverTimeoutMs: receiverTimeoutMs(parsed.whatsapp?.external_receiver ?? {}),
     link: linkConfig(parsed.whatsapp?.link ?? {}),
     nucleusBin: findNucleusBin(workspaceRoot),
     // The same decision as every other reader (instance.ts markedTest, TOML
@@ -320,6 +328,12 @@ export function turnsConfig(
     permissionStallMs: (pos(t.permission_stall_secs) ?? 120) * 1000,
     texts: textsFrom(texts),
   };
+}
+
+/** [whatsapp.external_receiver] timeout_secs, default 60. */
+export function receiverTimeoutMs(t: Record<string, unknown>): number {
+  const v = t.timeout_secs;
+  return (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 60) * 1000;
 }
 
 /** ADR-027 amendment: sent-message retention for retry requests and the WA

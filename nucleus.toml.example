@@ -255,6 +255,11 @@ progress_max_chars = 280
 turn_ceiling_hours = 6
 permission_stall_secs = 120
 
+# ADR-056: the time limit of one run of the external receiver's command. The
+# command itself is WHATSAPP_EXTERNAL_RECEIVER_COMMAND in .env.
+[whatsapp.external_receiver]
+timeout_secs = 60
+
 # ADR-033 fixed texts the WhatsApp bot sends (English by default). Every key
 # is optional; the full list and the defaults are in
 # messaging/whatsapp/src/texts.ts (keys in snake_case here). Placeholders in

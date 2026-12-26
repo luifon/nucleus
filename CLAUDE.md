@@ -396,6 +396,15 @@ JSON-parsed numbers.
   everything through `outbound_queue`. The document-job replies use the queue
   too. Do not add direct `sock.sendMessage` calls or request/response asks to
   those paths.
+- While `memory/whatsapp-dm-chat.off` exists, the operator's DM messages do
+  not reach the turn engine (ADR-056): text, voice transcripts and files
+  (stored in the document library) are recorded in `work_inbound` without an
+  answer, and the external receiver's command
+  (`WHATSAPP_EXTERNAL_RECEIVER_COMMAND` in `.env`) gets each one as JSON on
+  standard input, in order, until it exits with 0. The queue is
+  `external_delivery` in `memory/whatsapp.db`; only the bot writes it. The
+  receiver answers with `nucleus whatsapp-send`. Tracked files call it "the
+  external receiver", never by its name.
 - Every prompt Nucleus puts into a session is TYPED (plain prompt), in Rust
   and TypeScript alike; there is no paste path. Agent messages are typed
   inside the code-owned envelope (`agent_msg::envelope` / `agentEnvelope`),

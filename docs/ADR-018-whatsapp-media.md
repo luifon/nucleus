@@ -3,6 +3,11 @@
 2026-12-20 (ADR-052, fifteenth round): the brain-dump role was removed. The
 DM and the group archive files as before.
 
+2026-12-25 (ADR-056): while `memory/whatsapp-dm-chat.off` exists, a file in
+the operator's DM is archived without a reply and without an act or import
+job, recorded in `work_inbound`, and handed to the external receiver when one
+is configured. "Inbound" below describes the path with the chat session on.
+
 **Status:** Accepted (shipped 2026-06-12) — third revision; supersedes the
 encrypted-Drive draft (2026-06-01), which superseded the vault-binding draft.
 **Date:** 2026-06-12

@@ -156,6 +156,8 @@ test("operator DM text retains its arrival metadata and is deduplicated", () => 
     waMsgId: "message",
     text: "#3 quoted or forwarded message",
     inputKind: "forwarded" as const,
+    contentKind: "text" as const,
+    forwarded: true,
     arrival,
   };
   assert.equal(store.recordInbound(input), true);
