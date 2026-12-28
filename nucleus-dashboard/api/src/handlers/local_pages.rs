@@ -91,8 +91,9 @@ pub const STATIC_FRAME: StaticFrame = static_frame!("allow-scripts");
 /// The frame of a static page with `new_tab_links = true`. `allow-popups`
 /// lets a link with `target="_blank"` (and a script's `window.open`) open a
 /// tab; `allow-popups-to-escape-sandbox` gives that tab no sandbox, because
-/// with the page's sandbox the site there would have an opaque origin and
-/// get none of its cookies.
+/// with the page's sandbox the site there has an opaque origin and the
+/// page's other restrictions: its scripts cannot use its cookies or storage
+/// and its forms do not work.
 pub const NEW_TAB_FRAME: StaticFrame = static_frame!("allow-scripts allow-popups allow-popups-to-escape-sandbox");
 
 /// The Content-Security-Policy of every answer of the file route, except the

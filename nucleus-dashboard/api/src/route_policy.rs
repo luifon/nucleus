@@ -43,8 +43,9 @@ pub enum Class {
 
 /// The layer of every [`Class::Read`] route: a cross-site request
 /// (`Sec-Fetch-Site` or `Origin`, `handlers::same_origin`) is refused with
-/// 403 before the handler runs. A request with neither header (curl on the
-/// tailnet) is not a browser request and passes.
+/// 403 before the handler runs. A request with neither header passes: curl
+/// on the tailnet, or a GET navigation (or a GET for an image, a script or a
+/// stylesheet without CORS) over plain http to another host.
 async fn require_same_site(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::response::IntoResponse;
     match crate::handlers::same_origin::cross_site_reason(req.headers()) {
