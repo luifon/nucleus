@@ -4,10 +4,12 @@
 
 use axum::http::{header, HeaderMap};
 
-/// Why a request is cross-site, or `None` when it is not. `Sec-Fetch-Site`
-/// is sent by every current browser; `Origin` covers the rest. A request
-/// with neither (curl on the tailnet) is not a browser request and carries
-/// no ambient credentials to abuse.
+/// Why a request is cross-site, or `None` when it is not. Every current
+/// browser sends `Sec-Fetch-Site` to https and loopback addresses. Without
+/// it, `Origin` covers requests other than a GET navigation (and other than
+/// a GET for an image, a script or a stylesheet without CORS), which carry no
+/// `Origin`. A request with neither header passes: curl on the tailnet, or
+/// such a GET over plain http to another host.
 pub(crate) fn cross_site_reason(headers: &HeaderMap) -> Option<String> {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if !matches!(site, "same-origin" | "none") {

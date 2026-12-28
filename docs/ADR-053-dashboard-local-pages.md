@@ -13,7 +13,9 @@ ADR says about the device and unlock cookies describes the removed
 implementation.
 Amended 2026-12-27: the setting `new_tab_links` lets the links of one static
 page open a new browser tab ("Links that open a new tab" below). Every page
-without the setting keeps the frame and the headers it had.
+without the setting keeps the frame and the headers it had. In this ADR a
+page "with the setting" has the value `true`; the value `false` is the same
+as a missing key, "without the setting".
 
 ## Context
 
@@ -300,34 +302,40 @@ written once on the server (`handlers::local_pages::static_frame!`), which
 makes the header from them and sends them to the web app in the list.
 
 `allow-popups-to-escape-sandbox` is needed because a new tab otherwise
-inherits the page's sandbox: the site in it would have an opaque origin and
-get none of its cookies, so a site where the operator is signed in would
-show him as signed out. With the flag the tab gets the cookies that a link
-from another site gets: `SameSite=Lax` ones, and not `SameSite=Strict` ones
-in the first request.
+inherits the page's sandbox: the site opened in it has an opaque origin and
+the page's other restrictions, so its scripts cannot use its cookies or
+storage and its forms do not work. With the flag the tab gets the cookies
+that a link from another site gets: `SameSite=Lax` ones, and not
+`SameSite=Strict` ones in the first request.
 
 What the setting gives a page:
 
 - After a click, the page can open any address in a new tab, the
-  dashboard's own pages included. The new tab has no sandbox. The address
-  can carry data that the page's scripts can read: the page's own files and
-  its own URL with the grant.
+  dashboard's own pages included. The new tab has no sandbox, except a tab
+  opened on a file under `/local-pages`, whose own header has the `sandbox`
+  directive. The address can carry data that the page's scripts can read:
+  the page's own files and its own URL with the grant.
 - The sandbox does not require a click. Only the browser's popup blocker
   does, and only with its default setting for the dashboard's site: when
   popups are allowed for that site, a script of the page can open tabs
   whenever the page is shown.
 - A tab that a script opens without `noopener` leaves the page a handle to
   it. With the handle the page can navigate that tab again later, also after
-  another site has loaded in it. A link with `target="_blank"` leaves no
-  handle unless it has `rel="opener"`.
+  another site has loaded in it. A site that sends
+  `Cross-Origin-Opener-Policy` can end that handle. A link with
+  `target="_blank"` leaves no handle unless it has `rel="opener"`.
 
 What stays refused, as for every static page: the dashboard's origin,
 cookies, storage and page (no `allow-same-origin`), navigating the
 dashboard's page (no `allow-top-navigation` of any form), forms (no
 `allow-forms`), dialogs (no `allow-modals`), and `fetch` (`connect-src
-'none'`). A new tab that the page opens on a read route of the dashboard is a
-cross-site request (`Sec-Fetch-Site: cross-site`), which the route refuses
-with 403.
+'none'`).
+
+A new tab that the page opens on a read route of the dashboard is a
+cross-site request, which the route refuses with 403 when the browser sends
+`Sec-Fetch-Site: cross-site`. Browsers send that header to https and loopback
+addresses. Over plain http to another host there is no such header and the
+route answers; the page still cannot read the answer.
 
 The setting is per page because the other pages do not need it. A live
 page's sandbox does not change; its line above the frame has a new-tab link
