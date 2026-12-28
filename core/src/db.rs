@@ -2,7 +2,15 @@
 
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::{ConnectOptions, Connection};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// How long a connection of [`open`] waits for a lock: SQLite's busy timeout,
+/// and the wait of [`switch_to_wal`].
+const BUSY_LIMIT: Duration = Duration::from_secs(5);
+/// The pause between two tries of [`switch_to_wal`].
+const WAL_RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 /// The checks before a workspace database is opened: the old deployment
 /// state ([`crate::legacy_state`]) and the schema fence
@@ -19,12 +27,20 @@ pub async fn admit(path: &Path) -> Result<()> {
 /// migrated is refused before anything is written
 /// (`crate::migrate::fence_file`).
 ///
-/// `busy_timeout`: several independent processes share files under
-/// `memory/` (the task, backup and vault-check jobs write into whatsapp.db's
-/// outbound_queue while the TS bot drains it; the dashboard reads everyone's
-/// DBs). SQLite's
+/// `busy_timeout` ([`BUSY_LIMIT`]): several independent processes share files
+/// under `memory/` (the task, backup and vault-check jobs write into
+/// whatsapp.db's outbound_queue while the TS bot drains it; the dashboard
+/// reads everyone's DBs). SQLite's
 /// default is fail-fast on a held write lock — 5s of retry absorbs any
 /// realistic cross-process contention at this scale (ADR-020).
+///
+/// The timeout does not cover the switch of a database to WAL mode.
+/// `PRAGMA journal_mode = WAL` starts a read transaction and then changes it
+/// to a write transaction, and SQLite waits for a lock only when no
+/// transaction is open. Two processes that create the same file at the same
+/// moment would therefore get "database is locked" at once. The switch has
+/// its own wait ([`switch_to_wal`]) and runs before the pool is opened. The
+/// mode is stored in the file, so the pool's connections find it there.
 pub async fn open(path: &Path) -> Result<SqlitePool> {
     open_with_permissions(path, false, true).await
 }
@@ -90,8 +106,8 @@ async fn open_with_permissions(path: &Path, private: bool, create: bool) -> Resu
         .filename(path)
         .create_if_missing(create)
         .foreign_keys(true)
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .busy_timeout(std::time::Duration::from_secs(5));
+        .busy_timeout(BUSY_LIMIT);
+    switch_to_wal(path, &opts, BUSY_LIMIT).await?;
     let pool = SqlitePoolOptions::new().connect_with(opts).await?;
     // Review H1/L5: a database in memory/ gets the policy's mode and group
     // (SQLite created it under the umask; its -wal/-shm follow its mode).
@@ -99,6 +115,41 @@ async fn open_with_permissions(path: &Path, private: bool, create: bool) -> Resu
         tracing::warn!(db = %path.display(), err = %format!("{e:#}"), "db: the database's mode or group");
     }
     Ok(pool)
+}
+
+/// Put the database at `path` in WAL mode, on one connection with the pool's
+/// options `opts` that is closed again. While another connection holds a
+/// lock (`SQLITE_BUSY`, which SQLite can return at once for this statement,
+/// see [`open`]), the statement runs again, until `limit` has passed since
+/// the start; then its error is returned. A database already in WAL mode is
+/// not written.
+async fn switch_to_wal(path: &Path, opts: &SqliteConnectOptions, limit: Duration) -> Result<()> {
+    let start = Instant::now();
+    let mut conn = opts.clone().busy_timeout(limit).connect().await?;
+    let mode = loop {
+        let result = sqlx::query_scalar::<_, String>("PRAGMA journal_mode = WAL").fetch_one(&mut conn).await;
+        match result {
+            Err(e) if is_busy(&e) && start.elapsed() < limit => {
+                tokio::time::sleep(WAL_RETRY_PAUSE).await;
+                // SQLite may itself wait in the next try: only for the time left.
+                let left = limit.saturating_sub(start.elapsed()).as_millis();
+                sqlx::query(&format!("PRAGMA busy_timeout = {left}")).execute(&mut conn).await?;
+            }
+            other => break other,
+        }
+    };
+    let closed = conn.close().await;
+    let mode = mode.with_context(|| format!("switching {} to WAL mode", path.display()))?;
+    closed?;
+    anyhow::ensure!(mode.eq_ignore_ascii_case("wal"), "{} is in journal mode `{mode}`, not in WAL mode", path.display());
+    Ok(())
+}
+
+/// `SQLITE_BUSY` or one of its extended codes (the low byte is the primary
+/// code).
+fn is_busy(e: &sqlx::Error) -> bool {
+    const SQLITE_BUSY: i32 = 5;
+    e.as_database_error().and_then(|d| d.code()).and_then(|c| c.parse::<i32>().ok()).is_some_and(|c| c & 0xff == SQLITE_BUSY)
 }
 
 /// Open an EXISTING SQLite DB read-only; errors if it's missing. For DBs
@@ -159,4 +210,109 @@ pub async fn open_immutable(path: &Path) -> Result<SqlitePool> {
         .read_only(true)
         .immutable(true);
     Ok(SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    async fn mode(pool: &SqlitePool) -> String {
+        sqlx::query_scalar("PRAGMA journal_mode").fetch_one(pool).await.unwrap()
+    }
+
+    /// Several openers of one new file at the same moment, each with its
+    /// own pool, like several processes that start together: all of them
+    /// open it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_opens_of_a_new_database_all_succeed() {
+        const OPENERS: usize = 6;
+        let started = Instant::now();
+        let t = tempfile::tempdir().unwrap();
+        for round in 0..300 {
+            let path = Arc::new(t.path().join(format!("{round}.db")));
+            let barrier = Arc::new(tokio::sync::Barrier::new(OPENERS));
+            let tasks: Vec<_> = (0..OPENERS)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        let pool = open(&path).await?;
+                        let mode = mode(&pool).await;
+                        pool.close().await;
+                        anyhow::Ok(mode)
+                    })
+                })
+                .collect();
+            for task in tasks {
+                match task.await.unwrap() {
+                    Ok(mode) => assert_eq!(mode, "wal"),
+                    Err(e) => panic!("round {round}, {} ms after the start: {e:#}", started.elapsed().as_millis()),
+                }
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_existing_database_in_another_mode_is_put_in_wal_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("a.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (x); INSERT INTO t VALUES (7)").unwrap();
+        drop(conn);
+        let pool = open(&path).await.unwrap();
+        assert_eq!(mode(&pool).await, "wal");
+        let x: i64 = sqlx::query_scalar("SELECT x FROM t").fetch_one(&pool).await.unwrap();
+        assert_eq!(x, 7);
+        pool.close().await;
+    }
+
+    /// Another connection holds a lock for longer than the limit: the error
+    /// names the file and comes after the limit. After the lock is released
+    /// the switch succeeds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_switch_to_wal_ends_with_an_error_after_its_limit() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("held.db");
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("CREATE TABLE t (x)").unwrap();
+        let opts = SqliteConnectOptions::new().filename(&path);
+        let limit = Duration::from_millis(300);
+        // IMMEDIATE: a reader is admitted, so SQLite returns BUSY at once.
+        // EXCLUSIVE: SQLite itself waits first.
+        for begin in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+            holder.execute_batch(begin).unwrap();
+            let start = Instant::now();
+            let e = tokio::time::timeout(Duration::from_secs(5), switch_to_wal(&path, &opts, limit))
+                .await
+                .expect("the wait ends")
+                .unwrap_err();
+            let took = start.elapsed();
+            assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(2), "{begin}: {took:?}");
+            assert!(is_busy(e.downcast_ref::<sqlx::Error>().unwrap()), "{begin}: {e:#}");
+            assert!(e.to_string().contains("held.db"), "{begin}: {e:#}");
+            holder.execute_batch("ROLLBACK").unwrap();
+        }
+        switch_to_wal(&path, &opts, limit).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_that_must_exist_is_not_created() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("missing.db");
+        assert!(open_private_existing(&path).await.is_err());
+        assert!(!path.exists());
+    }
+
+    /// A database in memory cannot be in WAL mode, and that is no lock: the
+    /// error comes at once and names the mode.
+    #[tokio::test]
+    async fn another_mode_is_an_error_that_names_it() {
+        let opts = SqliteConnectOptions::new().in_memory(true);
+        let start = Instant::now();
+        let e = switch_to_wal(Path::new("m.db"), &opts, BUSY_LIMIT).await.unwrap_err();
+        assert!(e.to_string().contains("`memory`"), "{e:#}");
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 }
