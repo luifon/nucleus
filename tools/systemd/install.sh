@@ -48,7 +48,7 @@ DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 # `/.`) is removed. `..` components are kept and symbolic links are not
 # resolved.
 DEST="$(printf '%s\n' "$DEST" | tr -s /)"
-while [[ "$DEST" == */./* ]]; do DEST="${DEST//\/.\//\/}"; done
+while [[ "$DEST" == */./* ]]; do DEST="${DEST//\/.\///}"; done
 DEST="${DEST%/.}"
 GENERATED_TAG="GENERATED from tools/jobs.toml"
 
