@@ -2,8 +2,9 @@
 //! frontmatter, title, headings, tags, and `[[wiki-links]]`.
 //!
 //! Code is removed before links, headings and inline tags are read: fenced
-//! blocks (``` and ~~~, closed by a fence of the same character and at
-//! least the same length) and inline code spans. A `[[link]]` inside code
+//! blocks (``` and ~~~ at any indentation or after list markers, closed by a
+//! fence of the same character and at least the same length) and inline code
+//! spans. A `[[link]]` inside code
 //! is an example, not a link. Code is replaced with spaces, not deleted,
 //! so line numbers stay correct.
 
@@ -141,43 +142,74 @@ pub fn split_frontmatter(text: &str) -> (Option<&str>, &str, usize) {
     (None, text, 0)
 }
 
-/// Replace fenced code blocks and inline code spans with spaces.
+/// Replace fenced code blocks and inline code spans with spaces. Every line
+/// keeps its number of characters.
+///
+/// A fence opens and closes at any indentation, because the content of a
+/// list item is indented by the width of its markers. It also opens on a
+/// list item's marker line (`- ~~~`).
 pub fn strip_code(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut fence: Option<(char, usize)> = None;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\n', '\r']);
         let newline = &line[content.len()..];
-        let indent = content.len() - content.trim_start_matches(' ').len();
-        let trimmed = content.trim_start_matches(' ');
-        let run_char = trimmed.chars().next();
-        let run_len = |c: char| trimmed.chars().take_while(|&x| x == c).count();
-        match fence {
+        let in_code = match fence {
             Some((c, n)) => {
-                if indent <= 3 && run_char == Some(c) && run_len(c) >= n && trimmed.trim_start_matches(c).trim().is_empty() {
+                // Only the same character, at least as long, closes it.
+                if fence_run(trim_indent(content)).is_some_and(|(rc, rn, rest)| rc == c && rn >= n && rest.trim().is_empty()) {
                     fence = None;
                 }
-                out.push_str(&blank(content));
+                true
             }
             None => {
-                if indent <= 3 && matches!(run_char, Some('`') | Some('~')) {
-                    let c = run_char.unwrap();
-                    let n = run_len(c);
-                    // A backtick fence's info string may not contain backticks.
-                    let info = &trimmed[n * c.len_utf8()..];
-                    if n >= 3 && !(c == '`' && info.contains('`')) {
-                        fence = Some((c, n));
-                        out.push_str(&blank(content));
-                        out.push_str(newline);
-                        continue;
-                    }
-                }
-                out.push_str(&strip_inline_code(content));
+                // A backtick fence's info string may not contain backticks.
+                fence = fence_run(skip_list_markers(content))
+                    .filter(|(c, _, info)| !(*c == '`' && info.contains('`')))
+                    .map(|(c, n, _)| (c, n));
+                fence.is_some()
             }
+        };
+        if in_code {
+            out.push_str(&blank(content));
+        } else {
+            out.push_str(&strip_inline_code(content));
         }
         out.push_str(newline);
     }
     out
+}
+
+fn trim_indent(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t'])
+}
+
+/// A run of three or more backticks or tildes at the start of `s`: its
+/// character, its length and the text after it.
+fn fence_run(s: &str) -> Option<(char, usize, &str)> {
+    let c = s.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = s.trim_start_matches(c);
+    let n = s.len() - rest.len();
+    (n >= 3).then_some((c, n, rest))
+}
+
+/// `line` without its indentation and the list markers at its start: `-`,
+/// `*`, `+`, or one to nine digits and `.` or `)`, each followed by a space
+/// or a tab.
+fn skip_list_markers(line: &str) -> &str {
+    let mut rest = trim_indent(line);
+    loop {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let after = match digits {
+            0 => rest.strip_prefix(['-', '*', '+']),
+            1..=9 => rest[digits..].strip_prefix(['.', ')']),
+            _ => None,
+        };
+        match after.filter(|a| a.starts_with([' ', '\t'])) {
+            Some(a) => rest = trim_indent(a),
+            None => return rest,
+        }
+    }
 }
 
 fn blank(s: &str) -> String {
@@ -453,6 +485,62 @@ mod tests {
         assert_eq!(targets, vec!["Kept", "After Code", "Visible"]);
         // Line numbers survive the stripping.
         assert_eq!(links[1].line, 10);
+    }
+
+    fn targets(text: &str) -> Vec<String> {
+        extract_links(&strip_code(text)).into_iter().map(|l| l.target).collect()
+    }
+
+    #[test]
+    fn fences_at_any_indentation_are_code() {
+        for indent in ["", "   ", "    ", "        ", "\t", "  \t"] {
+            for fence in ["```", "~~~"] {
+                let text = format!("{indent}{fence}toml\n{indent}[[models.provider]]\n{indent}{fence}\n[[After]]\n");
+                assert_eq!(targets(&text), vec!["After"], "{text:?}");
+            }
+        }
+        // The closing fence may have less or more indentation than the opening one.
+        assert_eq!(targets("    ```\n    [[In]]\n```\n[[After]]\n"), vec!["After"]);
+        assert_eq!(targets("```\n[[In]]\n        ```\n[[After]]\n"), vec!["After"]);
+        assert_eq!(targets("  ~~~\n  [[In]]\n\t~~~\n[[After]]\n"), vec!["After"]);
+    }
+
+    #[test]
+    fn a_fence_opens_on_a_list_marker_line() {
+        for marker in ["- ", "* ", "+ ", "1. ", "123456789) ", "-\t", "  - ", "\t- ", "- 1. ", "-   *  2)\t"] {
+            for fence in ["~~~", "```toml", "~~~~ md"] {
+                let close = &fence[..fence.len() - fence.trim_start_matches(['~', '`']).len()];
+                let text = format!("{marker}{fence}\n    [[In]]\n    {close}\n[[After]]\n");
+                assert_eq!(targets(&text), vec!["After"], "{text:?}");
+            }
+        }
+        // Not a list marker: no space after it, or more than nine digits.
+        for start in ["-", "1.", "1234567890. ", "a. ", "1 "] {
+            let text = format!("{start}~~~\n[[Kept]]\n");
+            assert_eq!(targets(&text), vec!["Kept"], "{text:?}");
+        }
+        // A marker does not close a fence, and neither does a shorter run,
+        // another character or a run with text after it.
+        assert_eq!(targets("- ~~~~\n  - ~~~~\n  ~~~\n  ````\n  ~~~~ x\n  [[In]]\n  ~~~~\n[[After]]\n"), vec!["After"]);
+        // Inline code on a list line is a span, not a fence.
+        assert_eq!(targets("- ```[[Span]]``` [[Same Line]]\n- `[[Code]]` [[Next Line]]\n"), vec!["Same Line", "Next Line"]);
+    }
+
+    #[test]
+    fn stripped_lines_keep_their_number_of_characters() {
+        let text = "- 1. ~~~ é\r\n\t    [[Ação]] x\r\n\t~~~  \r\n    ```toml\n    [[In]] ü\n    ```\n- `é` [[After]]\n";
+        let stripped = strip_code(text);
+        let lengths = |s: &str| s.split('\n').map(|l| l.chars().count()).collect::<Vec<_>>();
+        assert_eq!(lengths(&stripped), lengths(text));
+        let links = extract_links(&stripped);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!((links[0].target.as_str(), links[0].line), ("After", 7));
+    }
+
+    #[test]
+    fn a_table_header_in_a_fence_of_a_nested_list_item_is_not_a_link() {
+        let text = "- **Adds.**\n  - Settings in the file:\n\n    ```toml\n    [[models.provider]]\n    name = \"example\"\n    ```\n";
+        assert_eq!(targets(text), Vec::<String>::new());
     }
 
     #[test]
