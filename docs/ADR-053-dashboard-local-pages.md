@@ -7,10 +7,12 @@ operator signs in again once ("`__Host-` cookie names" below).
 Amended 2026-12-09 (ADR-052, ninth round): the dashboard's operator unlock
 was removed. The dashboard sets and reads no sign-in cookie, the read policy
 (`[operator_auth] reads`) and the passkey origin are gone, and every read
-route, the local pages' list included, refuses a cross-site request. The
-grants, the file route and the frame rules below are unchanged; what this
-ADR says about the device and unlock cookies describes the removed
-implementation.
+route, the local pages' list included, refuses a request whose
+`Sec-Fetch-Site` or `Origin` header shows that it is cross-site (over plain
+http to a host that is not loopback, a browser may send neither; see "Links
+that open a new tab"). The grants, the file route and the frame rules below
+are unchanged; what this ADR says about the device and unlock cookies
+describes the removed implementation.
 Amended 2026-12-27: the setting `new_tab_links` lets the links of one static
 page open a new browser tab ("Links that open a new tab" below). Every page
 without the setting keeps the frame and the headers it had. In this ADR a
@@ -108,7 +110,9 @@ available. Install the new build before the key is written into
 ### Routes
 
 - 2026-12-09 (ADR-052, ninth round): the read policy below was removed; the
-  list answers every same-origin request and refuses a cross-site one.
+  list answers every same-origin request and refuses one whose
+  `Sec-Fetch-Site` or `Origin` header shows that it is cross-site ("Links
+  that open a new tab" says when a browser sends neither).
 - `GET /api/local-pages`, class read: under the dashboard's read policy
   (`[operator_auth] reads`), the same as every other read route. Every
   entry with `slug`, `title`, `kind` (`static` or `live`), `available`,
@@ -136,12 +140,14 @@ available. Install the new build before the key is written into
 
 The page is shown in `<iframe sandbox="allow-scripts">` (with two more flags
 for a page with `new_tab_links`), always without `allow-same-origin`, so the
-frame's document has an opaque origin. The browser sends every request of
-that document (its stylesheet, scripts, images, fonts, links to other pages
-of the folder) as `Sec-Fetch-Site: cross-site`, and does not send the
-dashboard's cookies, which are `SameSite=Strict`. The read check refuses
-cross-site requests and needs the device cookie in device mode, so it cannot
-pass for them.
+frame's document has an opaque origin. The browser does not send the
+dashboard's cookies, which are `SameSite=Strict`, with the requests of that
+document (its stylesheet, scripts, images, fonts, links to other pages of the
+folder). When the dashboard is opened over https or at a loopback address,
+it sends each of them as `Sec-Fetch-Site: cross-site`; over plain http to
+another host it does not send that header. The read check refuses a request
+with `Sec-Fetch-Site: cross-site` and needs the device cookie in device mode,
+so the file route cannot use it.
 
 The file route therefore checks a grant in the path
 (`route_policy::Class::Grant`, `route_policy::Grants`): the expiry and an
@@ -311,10 +317,11 @@ that a link from another site gets: `SameSite=Lax` ones, and not
 What the setting gives a page:
 
 - After a click, the page can open any address in a new tab, the
-  dashboard's own pages included. The new tab has no sandbox, except a tab
-  opened on a file under `/local-pages`, whose own header has the `sandbox`
-  directive. The address can carry data that the page's scripts can read:
-  the page's own files and its own URL with the grant.
+  dashboard's own pages included. The new tab does not get the page's
+  sandbox. A document in it is in a sandbox only when its own answer has a
+  `sandbox` directive, for example a file under `/local-pages`. The address
+  can carry data that the page's scripts can read: the page's own files and
+  its own URL with the grant.
 - The sandbox does not require a click. Only the browser's popup blocker
   does, and only with its default setting for the dashboard's site: when
   popups are allowed for that site, a script of the page can open tabs
