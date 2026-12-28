@@ -3,10 +3,10 @@
 //!
 //! Code is removed before links, headings and inline tags are read: fenced
 //! blocks (``` and ~~~ at any indentation or after list markers, closed by a
-//! fence of the same character and at least the same length) and inline code
-//! spans. A `[[link]]` inside code
-//! is an example, not a link. Code is replaced with spaces, not deleted,
-//! so line numbers stay correct.
+//! fence of the same character and at least the same length, or by the end of
+//! their list item) and inline code spans. A `[[link]]` inside code is an
+//! example, not a link. Code is replaced with spaces, not deleted, so line
+//! numbers stay correct.
 
 use regex::Regex;
 use serde_yaml::{Mapping, Value};
@@ -148,28 +148,37 @@ pub fn split_frontmatter(text: &str) -> (Option<&str>, &str, usize) {
 /// A fence opens and closes at any indentation, because the content of a
 /// list item is indented by the width of its markers. It also opens on a
 /// list item's marker line (`- ~~~`).
+///
+/// A fence in a list item also ends with the item: before the first line
+/// that is not blank and is indented less than the item's content, unless
+/// that line closes the fence. That line is read as a normal line. A fence
+/// outside every item stays open to its closing run or the end of `text`.
 pub fn strip_code(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut fence: Option<(char, usize)> = None;
+    // The content columns of the open list items, outermost first.
+    let mut items: Vec<usize> = Vec::new();
+    // Character, length, and the content column of the fence's item (0: none).
+    let mut fence: Option<(char, usize, usize)> = None;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\n', '\r']);
         let newline = &line[content.len()..];
-        let in_code = match fence {
-            Some((c, n)) => {
-                // Only the same character, at least as long, closes it.
-                if fence_run(trim_indent(content)).is_some_and(|(rc, rn, rest)| rc == c && rn >= n && rest.trim().is_empty()) {
-                    fence = None;
-                }
-                true
+        let mut in_code = false;
+        if let Some((c, n, item)) = fence {
+            let (indent, rest) = skip_indent(content, 0);
+            // Only the same character, at least as long, closes it.
+            let closes = fence_run(rest).is_some_and(|(rc, rn, after)| rc == c && rn >= n && after.trim().is_empty());
+            in_code = closes || rest.is_empty() || indent >= item;
+            if closes || !in_code {
+                fence = None;
             }
-            None => {
-                // A backtick fence's info string may not contain backticks.
-                fence = fence_run(skip_list_markers(content))
-                    .filter(|(c, _, info)| !(*c == '`' && info.contains('`')))
-                    .map(|(c, n, _)| (c, n));
-                fence.is_some()
-            }
-        };
+        }
+        if !in_code {
+            // A backtick fence's info string may not contain backticks.
+            fence = fence_run(read_list_markers(content, &mut items))
+                .filter(|(c, _, info)| !(*c == '`' && info.contains('`')))
+                .map(|(c, n, _)| (c, n, items.last().copied().unwrap_or(0)));
+            in_code = fence.is_some();
+        }
         if in_code {
             out.push_str(&blank(content));
         } else {
@@ -180,8 +189,12 @@ pub fn strip_code(text: &str) -> String {
     out
 }
 
-fn trim_indent(s: &str) -> &str {
-    s.trim_start_matches([' ', '\t'])
+/// The column and the text after the spaces and tabs at the start of `s`,
+/// which starts at column `col`. A tab goes to the next multiple of 4.
+fn skip_indent(s: &str, col: usize) -> (usize, &str) {
+    let rest = s.trim_start_matches([' ', '\t']);
+    let indent = &s[..s.len() - rest.len()];
+    (indent.chars().fold(col, |col, c| if c == '\t' { col + 4 - col % 4 } else { col + 1 }), rest)
 }
 
 /// A run of three or more backticks or tildes at the start of `s`: its
@@ -194,10 +207,19 @@ fn fence_run(s: &str) -> Option<(char, usize, &str)> {
 }
 
 /// `line` without its indentation and the list markers at its start: `-`,
-/// `*`, `+`, or one to nine digits and `.` or `)`, each followed by a space
-/// or a tab.
-fn skip_list_markers(line: &str) -> &str {
-    let mut rest = trim_indent(line);
+/// `*`, `+`, or one to nine digits and `.` or `)`, each followed by a space,
+/// a tab or the end of the line. Updates `items`, the content columns of the
+/// open list items: a line that is not blank closes the items whose content
+/// column is larger than its indentation, and each marker opens an item.
+///
+/// A line that continues a paragraph with less indentation closes the item
+/// here, although Markdown keeps it open.
+fn read_list_markers<'a>(line: &'a str, items: &mut Vec<usize>) -> &'a str {
+    let (mut col, mut rest) = skip_indent(line, 0);
+    if rest.is_empty() {
+        return rest;
+    }
+    items.retain(|&content| content <= col);
     loop {
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         let after = match digits {
@@ -205,10 +227,10 @@ fn skip_list_markers(line: &str) -> &str {
             1..=9 => rest[digits..].strip_prefix(['.', ')']),
             _ => None,
         };
-        match after.filter(|a| a.starts_with([' ', '\t'])) {
-            Some(a) => rest = trim_indent(a),
-            None => return rest,
-        }
+        let Some(after) = after.filter(|a| a.is_empty() || a.starts_with([' ', '\t'])) else { return rest };
+        let end = col + rest.len() - after.len();
+        (col, rest) = skip_indent(after, end);
+        items.push(if rest.is_empty() || col - end > 4 { end + 1 } else { col });
     }
 }
 
@@ -345,7 +367,10 @@ pub fn parse(rel: &str, text: &str) -> ParsedNote {
         },
     };
 
-    let visible = strip_code(text);
+    // Header and body separately, so that a fence in a header value does not
+    // hide the body. `body` is the end of `text`.
+    let header = &text[..text.len() - body.len()];
+    let visible = strip_code(header) + &strip_code(body);
     let links = extract_links(&visible);
     let md_links = md_link_re()
         .captures_iter(&visible)
@@ -510,7 +535,7 @@ mod tests {
         for marker in ["- ", "* ", "+ ", "1. ", "123456789) ", "-\t", "  - ", "\t- ", "- 1. ", "-   *  2)\t"] {
             for fence in ["~~~", "```toml", "~~~~ md"] {
                 let close = &fence[..fence.len() - fence.trim_start_matches(['~', '`']).len()];
-                let text = format!("{marker}{fence}\n    [[In]]\n    {close}\n[[After]]\n");
+                let text = format!("{marker}{fence}\n            [[In]]\n    {close}\n[[After]]\n");
                 assert_eq!(targets(&text), vec!["After"], "{text:?}");
             }
         }
@@ -535,6 +560,53 @@ mod tests {
         let links = extract_links(&stripped);
         assert_eq!(links.len(), 1, "{links:?}");
         assert_eq!((links[0].target.as_str(), links[0].line), ("After", 7));
+    }
+
+    #[test]
+    fn a_fence_in_a_list_item_ends_with_the_item() {
+        let cases: &[(&str, &[&str])] = &[
+            // The fence opens on the marker line, or on its own line.
+            ("- ~~~\n  [[code]]\n- [[sibling]]\n\n~~~\n[[inside]]\n~~~\n[[later]]\n", &["sibling", "later"]),
+            ("- item\n\n  ~~~\n  [[code]]\n- [[sibling]]\n\n~~~\n[[inside]]\n~~~\n[[later]]\n", &["sibling", "later"]),
+            // Of a nested item: a line of the outer item ends it.
+            ("- a\n  - ~~~\n    [[code]]\n  [[outer]]\n", &["outer"]),
+            ("- a\n  - b\n\n    ~~~\n    [[code]]\n  - [[next]]\n", &["next"]),
+            // Of the outer item, after a nested one.
+            ("- a\n  - b\n\n  ~~~\n  [[code]]\n    [[deeper]]\n[[after]]\n", &["after"]),
+            // A blank line does not end it.
+            ("- ~~~\n  [[a]]\n\n \n  [[b]]\n  ~~~\n[[after]]\n", &["after"]),
+            // A line indented less than the content (column 3 here) ends it,
+            // and the run below it then opens a new fence.
+            ("1. ~~~\n  [[short]]\n   ~~~\n[[hidden]]\n", &["short"]),
+            // A closing run closes it at any indentation.
+            ("- a\n  - ~~~\n    [[code]]\n~~~\n[[after]]\n", &["after"]),
+            // The line that ends it can open a fence itself.
+            ("- ~~~\n  [[a]]\n- ~~~\n  [[b]]\n  ~~~\n[[after]]\n", &["after"]),
+            // A list after the fence.
+            ("- ~~~\n  [[a]]\n  ~~~\n- [[b]]\n  - ```\n    [[c]]\n    ```\n  - [[d]]\n", &["b", "d"]),
+            // Content columns: a tab goes to the next multiple of 4; nothing
+            // or more than 4 spaces after the marker: its end plus one.
+            ("-\t~~~\n\t[[code]]\n   [[after]]\n", &["after"]),
+            ("-\n  ~~~\n  [[code]]\n [[after]]\n", &["after"]),
+            ("-      ~~~\n  [[code]]\n [[after]]\n", &["after"]),
+            ("-    ~~~\n     [[code]]\n    [[after]]\n", &["after"]),
+            // No open item: open to the end of the note.
+            ("- a\n\ntext\n\n    ~~~\n[[code]]\n", &[]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(targets(text), *want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_fence_in_the_header_does_not_hide_the_body() {
+        let n = parse("a.md", "---\nsummary: |\n    ~~~draft\nup: \"[[parent]]\"\n---\n# Title\n[[real]] #tag\n");
+        assert_eq!(n.title, "Title");
+        assert_eq!(n.tags, vec!["tag"]);
+        assert_eq!(n.links.iter().map(|l| (l.target.as_str(), l.line)).collect::<Vec<_>>(), vec![("real", 7)]);
+        // A link in the header is still found.
+        let n = parse("a.md", "---\nup: \"[[parent]]\"\nsummary: |\n    ~~~draft\n---\n[[real]]\n");
+        assert_eq!(n.links.iter().map(|l| (l.target.as_str(), l.line)).collect::<Vec<_>>(), vec![("parent", 2), ("real", 6)]);
     }
 
     #[test]
