@@ -342,7 +342,7 @@ pub struct LocalPage {
     pub kind: LocalPageKind,
     /// The folder or the address, or why the page is not available.
     pub source: Result<Source, String>,
-    /// `new_tab_links` of the entry; [`check`] refuses it on a live page.
+    /// `new_tab_links` of the entry; [`check`] refuses true on a live page.
     pub new_tab_links: bool,
 }
 
@@ -608,7 +608,7 @@ pub fn check(entries: &[LocalPageEntry], rules: &LiveRules) -> Vec<LocalPage> {
                     (Some(_), Some(_)) => return Err("set dir (a static page) or url (a live page), not both".to_string()),
                     (None, None) => return Err("dir (a static page) or url (a live page) is required".to_string()),
                     (None, Some(_)) if e.new_tab_links => {
-                        return Err("new_tab_links is only for a page with dir (a static page), not for a live page (url)".to_string())
+                        return Err("new_tab_links = true is only for a page with dir (a static page), not for a live page (url)".to_string())
                     }
                     (Some(d), None) => Source::Dir(check_dir(d)?),
                     (None, Some(u)) => Source::Live(check_live_url(Some(s), u, rules)?),
@@ -1446,18 +1446,23 @@ mod tests {
             assert_eq!(list[i]["sandbox"].as_str(), sandbox, "{}", list[i]);
             assert!(list[i].as_object().unwrap().contains_key("sandbox"), "{}", list[i]);
         }
-        for (slug, csp) in [("tabs", CSP_WITH_THE_SETTING), ("off", CSP_WITHOUT_THE_SETTING), ("plain", CSP_WITHOUT_THE_SETTING)] {
-            let grant = state.grants.issue(FILES_PREFIX, slug);
+        for (i, slug, csp) in
+            [(0, "tabs", CSP_WITH_THE_SETTING), (1, "off", CSP_WITHOUT_THE_SETTING), (2, "plain", CSP_WITHOUT_THE_SETTING)]
+        {
+            // Every address of the page comes from the list's `frame_url`.
+            let frame_url = list[i]["frame_url"].as_str().unwrap();
+            let folder = frame_url.strip_suffix("index.html").unwrap();
+            let grant = folder.strip_prefix(&format!("{FILES_PREFIX}/{slug}/")).and_then(|g| g.strip_suffix('/')).unwrap();
             for path in ["index.html", "site.css", "app.js"] {
-                let (status, h, _) = get_host(&app, &format!("{FILES_PREFIX}/{slug}/{grant}/{path}"), "dash.example.test").await;
+                let (status, h, _) = get_host(&app, &format!("{folder}{path}"), "dash.example.test").await;
                 assert_eq!(status, StatusCode::OK, "{slug} {path}");
                 let policies: Vec<_> = h.get_all(header::CONTENT_SECURITY_POLICY).iter().map(|v| v.to_str().unwrap()).collect();
-                let scoped = scoped_csp("dash.example.test", slug, &grant).unwrap();
+                let scoped = scoped_csp("dash.example.test", slug, grant).unwrap();
                 assert_eq!(policies, [csp, scoped.as_str()], "{slug} {path}");
             }
             // A refusal under the page's own grant.
             for path in ["missing.css", "notes.txt", ".x.css"] {
-                let (status, h, _) = get_host(&app, &format!("{FILES_PREFIX}/{slug}/{grant}/{path}"), "dash.example.test").await;
+                let (status, h, _) = get_host(&app, &format!("{folder}{path}"), "dash.example.test").await;
                 assert!(status.is_client_error(), "{slug} {path}");
                 assert_file_headers(&h);
                 assert_eq!(h.get_all(header::CONTENT_SECURITY_POLICY).iter().count(), 1, "{slug} {path}");
@@ -1481,8 +1486,9 @@ mod tests {
         }
     }
 
-    /// The setting is for a page with `dir`; a live page with it is not
-    /// available, and neither is an entry whose value is not a boolean.
+    /// The value true is only for a page with `dir`: a live page with it is
+    /// not available, and one with false is. An entry whose value is not a
+    /// boolean is not available.
     #[test]
     fn new_tab_links_is_refused_on_a_live_page_and_when_not_a_boolean() {
         let t = tempfile::tempdir().unwrap();
@@ -1498,7 +1504,7 @@ mod tests {
             ],
             &own_rules(false),
         );
-        assert_eq!(reason(&pages[0]), "new_tab_links is only for a page with dir (a static page), not for a live page (url)");
+        assert_eq!(reason(&pages[0]), "new_tab_links = true is only for a page with dir (a static page), not for a live page (url)");
         assert_eq!(pages[0].kind, LocalPageKind::Live);
         assert!(pages[1].live_url().is_some(), "{:?}", pages[1]);
         for p in &pages[2..4] {

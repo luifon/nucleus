@@ -42,7 +42,7 @@ shown in a frame by the browser (see "Live pages" below).
 slug = "example"          # /pages/example in the web app
 title = "Example"         # the sidebar label
 dir = "/absolute/path/to/a/folder/with/index.html"
-new_tab_links = true      # optional, only with dir; default false
+new_tab_links = true      # optional, default false; true only with dir
 
 [[dashboard.local_pages]]
 slug = "example-app"
@@ -134,11 +134,12 @@ available. Install the new build before the key is written into
 
 The page is shown in `<iframe sandbox="allow-scripts">` (with two more flags
 for a page with `new_tab_links`), always without `allow-same-origin`, so the
-frame's document has an opaque origin. The browser sends every request of that document (its stylesheet, scripts,
-images, fonts, links to other pages of the folder) as `Sec-Fetch-Site:
-cross-site`, and does not send the dashboard's cookies, which are
-`SameSite=Strict`. The read check refuses cross-site requests and needs the
-device cookie in device mode, so it cannot pass for them.
+frame's document has an opaque origin. The browser sends every request of
+that document (its stylesheet, scripts, images, fonts, links to other pages
+of the folder) as `Sec-Fetch-Site: cross-site`, and does not send the
+dashboard's cookies, which are `SameSite=Strict`. The read check refuses
+cross-site requests and needs the device cookie in device mode, so it cannot
+pass for them.
 
 The file route therefore checks a grant in the path
 (`route_policy::Class::Grant`, `route_policy::Grants`): the expiry and an
@@ -258,10 +259,11 @@ response itself. A document of the route has an opaque origin wherever it
 is shown: in the dashboard's frame, and also when its grant URL is opened
 directly in a tab. Its scripts never run with the dashboard's origin, so
 they cannot read the dashboard's `localStorage`, `sessionStorage`,
-IndexedDB or cookies (`document.cookie` is empty in an opaque origin), and
-cannot reach the DOM of a dashboard window. The browser still sends the
-dashboard's cookies with the first request of a directly opened grant URL
-(a top-level navigation); the file route ignores them.
+IndexedDB or cookies (reading `document.cookie` in an opaque origin throws
+`SecurityError`), and cannot reach the DOM of a dashboard window. The
+browser still sends the dashboard's cookies with the first request of a
+directly opened grant URL (a top-level navigation); the file route ignores
+them.
 
 A page must therefore keep its scripts in files (inline scripts are refused
 by `script-src`), may use inline styles, and cannot call any API
@@ -647,11 +649,11 @@ sidebar kept. The frame's `sandbox` attribute is the list's `sandbox` value:
 allow-popups-to-escape-sandbox` for a page with `new_tab_links`. The web app
 does not decide it, and shows no frame for a static page without the value,
 because an `<iframe>` without the attribute has no restrictions. A live page
-is shown below a line with its title, `outside address: <host>`, the link "open in a new tab"
-(`target="_blank" rel="noopener noreferrer"`) and the small hint about
-apps that refuse to be framed; the frame (above) fills the rest. A page
-that is not available, an unknown slug and a list that cannot be read are
-shown in the dashboard's empty state with the reason.
+is shown below a line with its title, `outside address: <host>`, the link
+"open in a new tab" (`target="_blank" rel="noopener noreferrer"`) and the
+small hint about apps that refuse to be framed; the frame (above) fills the
+rest. A page that is not available, an unknown slug and a list that cannot
+be read are shown in the dashboard's empty state with the reason.
 
 ## What the mechanism must never do
 
@@ -662,11 +664,11 @@ shown in the dashboard's empty state with the reason.
   it expires; see above.)
 - Give a page access to the dashboard, in the frame or opened directly: no
   `allow-same-origin` (and no other sandbox flag than `allow-scripts`) in the
-  frame and in the response's own `sandbox` directive, no cookie, no credentials, and
-  `connect-src 'none'`, so the page cannot call the dashboard's API or read
-  its page, cookies or storage. The one exception is `new_tab_links = true`,
-  which adds `allow-popups` and `allow-popups-to-escape-sandbox`, and no
-  other flag, for that page only.
+  frame and in the response's own `sandbox` directive, no cookie, no
+  credentials, and `connect-src 'none'`, so the page cannot call the
+  dashboard's API or read its page, cookies or storage. The one exception is
+  `new_tab_links = true`, which adds `allow-popups` and
+  `allow-popups-to-escape-sandbox`, and no other flag, for that page only.
 - Fetch, proxy or serve a live page's address, or give a live page any
   cookie, grant or credential of the dashboard. A live page on the
   dashboard's own origin or host, or on a loopback address, is refused
@@ -705,9 +707,9 @@ shown in the dashboard's empty state with the reason.
 - `new_tab_links`: `cargo test -p nucleus-dashboard local_pages` compares the
   whole first policy of served files and the list's `sandbox` for a page with
   the setting and for pages without it, checks that a refusal keeps `CSP`,
-  and that the setting is refused on a live page and when it is not a
-  boolean. `npm test` compares the whole `sandbox` attribute of a page with
-  the setting, a page without it and a live page.
+  that `true` is refused on a live page, and that a value that is not a
+  boolean is refused. `npm test` compares the whole `sandbox` attribute of a
+  page with the setting, a page without it and a live page.
 - A live run on a scratch workspace with a made-up page in Chromium, in the
   dashboard's frame and with its grant URL opened directly in the tab: the
   page's stylesheet, script file, module script and image load; the inline

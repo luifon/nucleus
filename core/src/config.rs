@@ -729,7 +729,7 @@ pub struct LocalPageEntry {
     pub url: Option<String>,
     /// Whether the links of a static page may open a new browser tab
     /// (ADR-053). False when the key is missing or is not a boolean; the
-    /// dashboard refuses it on an entry with `url`.
+    /// dashboard refuses the value true on an entry with `url`.
     pub new_tab_links: bool,
     /// What else the entry holds: keys other than the fields above, a field
     /// of the wrong type, or an entry that is not a table.
