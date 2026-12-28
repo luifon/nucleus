@@ -79,12 +79,12 @@ every six months.
    bot, enqueued by reminders) — that's the pattern for any future
    cross-venue delivery, not ad-hoc reaching into another service's
    tables. `db::open` sets `busy_timeout(5s)` so reader/writer overlap
-   retries instead of failing fast. The timeout does not cover the switch of
-   a database to WAL mode: SQLite can refuse that statement at once while
-   another connection holds a lock, for example when two processes create
-   the same file at the same moment. Since 2026-12-28 `db::open` therefore
-   repeats that statement itself, for the same 5 seconds, before it opens
-   the pool.
+   retries instead of failing fast. The timeout does not cover every
+   case of the switch of a database to WAL mode: depending on the lock that
+   another connection holds, SQLite waits or refuses that statement at once,
+   for example when two processes create the same file at the same moment.
+   Since 2026-12-28 `db::open` therefore repeats that statement itself, for
+   the same 5 seconds, before it opens the pool.
    *Extended by [[ADR-036]] (2026-09-24):* a second queue table in
    whatsapp.db, `intake_group_requests` (the issue pipeline asks the bot to
    create or leave an item's group), and two bot-owned tables Rust only

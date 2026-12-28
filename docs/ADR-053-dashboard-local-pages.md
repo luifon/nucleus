@@ -145,7 +145,7 @@ dashboard's cookies, which are `SameSite=Strict`, with the requests of that
 document (its stylesheet, scripts, images, fonts, links to other pages of the
 folder). When the dashboard is opened over https or at a loopback address,
 it sends each of them as `Sec-Fetch-Site: cross-site`; over plain http to
-another host it does not send that header. The read check refuses a request
+another host it may not send that header. The read check refuses a request
 with `Sec-Fetch-Site: cross-site` and needs the device cookie in device mode,
 so the file route cannot use it.
 
