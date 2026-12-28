@@ -32,6 +32,7 @@ describe("local pages (ADR-053)", () => {
     available: true,
     reason: null,
     frame_url: `/local-pages/${slug}/1-ab/index.html`,
+    sandbox: "allow-scripts",
   });
   const livePage = (slug: string, title: string): LocalPageView => ({
     slug,
@@ -40,6 +41,7 @@ describe("local pages (ADR-053)", () => {
     available: true,
     reason: null,
     frame_url: "https://app.example.test/",
+    sandbox: null,
   });
 
   test("the navigation lists each local page after the built-in groups", () => {

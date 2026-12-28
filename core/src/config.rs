@@ -727,9 +727,12 @@ pub struct LocalPageEntry {
     /// The address of a live page (ADR-053, live kind). The dashboard
     /// checks that an entry has exactly one of `dir` and `url`.
     pub url: Option<String>,
-    /// What else the entry holds: keys other than `slug`, `title`, `dir`
-    /// and `url`, a field that is not a string, or an entry that is not a
-    /// table.
+    /// Whether the links of a static page may open a new browser tab
+    /// (ADR-053). False when the key is missing or is not a boolean; the
+    /// dashboard refuses it on an entry with `url`.
+    pub new_tab_links: bool,
+    /// What else the entry holds: keys other than the fields above, a field
+    /// of the wrong type, or an entry that is not a table.
     pub unknown: Vec<String>,
 }
 
@@ -741,7 +744,7 @@ impl<'de> Deserialize<'de> for LocalPageEntry {
         };
         let text = |k: &str| table.get(k).and_then(toml::Value::as_str).map(str::to_string);
         let mut unknown: Vec<String> =
-            table.keys().filter(|k| !matches!(k.as_str(), "slug" | "title" | "dir" | "url"))
+            table.keys().filter(|k| !matches!(k.as_str(), "slug" | "title" | "dir" | "url" | "new_tab_links"))
             .map(|k| format!("unknown key {k}"))
             .collect();
         for k in ["slug", "title", "dir", "url"] {
@@ -749,7 +752,12 @@ impl<'de> Deserialize<'de> for LocalPageEntry {
                 unknown.push(format!("{k} is not a string"));
             }
         }
-        Ok(LocalPageEntry { slug: text("slug"), title: text("title"), dir: text("dir"), url: text("url"), unknown })
+        let new_tab_links = table.get("new_tab_links");
+        if new_tab_links.is_some_and(|v| !v.is_bool()) {
+            unknown.push("new_tab_links is not a boolean".into());
+        }
+        let new_tab_links = new_tab_links.and_then(toml::Value::as_bool).unwrap_or(false);
+        Ok(LocalPageEntry { slug: text("slug"), title: text("title"), dir: text("dir"), url: text("url"), new_tab_links, unknown })
     }
 }
 
@@ -1374,7 +1382,7 @@ mod dashboard_config_tests {
         let pages = t.dashboard.local_pages;
         assert_eq!(
             pages[0],
-            LocalPageEntry { slug: Some("a".into()), title: Some("A".into()), dir: Some("/x".into()), url: None, unknown: vec![] }
+            LocalPageEntry { slug: Some("a".into()), title: Some("A".into()), dir: Some("/x".into()), ..Default::default() }
         );
         assert_eq!(pages[1].slug, None);
         assert_eq!(pages[1].unknown, vec!["unknown key color".to_string(), "slug is not a string".to_string()]);
@@ -1383,14 +1391,39 @@ mod dashboard_config_tests {
             LocalPageEntry {
                 slug: Some("b".into()),
                 title: Some("B".into()),
-                dir: None,
                 url: Some("https://app.example.test/".into()),
-                unknown: vec![]
+                ..Default::default()
             }
         );
         assert_eq!((pages[3].url.as_deref(), pages[3].unknown.clone()), (None, vec!["url is not a string".to_string()]));
         let empty: DashboardConfig = toml::from_str("").unwrap();
         assert!(empty.local_pages.is_empty());
+    }
+
+    /// `new_tab_links` (ADR-053): true and false as written, false when it
+    /// is missing; a value that is not a boolean is recorded as wrong.
+    #[test]
+    fn new_tab_links_is_read_as_a_boolean() {
+        use figment::providers::Format;
+        #[derive(Deserialize)]
+        struct T {
+            dashboard: DashboardConfig,
+        }
+        for (line, want, wrong) in [
+            ("new_tab_links = true", true, None),
+            ("new_tab_links = false", false, None),
+            ("", false, None),
+            ("new_tab_links = \"true\"", false, Some("new_tab_links is not a boolean")),
+            ("new_tab_links = 1", false, Some("new_tab_links is not a boolean")),
+            ("new_tab_links = [true]", false, Some("new_tab_links is not a boolean")),
+        ] {
+            let text = format!("[[dashboard.local_pages]]\nslug = \"a\"\ntitle = \"A\"\ndir = \"/x\"\n{line}\n");
+            let t: T = figment::Figment::new().merge(figment::providers::Toml::string(&text)).extract().unwrap();
+            let page = &t.dashboard.local_pages[0];
+            assert_eq!(page.new_tab_links, want, "{line}");
+            assert_eq!(page.unknown, wrong.into_iter().map(str::to_string).collect::<Vec<_>>(), "{line}");
+            assert_eq!(page.dir.as_deref(), Some("/x"), "{line}");
+        }
     }
 
     /// The test-only loopback exception for live pages is off unless set,

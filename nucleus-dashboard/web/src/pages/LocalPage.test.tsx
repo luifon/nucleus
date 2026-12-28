@@ -7,9 +7,18 @@ import type { LocalPageView } from "@/lib/api";
 import { LocalPageBody } from "./LocalPage";
 
 const PAGES: LocalPageView[] = [
-  { slug: "example", title: "Example", kind: "static", available: true, reason: null, frame_url: "/local-pages/example/1-ab/index.html" },
-  { slug: "broken", title: "Broken", kind: "static", available: false, reason: "dir \"x\" must be an absolute path", frame_url: null },
-  { slug: "app", title: "Example app", kind: "live", available: true, reason: null, frame_url: "https://app.example.test:8443/start?x=1" },
+  { slug: "example", title: "Example", kind: "static", available: true, reason: null, frame_url: "/local-pages/example/1-ab/index.html", sandbox: "allow-scripts" },
+  {
+    slug: "tabs",
+    title: "Tabs",
+    kind: "static",
+    available: true,
+    reason: null,
+    frame_url: "/local-pages/tabs/1-ab/index.html",
+    sandbox: "allow-scripts allow-popups allow-popups-to-escape-sandbox",
+  },
+  { slug: "broken", title: "Broken", kind: "static", available: false, reason: "dir \"x\" must be an absolute path", frame_url: null, sandbox: null },
+  { slug: "app", title: "Example app", kind: "live", available: true, reason: null, frame_url: "https://app.example.test:8443/start?x=1", sandbox: null },
   {
     slug: "same",
     title: "Same",
@@ -17,13 +26,37 @@ const PAGES: LocalPageView[] = [
     available: false,
     reason: "url \"https://dash.example.test/\" is on the dashboard's own origin https://dash.example.test",
     frame_url: null,
+    sandbox: null,
   },
 ];
 
 const render = (slug: string, pages: LocalPageView[] | null, error: string | null = null) =>
   renderToStaticMarkup(<LocalPageBody slug={slug} pages={pages} error={error} loading={false} />);
 
+/** The whole value of the frame's `sandbox` attribute. */
+const sandboxOf = (html: string) => html.match(/<iframe[^>]*\ssandbox="([^"]*)"/)?.[1];
+
 describe("local page", () => {
+  test("the frame's sandbox is the list's value for a static page and fixed for a live page", () => {
+    expect(sandboxOf(render("tabs", PAGES))).toBe("allow-scripts allow-popups allow-popups-to-escape-sandbox");
+    expect(sandboxOf(render("example", PAGES))).toBe("allow-scripts");
+    expect(sandboxOf(render("app", PAGES))).toBe("allow-scripts allow-same-origin allow-forms allow-downloads");
+  });
+
+  test("a live page's frame does not take a sandbox from the list", () => {
+    const page = { ...PAGES.find((p) => p.slug === "app")!, sandbox: "allow-scripts allow-popups" };
+    expect(sandboxOf(render("app", [page]))).toBe("allow-scripts allow-same-origin allow-forms allow-downloads");
+  });
+
+  test("a static page for which the list has no sandbox gets no frame", () => {
+    const { sandbox: _, ...older } = PAGES[0];
+    for (const page of [{ ...older, sandbox: null }, older as LocalPageView]) {
+      const html = render("example", [page]);
+      expect(html).not.toContain("<iframe");
+      expect(html).toContain("not available: the dashboard gave no sandbox for this page");
+    }
+  });
+
   test("an available page is a frame with scripts and an opaque origin", () => {
     const html = render("example", PAGES);
     const frame = html.match(/<iframe[^>]*>/)?.[0] ?? "";

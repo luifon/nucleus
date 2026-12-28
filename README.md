@@ -13,7 +13,7 @@ brain is your existing Claude subscription — no separate API billing.
 | Surface | What you get |
 |---|---|
 | **WhatsApp bot** (Alfred) | Self-only group, voice memos transcribed locally via whisper.cpp, sent images and documents archived in a local document library. Iron-tight allowlist scoping. |
-| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (Home, documents) at `nucleus.<your-domain>`. See ADR-015/016. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053). A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
+| **nucleus-dashboard** | Single operator app subsuming dashboard widgets and the operator pages (Home, documents) at `nucleus.<your-domain>`. See ADR-015/016. Your own static pages can be added to its sidebar with `[[dashboard.local_pages]]` in `nucleus.toml`; they stay outside this repository and run in a sandboxed frame (ADR-053); `new_tab_links = true` lets one page open its links in a new browser tab. A web app of yours on another origin can be added the same way with `url` instead of `dir`; the browser frames it directly and the dashboard gives it no cookies and no API. They are under the dashboard's read policy: anyone who can read the dashboard can read the local pages. |
 
 ## Architecture at a glance
 

@@ -6,11 +6,15 @@ import { useFetch } from "@/lib/hooks";
 import { getLocalPages, type LocalPageView } from "@/lib/api";
 
 // A local page (ADR-053): the operator's own static page, shown in a frame
-// that fills the content area. `sandbox="allow-scripts"` without
-// `allow-same-origin` gives the frame an opaque origin: its scripts run but
-// cannot read the dashboard's cookies, storage or page, and cannot call the
-// dashboard's API. The list is read again on every visit, so the frame URL
-// carries a fresh grant.
+// that fills the content area. The list gives the frame's whole `sandbox`
+// (`allow-scripts`, and for a page with `new_tab_links = true` also
+// `allow-popups allow-popups-to-escape-sandbox`, so that its links can open a
+// new tab). It never has `allow-same-origin`, so the frame has an opaque
+// origin: its scripts run but cannot read the dashboard's cookies, storage
+// or page, and cannot call the dashboard's API. A static page without a
+// sandbox in the list gets no frame, because an iframe without the attribute
+// has no restrictions. The list is read again on every visit, so the frame
+// URL carries a fresh grant.
 //
 // A live page is a web app at another origin, framed by its own address.
 // `allow-same-origin` gives it its own origin's storage and cookies, never
@@ -119,12 +123,19 @@ export function LocalPageBody({
   if (page.kind === "live") {
     return <LiveFrame title={page.title} url={page.frame_url} />;
   }
+  if (!page.sandbox) {
+    return (
+      <PageShell title={page.title || slug}>
+        <EmptyBox Icon={TriangleAlert}>not available: the dashboard gave no sandbox for this page</EmptyBox>
+      </PageShell>
+    );
+  }
   return (
     <iframe
       key={page.frame_url}
       src={page.frame_url}
       title={page.title}
-      sandbox="allow-scripts"
+      sandbox={page.sandbox}
       referrerPolicy="no-referrer"
       className="block h-full w-full border-0 bg-[var(--color-nucleus-bg)]"
     />

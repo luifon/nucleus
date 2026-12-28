@@ -1,9 +1,11 @@
 //! Local pages (ADR-053): folders of the operator's own static pages,
 //! named in `[[dashboard.local_pages]]` of the untracked nucleus.toml, shown
 //! by the page in a sandboxed frame (`sandbox="allow-scripts"`, no
-//! `allow-same-origin`). The content belongs to the operator and lives
-//! outside this repository; this module only checks the settings and serves
-//! the files.
+//! `allow-same-origin`). An entry with `new_tab_links = true` also gets
+//! `allow-popups allow-popups-to-escape-sandbox`, so its links can open a new
+//! browser tab without a sandbox ([`NEW_TAB_FRAME`]); no other flag is ever
+//! given. The content belongs to the operator and lives outside this
+//! repository; this module only checks the settings and serves the files.
 //!
 //! An entry with `url` instead of `dir` is a live page: a web app at another
 //! origin that the browser frames by its address. The dashboard never
@@ -15,7 +17,8 @@
 //!   GET /api/local-pages                       — class read: every entry
 //!       (slug, title, kind, available, reason) and, for an available page,
 //!       the frame's URL: a static page's with a grant
-//!       (`route_policy::Grants`), a live page's address
+//!       (`route_policy::Grants`), a live page's address; and the frame's
+//!       sandbox for an available static page
 //!   GET /local-pages/{slug}/{grant}/{*path}    — class grant: one file of
 //!       that page's folder
 //!
@@ -29,7 +32,8 @@
 //! empty or dot segment, no dotfile, no symlink that resolves outside the
 //! folder (opened with directory descriptors, [`open_in_root`]), a fixed
 //! type table by extension, at most [`MAX_FILE_BYTES`]. Every
-//! answer carries [`CSP`], `nosniff` and `no-store`. Nothing in the folder is
+//! answer carries [`CSP`] (a file of a page with `new_tab_links` the policy
+//! of [`NEW_TAB_FRAME`]), `nosniff` and `no-store`. Nothing in the folder is
 //! run by the dashboard.
 
 use std::path::{Path as FsPath, PathBuf};
@@ -56,16 +60,51 @@ pub const LIST_PATH: &str = "/api/local-pages";
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// How long a frame URL from the list stays valid.
 pub const GRANT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
-/// The Content-Security-Policy of every answer of the file route. `sandbox
-/// allow-scripts` gives the document an opaque origin wherever it is shown,
-/// in the dashboard's frame or opened directly by its URL, so its scripts
-/// never run with the dashboard's origin, storage or cookies. Resources only
-/// from the dashboard's origin, no `fetch`/XHR/WebSocket, no form posts, no
-/// framing by another site. A served file also gets [`scoped_csp`], which
-/// limits its resources to its own page's grant path.
-pub const CSP: &str = "sandbox allow-scripts; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
-                       script-src 'self'; font-src 'self'; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'; \
-                       form-action 'none'";
+
+/// What a static page's frame may do: the flags of the frame's `sandbox`
+/// attribute (sent to the web app in [`LocalPageView::sandbox`]) and the
+/// Content-Security-Policy of the page's files, whose `sandbox` directive
+/// has the same flags. A browser applies the restrictions of both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticFrame {
+    pub sandbox: &'static str,
+    pub csp: &'static str,
+}
+
+/// A [`StaticFrame`] from its flags, written once for both values.
+macro_rules! static_frame {
+    ($flags:literal) => {
+        StaticFrame {
+            sandbox: $flags,
+            csp: concat!(
+                "sandbox ",
+                $flags,
+                "; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; \
+                 font-src 'self'; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+            ),
+        }
+    };
+}
+
+/// The frame of every static page without `new_tab_links`.
+pub const STATIC_FRAME: StaticFrame = static_frame!("allow-scripts");
+/// The frame of a static page with `new_tab_links = true`. `allow-popups`
+/// lets a link with `target="_blank"` (and a script's `window.open`) open a
+/// tab; `allow-popups-to-escape-sandbox` gives that tab no sandbox, because
+/// with the page's sandbox the site there would have an opaque origin and
+/// get none of its cookies.
+pub const NEW_TAB_FRAME: StaticFrame = static_frame!("allow-scripts allow-popups allow-popups-to-escape-sandbox");
+
+/// The Content-Security-Policy of every answer of the file route, except the
+/// served files of a page with `new_tab_links` ([`NEW_TAB_FRAME`], the same
+/// policy with two more sandbox flags). `sandbox` without `allow-same-origin`
+/// gives the document an opaque origin wherever it is shown, in the
+/// dashboard's frame or opened directly by its URL, so its scripts never run
+/// with the dashboard's origin, storage or cookies. Resources only from the
+/// dashboard's origin, no `fetch`/XHR/WebSocket, no form posts, no framing by
+/// another site. A served file also gets [`scoped_csp`], which limits its
+/// resources to its own page's grant path.
+pub const CSP: &str = STATIC_FRAME.csp;
 
 /// The second policy of a served file when the request has no usable
 /// `Host`: no resource at all (the page shows without its stylesheets,
@@ -303,6 +342,8 @@ pub struct LocalPage {
     pub kind: LocalPageKind,
     /// The folder or the address, or why the page is not available.
     pub source: Result<Source, String>,
+    /// `new_tab_links` of the entry; [`check`] refuses it on a live page.
+    pub new_tab_links: bool,
 }
 
 impl LocalPage {
@@ -310,6 +351,14 @@ impl LocalPage {
     pub fn live_url(&self) -> Option<&Url> {
         match &self.source {
             Ok(Source::Live(u)) => Some(u),
+            _ => None,
+        }
+    }
+
+    /// The folder and the frame of an available static page.
+    pub fn static_page(&self) -> Option<(&FsPath, StaticFrame)> {
+        match &self.source {
+            Ok(Source::Dir(d)) => Some((d, if self.new_tab_links { NEW_TAB_FRAME } else { STATIC_FRAME })),
             _ => None,
         }
     }
@@ -531,7 +580,7 @@ fn check_dir(dir: &str) -> Result<PathBuf, String> {
 /// Check every entry against the dashboard's own origins in `rules`
 /// ([`LiveRules`]). A wrong entry is kept, not available, with the
 /// reason. An entry has exactly one of `dir` (a static page) and `url` (a
-/// live page). One rule for duplicates: the first entry that passes every
+/// live page); `new_tab_links = true` is only for `dir`. One rule for duplicates: the first entry that passes every
 /// check takes its slug, and a static page its folder; a later entry with
 /// that slug, or a static page with a folder that is the same as, inside or
 /// around a taken folder, is not available. An entry that fails a check
@@ -558,6 +607,9 @@ pub fn check(entries: &[LocalPageEntry], rules: &LiveRules) -> Vec<LocalPage> {
                 let source = match (&e.dir, &e.url) {
                     (Some(_), Some(_)) => return Err("set dir (a static page) or url (a live page), not both".to_string()),
                     (None, None) => return Err("dir (a static page) or url (a live page) is required".to_string()),
+                    (None, Some(_)) if e.new_tab_links => {
+                        return Err("new_tab_links is only for a page with dir (a static page), not for a live page (url)".to_string())
+                    }
                     (Some(d), None) => Source::Dir(check_dir(d)?),
                     (None, Some(u)) => Source::Live(check_live_url(Some(s), u, rules)?),
                 };
@@ -576,7 +628,7 @@ pub fn check(entries: &[LocalPageEntry], rules: &LiveRules) -> Vec<LocalPage> {
                 slugs.push(s.clone());
                 Ok(source)
             })();
-            LocalPage { slug, title, kind, source }
+            LocalPage { slug, title, kind, source, new_tab_links: e.new_tab_links }
         })
         .collect()
 }
@@ -607,13 +659,10 @@ impl LocalPagesState {
         LocalPagesState { pages, grants, rules }
     }
 
-    /// The folder of the available static page `slug`.
-    fn available(&self, slug: &str) -> Option<&FsPath> {
+    /// The folder and the frame of the available static page `slug`.
+    fn available(&self, slug: &str) -> Option<(&FsPath, StaticFrame)> {
         // At most one entry per slug is available (`check`).
-        self.pages.iter().find_map(|p| match &p.source {
-            Ok(Source::Dir(d)) if p.slug == slug => Some(d.as_path()),
-            _ => None,
-        })
+        self.pages.iter().filter(|p| p.slug == slug).find_map(LocalPage::static_page)
     }
 
     /// The `Content-Security-Policy` of the web app's page for a request
@@ -667,6 +716,11 @@ pub struct LocalPageView {
     /// The frame's URL: for a static page the file route's URL with a
     /// grant; for a live page its address. Only for an available page.
     pub frame_url: Option<String>,
+    /// The whole `sandbox` attribute of the frame of an available static
+    /// page, the same flags as in the header of its files. `null` for a live
+    /// page, whose frame has the web app's own fixed sandbox, and for a page
+    /// that is not available.
+    pub sandbox: Option<String>,
 }
 
 /// The list route and the file route, each with its class.
@@ -680,7 +734,7 @@ pub fn mounted(state: Arc<LocalPagesState>) -> Router {
     let files = Routes::new(FILES_PREFIX)
         .grant(Get, "/{scope}/{grant}/{*path}", state.grants.clone(), file)
         .finish_with_not_found("no such local page file")
-        // A served file sets [`CSP`] and its [`scoped_csp`] itself; every
+        // A served file sets its page's policy and its [`scoped_csp`] itself; every
         // other answer gets [`CSP`] here.
         .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)))
         .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
@@ -736,7 +790,8 @@ async fn list(State(s): State<Arc<LocalPagesState>>, headers: axum::http::Header
                 Ok(url) => (true, None, Some(url)),
                 Err(why) => (false, Some(why), None),
             };
-            LocalPageView { slug: p.slug.clone(), title: p.title.clone(), kind: p.kind, available, reason, frame_url }
+            let sandbox = p.static_page().filter(|_| available).map(|(_, frame)| frame.sandbox.to_string());
+            LocalPageView { slug: p.slug.clone(), title: p.title.clone(), kind: p.kind, available, reason, frame_url, sandbox }
         })
         .collect();
     Json(views)
@@ -784,7 +839,7 @@ async fn file(
     headers: axum::http::HeaderMap,
 ) -> Response {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string);
-    let Some(root) = s.available(&slug) else {
+    let Some((root, frame)) = s.available(&slug) else {
         return refuse(StatusCode::NOT_FOUND, "no such local page");
     };
     let Some(segs) = plain_segments(&path) else {
@@ -805,7 +860,7 @@ async fn file(
         Ok((bytes, ctype)) => {
             let mut r = ([(header::CONTENT_TYPE, ctype)], bytes).into_response();
             let h = r.headers_mut();
-            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(frame.csp));
             // `scoped_csp` checks every character before it enters a header;
             // without a usable Host the page gets no resource at all.
             let scoped = host
@@ -828,7 +883,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn entry(slug: &str, title: &str, dir: &str) -> LocalPageEntry {
-        LocalPageEntry { slug: Some(slug.into()), title: Some(title.into()), dir: Some(dir.into()), url: None, unknown: vec![] }
+        LocalPageEntry { slug: Some(slug.into()), title: Some(title.into()), dir: Some(dir.into()), ..Default::default() }
     }
 
     /// A folder with an index.html.
@@ -1338,6 +1393,120 @@ mod tests {
         assert!(scoped_csp("localhost", "site", "1-ab").is_some());
     }
 
+    /// An entry as nucleus.toml gives it, from its keys and values.
+    fn written(entry: serde_json::Value) -> LocalPageEntry {
+        serde_json::from_value(entry).unwrap()
+    }
+
+    /// The header text of a page without `new_tab_links`, whole.
+    const CSP_WITHOUT_THE_SETTING: &str = "sandbox allow-scripts; default-src 'none'; img-src 'self' data:; \
+        style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'none'; frame-ancestors 'self'; \
+        base-uri 'none'; form-action 'none'";
+    /// The header text of a page with `new_tab_links = true`, whole.
+    const CSP_WITH_THE_SETTING: &str = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; \
+        img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'none'; \
+        frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+
+    /// `new_tab_links = true` adds the two popup flags to the frame's
+    /// sandbox in the list and to the `sandbox` directive of every served
+    /// file of that page, and to nothing else: a page without the setting
+    /// (missing or false) and every refusal keep the header of before.
+    #[tokio::test]
+    async fn new_tab_links_adds_the_popup_flags_to_that_page_only() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let d = page_dir(t.path(), name);
+            std::fs::write(d.join("site.css"), "p{color:red}").unwrap();
+            std::fs::write(d.join("app.js"), "1").unwrap();
+            std::fs::write(d.join("notes.txt"), "text").unwrap();
+            d.to_string_lossy().to_string()
+        };
+        let entries = [
+            written(serde_json::json!({"slug": "tabs", "title": "Tabs", "dir": dir("tabs"), "new_tab_links": true})),
+            written(serde_json::json!({"slug": "off", "title": "Off", "dir": dir("off"), "new_tab_links": false})),
+            written(serde_json::json!({"slug": "plain", "title": "Plain", "dir": dir("plain")})),
+            written(serde_json::json!({"slug": "broken", "title": "Broken", "dir": "relative", "new_tab_links": true})),
+            live("app", "https://app.example.test/"),
+        ];
+        let state = live_state(&entries);
+        let app = mounted(state.clone());
+        let (_, _, body) = get_host(&app, LIST_PATH, "dash.example.test").await;
+        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let with = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
+        for (i, available, sandbox) in [
+            (0, true, Some(with)),
+            (1, true, Some("allow-scripts")),
+            (2, true, Some("allow-scripts")),
+            // Not available: no frame, so no sandbox. A live page's frame
+            // has the web app's own fixed sandbox.
+            (3, false, None),
+            (4, true, None),
+        ] {
+            assert_eq!(list[i]["available"], available, "{}", list[i]);
+            assert_eq!(list[i]["sandbox"].as_str(), sandbox, "{}", list[i]);
+            assert!(list[i].as_object().unwrap().contains_key("sandbox"), "{}", list[i]);
+        }
+        for (slug, csp) in [("tabs", CSP_WITH_THE_SETTING), ("off", CSP_WITHOUT_THE_SETTING), ("plain", CSP_WITHOUT_THE_SETTING)] {
+            let grant = state.grants.issue(FILES_PREFIX, slug);
+            for path in ["index.html", "site.css", "app.js"] {
+                let (status, h, _) = get_host(&app, &format!("{FILES_PREFIX}/{slug}/{grant}/{path}"), "dash.example.test").await;
+                assert_eq!(status, StatusCode::OK, "{slug} {path}");
+                let policies: Vec<_> = h.get_all(header::CONTENT_SECURITY_POLICY).iter().map(|v| v.to_str().unwrap()).collect();
+                let scoped = scoped_csp("dash.example.test", slug, &grant).unwrap();
+                assert_eq!(policies, [csp, scoped.as_str()], "{slug} {path}");
+            }
+            // A refusal under the page's own grant.
+            for path in ["missing.css", "notes.txt", ".x.css"] {
+                let (status, h, _) = get_host(&app, &format!("{FILES_PREFIX}/{slug}/{grant}/{path}"), "dash.example.test").await;
+                assert!(status.is_client_error(), "{slug} {path}");
+                assert_file_headers(&h);
+                assert_eq!(h.get_all(header::CONTENT_SECURITY_POLICY).iter().count(), 1, "{slug} {path}");
+            }
+        }
+        // Refused: no such page, a page that is not available, no valid grant.
+        for (path, want) in [
+            (format!("nope/{}/index.html", state.grants.issue(FILES_PREFIX, "nope")), StatusCode::NOT_FOUND),
+            (format!("broken/{}/index.html", state.grants.issue(FILES_PREFIX, "broken")), StatusCode::NOT_FOUND),
+            ("tabs/123-abc/index.html".to_string(), StatusCode::UNAUTHORIZED),
+        ] {
+            let (status, h, _) = get_host(&app, &format!("{FILES_PREFIX}/{path}"), "dash.example.test").await;
+            assert_eq!(status, want, "{path}");
+            assert_file_headers(&h);
+        }
+        assert_eq!(CSP, CSP_WITHOUT_THE_SETTING);
+        for text in [STATIC_FRAME.csp, STATIC_FRAME.sandbox, NEW_TAB_FRAME.csp, NEW_TAB_FRAME.sandbox] {
+            for flag in ["allow-same-origin", "allow-top-navigation", "allow-forms", "allow-modals"] {
+                assert!(!text.contains(flag), "{flag}: {text}");
+            }
+        }
+    }
+
+    /// The setting is for a page with `dir`; a live page with it is not
+    /// available, and neither is an entry whose value is not a boolean.
+    #[test]
+    fn new_tab_links_is_refused_on_a_live_page_and_when_not_a_boolean() {
+        let t = tempfile::tempdir().unwrap();
+        let g = page_dir(t.path(), "good").to_string_lossy().to_string();
+        let url = "https://app.example.test/";
+        let pages = check(
+            &[
+                written(serde_json::json!({"slug": "l1", "title": "L", "url": url, "new_tab_links": true})),
+                written(serde_json::json!({"slug": "l2", "title": "L", "url": url, "new_tab_links": false})),
+                written(serde_json::json!({"slug": "s1", "title": "S", "dir": g, "new_tab_links": "true"})),
+                written(serde_json::json!({"slug": "s2", "title": "S", "dir": g, "new_tab_links": 1})),
+                written(serde_json::json!({"slug": "s3", "title": "S", "dir": g, "new_tab_links": true})),
+            ],
+            &own_rules(false),
+        );
+        assert_eq!(reason(&pages[0]), "new_tab_links is only for a page with dir (a static page), not for a live page (url)");
+        assert_eq!(pages[0].kind, LocalPageKind::Live);
+        assert!(pages[1].live_url().is_some(), "{:?}", pages[1]);
+        for p in &pages[2..4] {
+            assert_eq!(reason(p), "new_tab_links is not a boolean");
+        }
+        assert!(pages[4].source.is_ok(), "{:?}", pages[4]);
+    }
+
     #[test]
     fn redacted_uri_replaces_the_grant() {
         let g = "1700000000-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1677,7 +1846,7 @@ mod tests {
             v[1],
             serde_json::json!({
                 "slug": "app", "title": "Live", "kind": "live", "available": true, "reason": null,
-                "frame_url": "https://app.example.test/start?x=1"
+                "frame_url": "https://app.example.test/start?x=1", "sandbox": null
             })
         );
         assert_eq!((v[2]["kind"].as_str(), v[2]["available"].as_bool()), (Some("live"), Some(false)));

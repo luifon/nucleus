@@ -47,6 +47,11 @@ widgets = [
 # access to the dashboard, and load nothing outside the page's own folder;
 # and the frame cannot navigate to another site). slug: 1-32 of a-z, 0-9 and -;
 # title: 1-40 characters; dir: an absolute path to a folder with index.html.
+# new_tab_links (optional, only with dir, default false): true lets the page
+# open its links (target="_blank") in a new browser tab. The page can then
+# open any address there, and the address can carry what the page's scripts
+# can read (ADR-053, "Links that open a new tab"). An older build that does
+# not know the key shows the page as not available.
 # A wrong entry is skipped and shown as not available, with the reason.
 # Anyone who can read the dashboard (over the tailnet, ADR-015) can read
 # them.
@@ -54,6 +59,7 @@ widgets = [
 # slug = "example"
 # title = "Example"
 # dir = "/absolute/path/to/a/folder/with/index.html"
+# new_tab_links = false
 #
 # A live page: a web app of yours that runs elsewhere, shown in a frame by
 # its address instead of a folder (url instead of dir; exactly one of the

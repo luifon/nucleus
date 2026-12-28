@@ -18,4 +18,11 @@ reason: string | null,
  * The frame's URL: for a static page the file route's URL with a
  * grant; for a live page its address. Only for an available page.
  */
-frame_url: string | null, };
+frame_url: string | null,
+/**
+ * The whole `sandbox` attribute of the frame of an available static
+ * page, the same flags as in the header of its files. `null` for a live
+ * page, whose frame has the web app's own fixed sandbox, and for a page
+ * that is not available.
+ */
+sandbox: string | null, };
