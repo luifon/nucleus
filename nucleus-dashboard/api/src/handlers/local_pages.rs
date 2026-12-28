@@ -23,10 +23,11 @@
 //!       that page's folder
 //!
 //! The file route needs a grant because the frame has an opaque origin: the
-//! browser sends the frame's requests as cross-site and without the
-//! dashboard's cookies, so the read check cannot pass for them. Only a
-//! browser that passed the read check on the list gets a grant, and a grant
-//! opens only the folder of the page it was given for.
+//! browser sends the frame's requests without the dashboard's cookies and,
+//! over https and at a loopback address, as cross-site, so the read check
+//! would refuse them there. Only a browser that passed the read check on the
+//! list gets a grant, and a grant opens only the folder of the page it was
+//! given for.
 //!
 //! The file route serves regular files inside the folder only: no `..`, no
 //! empty or dot segment, no dotfile, no symlink that resolves outside the

@@ -5,15 +5,18 @@
 //!
 //! - [`Class::Read`]: every route that returns private or operational
 //!   content or changes state (the Home list's writes).
-//!   A cross-site request is refused (403, [`require_same_site`]) before the
-//!   handler runs; that is the dashboard's defence against another site
-//!   using the operator's browser on the tailnet.
+//!   A request whose `Sec-Fetch-Site` or `Origin` header shows that it is
+//!   cross-site is refused (403, [`require_same_site`]) before the handler
+//!   runs; that is the dashboard's defence against another site using the
+//!   operator's browser on the tailnet. Over plain http to a host that is not
+//!   loopback, a browser may send neither header, and the request passes.
 //! - [`Class::Open`]: the health route and the static page. No check; each
 //!   one states why.
 //! - [`Class::Grant`]: a route whose path carries a grant ([`Grants`]) that a
 //!   read route gave to a browser. The local pages' files (ADR-053) use it:
-//!   a sandboxed frame has an opaque origin, so the browser sends its
-//!   requests as cross-site and the read check cannot pass for them.
+//!   a sandboxed frame has an opaque origin, so over https and at a loopback
+//!   address the browser sends its requests as cross-site, and the read check
+//!   would refuse them.
 //!
 //! Axum 0.8 has no public way to list the routes of a built router, so the
 //! list is not read from the router. Instead every route is added through
