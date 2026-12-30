@@ -173,8 +173,9 @@ source_vocabulary = [
 ]
 # Never reported as orphans: hubs, journals, the archive, and files and
 # folders whose name starts with `_`. A folder's list note named after its
-# folder ("Archives index.md", CLAUDE.md Rule 9.9) is exempt from the orphan,
-# frontmatter and duplicate findings without a glob here.
+# folder ("Archives index.md", CLAUDE.md Rule 9.9) is exempt from orphan,
+# frontmatter, duplicate_name, dated_series and similar_title without a glob
+# here; duplicate_content compares it like every other note of 60 words or more.
 orphan_exempt = ["README.md", "index.md", "Home.md", "_*", "1-Main-Notes/**", "2-Daily-Notes/**", "7-Archives/**"]
 # Never reported for frontmatter or source.
 frontmatter_exempt = ["README.md", "Home.md"]

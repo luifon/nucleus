@@ -1026,10 +1026,13 @@ const MINHASH_K: usize = 64;
 
 /// True for a list note of its folder under the vault's newer naming
 /// (`7-Archives/Archives index.md`, `4-Areas/Team/Team index.md`;
-/// `super::list_note`). Such a note is exempt from the orphan, frontmatter
-/// and duplicate findings whatever the configured globs say, as
-/// `README.md` and `index.md` are by the default globs and by
-/// `is_generic_name`. A note whose name only ends in "index" is not.
+/// `super::list_note`). Such a note is exempt from `orphan`, `frontmatter`,
+/// `duplicate_name`, `dated_series` and `similar_title` whatever the
+/// configured globs say. `duplicate_content` compares it like every other
+/// note of `CONTENT_MIN_WORDS` words or more. `README.md` and `index.md` are
+/// exempt from the same three duplicate findings by `is_generic_name`; from
+/// `orphan` (both) and `frontmatter` (`README.md`) by the default globs. A
+/// note whose name only ends in "index" is not exempt.
 fn is_renamed_list_note(rel: &str) -> bool {
     let mut parts = rel.rsplit('/');
     let file = parts.next().unwrap_or(rel);
