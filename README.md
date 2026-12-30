@@ -85,7 +85,8 @@ reaper keeps the tmux server tidy.
   ```
   ~/Documents/Obsidian/
   ├── 1-Main-Notes/<subject>/              current-state notes; handoff/ holds the notes between sessions
-  ├── 2-Daily-Notes/                       time-anchored journal (YYYY-MM-DD.md), flat
+  ├── 2-Daily-Notes/                       time-anchored journal
+  │   ├── <year>/<MM-Month>/               YYYY-MM-DD.md, for example 2026/12-December/2026-12-29.md
   │   └── _needs-me/                       tasks waiting for the operator's list; filed/ below it
   ├── 3-Projects/<group>/<project>/        the group is Contracts, Personal or Products
   ├── 4-Areas/<area>/                      ongoing responsibilities; Accounts is never searched or shown

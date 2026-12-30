@@ -2,8 +2,9 @@
 
 Date: 2026-12-21
 Status: accepted, implemented.
-Amended 2026-12-30: the vault check also accepts daily notes in year and
-month folders ("Daily notes in the vault check" below).
+Amended 2026-12-30: daily notes are in year and month folders ("Daily notes
+in year and month folders" below), and the vault check accepts them there
+("Daily notes in the vault check" below).
 
 Supersedes the folder list, the unclassified-note rule and the Slipbox
 part of [[ADR-005]]. Changes [[ADR-035]] (search exclusions, vault check),
@@ -30,7 +31,7 @@ Seven top folders. CLAUDE.md Rule 9 has the writing rules.
 | Folder | Holds |
 |---|---|
 | `1-Main-Notes/<subject>/` | Current-state notes; `handoff/` below it holds the handoff notes between sessions |
-| `2-Daily-Notes/` | Daily notes, flat. One subfolder, `_needs-me/` (with `filed/` below it), holds the offline notes of the operator's list |
+| `2-Daily-Notes/` | Daily notes, in `<year>/<MM-Month>/`. `_needs-me/` (with `filed/` below it) holds the offline notes of the operator's list |
 | `3-Projects/<group>/<project>/` | Projects. The group is `Contracts`, `Personal` or `Products` |
 | `4-Areas/<area>/` | Responsibilities that belong to no single project. `Accounts` holds account notes and recovery codes |
 | `5-Resources/<topic>/` | Reference material |
@@ -44,6 +45,20 @@ context is compacted, when work stays open. No Nucleus code enforces them.
 A note that fits no folder is no longer put aside. The session asks the
 operator; when nobody can answer, it appends the text to the daily note of
 the day and says that the place is undecided.
+
+**Daily notes in year and month folders (2026-12-30).** A day's note is
+`2-Daily-Notes/<year>/<MM-Month>/YYYY-MM-DD.md`, for example
+`2-Daily-Notes/2026/12-December/2026-12-29.md`. The month folder has two
+digits, a hyphen and the English name, `01-January` to `12-December`. A
+weekly review (`2026-W21.md`) is directly in the year folder, a monthly
+review (`2026-05.md`) in its month folder. `_needs-me/` stays directly in
+`2-Daily-Notes/`. Reason: before, all daily notes were in one folder, and
+with a note for each day it became too long to read.
+
+A writer makes a missing year or month folder without asking. It does not
+make the list notes of these folders; on the operator's machine a job makes
+them. A link to a day's note has its path, because another note can have the
+same date as its name, and a link by name alone then opens the other one.
 
 ## What changed in Nucleus
 
@@ -96,13 +111,16 @@ code accepts both layouts. The vault must be moved before this version runs
   directly in `2-Daily-Notes/`, directly in a year folder of it (`2026/`,
   four digits), or directly in a month folder of a year folder
   (`2026/12-December/`: `01` to `12`, a hyphen and a name). Before, only a
-  note directly in `2-Daily-Notes/` was one. The duplicate checks skip daily
-  notes. They read the notes in `_needs-me/`, at any depth, as they did in
-  the old folder, and the notes in every other subfolder. The orphan check
-  exempts everything below `2-Daily-Notes/` by default. The rule is
-  `is_daily_note` in `core/src/vault/check.rs`; it has no setting. It accepts
-  all three places at the same time, so the duplicate checks skip a daily
-  note before, during and after its move into a month folder.
+  note directly in `2-Daily-Notes/` was one. Three duplicate checks skip
+  daily notes: `duplicate_name`, `dated_series` and `similar_title`. The
+  fourth, `duplicate_content` (near-identical text), compares every note of
+  60 words or more, also daily notes. All four read the notes in
+  `_needs-me/`, at any depth, as they did in the old folder, and the notes in
+  every other subfolder. The orphan check exempts everything below
+  `2-Daily-Notes/` by default. The rule is `is_daily_note` in
+  `core/src/vault/check.rs`; it has no setting. It accepts all three places
+  at the same time, so those three checks skip a daily note before, during
+  and after its move into a month folder.
 
 ## Alternatives
 

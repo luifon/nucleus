@@ -180,7 +180,7 @@ the PARA model behind them is in ADR-005). There is no inbox.
 | # | Folder | Belongs here |
 |---|---|---|
 | 1 | `1-Main-Notes` | One folder per subject: `<subject>/` holds the current-state notes (the record of the subject that is read before acting), `<subject>/handoff/` holds the handoff notes between sessions |
-| 2 | `2-Daily-Notes` | Time-anchored journal entries (`YYYY-MM-DD.md`), flat. Its one subfolder, `_needs-me/`, holds tasks waiting for the operator's list (Rule 17) |
+| 2 | `2-Daily-Notes` | Time-anchored journal entries: `<year>/<MM-Month>/YYYY-MM-DD.md`, for example `2026/12-December/2026-12-29.md` (`01-January` to `12-December`). A weekly review (`2026-W21.md`) is directly in the year folder, a monthly review (`2026-05.md`) in its month folder. `_needs-me/`, directly in `2-Daily-Notes`, holds tasks waiting for the operator's list (Rule 17) |
 | 3 | `3-Projects` | Efforts with an outcome: `<group>/<project>/`, where the group is `Contracts` (work for a client), `Personal` (built for the operator's own use) or `Products` (product ideas) |
 | 4 | `4-Areas` | Ongoing responsibilities, no end date, that belong to no single project |
 | 5 | `5-Resources` | Reference material on topics of interest |
@@ -218,7 +218,8 @@ When you write into the vault, follow these rules:
    `4-Areas/Areas index.md`, `5-Resources/Resources index.md`,
    `6-Pages/Pages index.md`, `7-Archives/Archives index.md`).
    Quick routing rules:
-     - Time-anchored ("log this for today", "today I learned...") → `2-Daily-Notes/YYYY-MM-DD.md`
+     - Time-anchored ("log this for today", "today I learned...") →
+       `2-Daily-Notes/<year>/<MM-Month>/YYYY-MM-DD.md`
      - Concrete project work → `3-Projects/<group>/<X>/` (X must already exist)
      - Ongoing responsibility → `4-Areas/<X>/` (X must exist)
      - Reference material → `5-Resources/<X>/` (X must exist), also when one
@@ -244,9 +245,10 @@ When you write into the vault, follow these rules:
    of my projects, put it there"). When a new project's group is not clear,
    ask. Speculative creation is forbidden — when in doubt, use the
    can't-classify rule above. Allowed without direction: the `handoff/`
-   folder of an existing subject, the owner's folder in `6-Pages/`, and the
-   folders of an archived item's path. `3-Projects/` has no other groups, and
-   `2-Daily-Notes/` no other subfolder.
+   folder of an existing subject, the owner's folder in `6-Pages/`, the
+   folders of an archived item's path, and a missing year or month folder in
+   `2-Daily-Notes/`. `3-Projects/` has no other groups, and `2-Daily-Notes/`
+   no subfolders except these and `_needs-me/`.
 
 4. **Prefer APPEND over CREATE** when an existing file already covers a
    theme. Look at existing notes' titles + frontmatter; if a captured
@@ -254,8 +256,8 @@ When you write into the vault, follow these rules:
    separator) instead of creating a new duplicate. A current-state note in
    `1-Main-Notes/` is corrected in place instead, and a handoff note is
    always a new file. For `2-Daily-Notes`,
-   if today's note already exists, ALWAYS append with a `## HH:MM`
-   sub-heading rather than creating a new file.
+   if today's note already exists in its month folder, ALWAYS append with a
+   `## HH:MM` sub-heading rather than creating a new file.
    Find the existing note with the vault search, not the folder tree:
    `./target/release/nucleus vault-search <theme words> [--bucket <folder>]`
    (ADR-035; skill `vault-search`). It covers titles, headings, tags,
@@ -269,6 +271,10 @@ When you write into the vault, follow these rules:
 6. **Link siblings.** Read the immediate sibling notes in the destination
    folder and add `[[wiki-links]]` to anything thematically related.
    Don't fabricate links to notes that don't exist.
+   A link to a day's note has its path
+   (`[[2-Daily-Notes/2026/12-December/2026-12-29|2026-12-29]]`): another
+   note can have the same date as its name, and a link by name alone then
+   opens the other one.
 
 7. **Frontmatter every NEW file.** YAML block at top:
    ```yaml
@@ -283,7 +289,8 @@ When you write into the vault, follow these rules:
 
 8. **New sub-folders get a list note.** When you create multiple files
    in a NEW sub-folder, also create a list note in that folder linking
-   the siblings.
+   the siblings. Not in a year or month folder of `2-Daily-Notes/`: on the
+   operator's machine a job makes those list notes.
 
 9. **List notes are named `<folder words> index.md`.** A folder's list
    note (the note that lists or explains the other notes of its folder)
