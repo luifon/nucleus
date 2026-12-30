@@ -701,6 +701,28 @@ mod tests {
         assert_eq!(paths, ["2-Daily-Notes/_needs-me/Buy a rocket.md"]);
     }
 
+    /// A note that was indexed and is then moved into a subfolder is found at
+    /// its new path only, also with its top folder as the bucket.
+    #[tokio::test]
+    async fn a_moved_note_is_found_at_its_new_path_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let (old, new) = ("2-Daily-Notes/2026-12-29.md", "2-Daily-Notes/2026/12-December/2026-12-29.md");
+        write(&vault, old, "# 2026-12-29\nrocket\n");
+        set_rules(&tmp.path().join("ws"), &[]);
+        let w = writer(tmp.path()).await;
+        for (path, bucket) in [(old, None), (new, None), (new, Some("2-Daily-Notes"))] {
+            if path == new && vault.join(old).exists() {
+                fs::create_dir_all(vault.join(new).parent().unwrap()).unwrap();
+                fs::rename(vault.join(old), vault.join(new)).unwrap();
+            }
+            let (_, ex) = w.update(&vault).await.unwrap();
+            let r = search(w.pool(), "rocket", &SearchOpts { bucket, limit: 10 }, &ex).await.unwrap();
+            let paths: Vec<_> = r.hits.iter().map(|h| h.path.as_str()).collect();
+            assert_eq!(paths, [path], "bucket {bucket:?}");
+        }
+    }
+
     /// `%` and `_` in a bucket filter match only themselves.
     #[tokio::test]
     async fn bucket_filter_is_literal() {

@@ -2,6 +2,8 @@
 
 Date: 2026-12-21
 Status: accepted, implemented.
+Amended 2026-12-30: the vault check also accepts daily notes in year and
+month folders ("Daily notes in the vault check" below).
 
 Supersedes the folder list, the unclassified-note rule and the Slipbox
 part of [[ADR-005]]. Changes [[ADR-035]] (search exclusions, vault check),
@@ -90,10 +92,17 @@ code accepts both layouts. The vault must be moved before this version runs
   `duplicate_exempt` is no longer empty by default: it holds
   `**/handoff/**`, because the handoff notes of a subject are a dated series
   by design.
-- **Daily notes in the vault check.** Only a note directly in
-  `2-Daily-Notes/` is a daily note. The duplicate checks skip daily notes and
-  read the notes in `_needs-me/`, as they did in the old folder. The orphan
-  check exempts both.
+- **Daily notes in the vault check.** Since 2026-12-30 a daily note is a note
+  directly in `2-Daily-Notes/`, directly in a year folder of it (`2026/`,
+  four digits), or directly in a month folder of a year folder
+  (`2026/12-December/`: `01` to `12`, a hyphen and a name). Before, only a
+  note directly in `2-Daily-Notes/` was one. The duplicate checks skip daily
+  notes. They read the notes in `_needs-me/`, at any depth, as they did in
+  the old folder, and the notes in every other subfolder. The orphan check
+  exempts everything below `2-Daily-Notes/` by default. The rule is
+  `is_daily_note` in `core/src/vault/check.rs`; it has no setting. It accepts
+  all three places at the same time, so the duplicate checks skip a daily
+  note before, during and after its move into a month folder.
 
 ## Alternatives
 

@@ -1044,15 +1044,37 @@ fn duplicate_group_exempt(related: &[String], exempt: &GlobSet) -> bool {
     !related.is_empty() && related.iter().all(|p| exempt.matches(p))
 }
 
+/// True for a daily note (ADR-055), by its place alone: a note directly in
+/// `2-Daily-Notes/`, directly in a year folder of it (`2026/`: four digits),
+/// or directly in a month folder of a year folder (`2026/12-December/`: `01`
+/// to `12`, a hyphen and a name of letters). A note in any other subfolder is
+/// not one: `_needs-me/` holds task notes, at any depth, which are checked
+/// like any other note.
+fn is_daily_note(rel: &str) -> bool {
+    let is_year = |dir: &str| dir.len() == 4 && dir.bytes().all(|b| b.is_ascii_digit());
+    let is_month = |dir: &str| {
+        dir.split_once('-').is_some_and(|(number, name)| {
+            number.len() == 2
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && ("01"..="12").contains(&number)
+                && !name.is_empty()
+                && name.chars().all(char::is_alphabetic)
+        })
+    };
+    match folder_of(rel).split('/').collect::<Vec<_>>()[..] {
+        ["2-Daily-Notes"] => true,
+        ["2-Daily-Notes", year] => is_year(year),
+        ["2-Daily-Notes", year, month] => is_year(year) && is_month(month),
+        _ => false,
+    }
+}
+
 fn duplicate_groups(notes: &[Note]) -> Vec<Finding> {
     let mut out = Vec::new();
-    // Only a note directly in the folder is a daily note. Its subfolder
-    // `_needs-me/` holds task notes, which are checked like any other note.
-    let daily = |rel: &str| rel.strip_prefix("2-Daily-Notes/").is_some_and(|rest| !rest.contains('/'));
     let candidates: Vec<usize> = (0..notes.len())
         .filter(|&i| {
             let rel = &notes[i].file.rel;
-            !daily(rel) && !super::is_generic_name(notes[i].file.file_name()) && !is_renamed_list_note(rel)
+            !is_daily_note(rel) && !super::is_generic_name(notes[i].file.file_name()) && !is_renamed_list_note(rel)
         })
         .collect();
     let paths = |g: &[usize]| g.iter().map(|&i| notes[i].file.rel.clone()).collect::<Vec<_>>();
@@ -1716,6 +1738,128 @@ mod tests {
         );
         let orphans: Vec<_> = of(&r, KIND_ORPHAN).iter().filter_map(|f| f.path.clone()).collect();
         assert_eq!(orphans, ["4-Areas/Home/Water the plants.md"]);
+    }
+
+    #[test]
+    fn a_daily_note_is_known_by_its_folder() {
+        for dir in [
+            "2-Daily-Notes",
+            "2-Daily-Notes/2026",
+            "2-Daily-Notes/2026/01-January",
+            "2-Daily-Notes/2026/12-December",
+        ] {
+            assert!(is_daily_note(&format!("{dir}/2026-12-29.md")), "{dir}");
+        }
+        for dir in [
+            "4-Areas/2026/12-December",
+            "7-Archives/2-Daily-Notes",
+            "2-Daily-Notes/_needs-me",
+            "2-Daily-Notes/_needs-me/2026/12-December",
+            "2-Daily-Notes/Trips",
+            "2-Daily-Notes/12-December",
+            "2-Daily-Notes/226",
+            "2-Daily-Notes/2026/2026",
+            "2-Daily-Notes/2026/00-January",
+            "2-Daily-Notes/2026/13-December",
+            "2-Daily-Notes/2026/1-January",
+            "2-Daily-Notes/2026/12",
+            "2-Daily-Notes/2026/12-",
+            "2-Daily-Notes/2026/12-29",
+            "2-Daily-Notes/2026/12-December/Trips",
+        ] {
+            assert!(!is_daily_note(&format!("{dir}/2026-12-29.md")), "{dir}");
+        }
+        assert!(!is_daily_note("2026-12-29.md"));
+    }
+
+    /// ADR-055: a day's note may share its file name with a note elsewhere
+    /// (a check-in named by date), whether it lies directly in the folder,
+    /// in its year folder or in its month folder.
+    #[test]
+    fn a_days_note_is_no_duplicate_in_any_of_its_three_places() {
+        let mut reported = Vec::new();
+        for dir in ["2-Daily-Notes", "2-Daily-Notes/2026", "2-Daily-Notes/2026/12-December"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path();
+            let f = fm("2026-12-29", "manual");
+            write(vault, &format!("{dir}/2026-12-29.md"), &format!("{f}A day.\n"));
+            write(vault, "4-Areas/Team/check-ins/2026-12-29.md", &format!("{f}A check-in.\n"));
+            let r = run(vault, &ex(), &opts(false)).unwrap();
+            if !of(&r, KIND_DUPLICATE_NAME).is_empty() {
+                reported.push(dir);
+            }
+        }
+        assert!(reported.is_empty(), "reported as duplicate_name in {reported:?}");
+    }
+
+    /// ADR-055: a note in any other subfolder of `2-Daily-Notes/` is checked,
+    /// also when that subfolder has folders named like a year and a month.
+    #[test]
+    fn notes_in_other_subfolders_of_the_daily_notes_are_checked() {
+        for dir in [
+            "2-Daily-Notes/_needs-me",
+            "2-Daily-Notes/_needs-me/filed/2026-01",
+            "2-Daily-Notes/_needs-me/2026/12-December",
+            "2-Daily-Notes/Trips",
+            "2-Daily-Notes/2026/Trips",
+            "2-Daily-Notes/2026/12-December/Trips",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path();
+            let f = fm("2026-01-01", "manual");
+            let note = format!("{dir}/Buy oat milk.md");
+            write(vault, &note, &format!("{f}a\n"));
+            write(vault, "4-Areas/Home/Buy oat milk.md", &format!("{f}b\n"));
+            let r = run(vault, &ex(), &opts(false)).unwrap();
+            let names = of(&r, KIND_DUPLICATE_NAME);
+            assert_eq!(names.len(), 1, "{dir}: {names:?}");
+            assert_eq!(names[0].related, [note.as_str(), "4-Areas/Home/Buy oat milk.md"]);
+        }
+    }
+
+    /// The list notes of the year and month folders need no header and no
+    /// link to them, and their like names are no finding.
+    #[test]
+    fn list_notes_of_year_and_month_folders_give_no_finding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path();
+        write(vault, "2-Daily-Notes/2025/2025 daily notes index.md", "# 2025 daily notes\n");
+        write(vault, "2-Daily-Notes/2026/2026 daily notes index.md", "# 2026 daily notes\n");
+        for (dir, month) in [("10-October", "10 October"), ("11-November", "11 November"), ("12-December", "12 December")] {
+            write(
+                vault,
+                &format!("2-Daily-Notes/2026/{dir}/2026-{month} daily notes index.md"),
+                &format!("# 2026-{month} daily notes\n"),
+            );
+        }
+        let r = run(vault, &ex(), &opts(false)).unwrap();
+        for kind in [KIND_ORPHAN, KIND_FRONTMATTER, KIND_SIMILAR_TITLE, KIND_DUPLICATE_NAME, KIND_DATED_SERIES] {
+            assert!(of(&r, kind).is_empty(), "{kind}: {:?}", of(&r, kind));
+        }
+    }
+
+    /// A link to a day's note in its month folder resolves by the note's name
+    /// and by its path.
+    #[test]
+    fn links_to_a_days_note_in_its_month_folder_resolve() {
+        let day = "2-Daily-Notes/2026/12-December/2026-12-29.md";
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path();
+        let f = fm("2026-12-29", "manual");
+        write(vault, day, &format!("{f}A day.\n"));
+        write(
+            vault,
+            "4-Areas/Team/Plan.md",
+            &format!("{f}[[2026-12-29]] [[2-Daily-Notes/2026/12-December/2026-12-29]]\n"),
+        );
+        let r = run(vault, &ex(), &opts(false)).unwrap();
+        assert!(of(&r, KIND_BROKEN_LINK).is_empty(), "{:?}", of(&r, KIND_BROKEN_LINK));
+
+        let paths = [day.to_string(), "4-Areas/Team/Plan.md".to_string()];
+        let resolver = Resolver::new(&paths, &paths);
+        for target in ["2026-12-29", "2-Daily-Notes/2026/12-December/2026-12-29"] {
+            assert_eq!(resolver.resolve(target, "4-Areas/Team/Plan.md").as_deref(), Some(day), "{target}");
+        }
     }
 
     /// ADR-055: a series of dated handoff notes is intended, active or

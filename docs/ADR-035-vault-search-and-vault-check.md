@@ -1,5 +1,9 @@
 # ADR-035 — Vault search and the weekly vault check
 
+2026-12-30 (ADR-055): a note directly in a year folder (`2026/`) or in a
+month folder of it (`2026/12-December/`) of `2-Daily-Notes/` also counts as a
+daily note. The rules below are updated.
+
 2026-12-21 (ADR-055): the vault has a new layout without an inbox. The
 stale-inbox finding and its setting `inbox_max_age_days` were removed, the
 exclusion floor also covers `4-Areas/Accounts`, only a note directly in
@@ -210,7 +214,7 @@ Findings:
 
 | Kind | Rule |
 |---|---|
-| `duplicate_name` | The same file name (normalized) in more than one folder. `[[name]]` is ambiguous. Generic names and daily notes are skipped. |
+| `duplicate_name` | The same file name (normalized) in more than one folder. `[[name]]` is ambiguous. Generic names and daily notes (ADR-055: a note directly in `2-Daily-Notes/`, in `2-Daily-Notes/<year>/` or in `2-Daily-Notes/<year>/<month>/`) are skipped. |
 | `dated_series` | Three or more notes in one folder whose names are a date plus the same theme (`2026-03-01-standup`, `2026-03-08-standup`, …): notes that should have been appends (Rule 9.4). |
 | `similar_title` | Parsed titles (frontmatter `title`, else the first H1, else the file stem) with the date removed whose word sets have Jaccard similarity ≥ 0.8. |
 | `duplicate_content` | Bodies of 60+ words whose 5-word shingle sets have estimated Jaccard ≥ 0.6 (64-hash MinHash). |
