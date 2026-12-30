@@ -76,7 +76,8 @@ frontmatter, then body text.
 (two to four distinctive words). If a hit covers the theme, APPEND to that
 path instead of creating a new file. Several dated notes on one theme in one
 folder mean the theme already has a home: append to the most recent one or
-to its hub.
+to its hub. This does not choose the file of a journal entry: its path comes
+from the date of the day (CLAUDE.md Rule 9.4).
 
 **Linking siblings (Rule 9.6).** Search the destination bucket with
 `--bucket` for related notes and link only paths the search returned.

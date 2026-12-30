@@ -62,9 +62,11 @@ same date as its name, and a link by name alone then opens the other one.
 
 ## What changed in Nucleus
 
-The change is a hard cut: no code reads or writes the old folders, and no
-code accepts both layouts. The vault must be moved before this version runs
-(README, "Install the new vault layout").
+The change of the top folders of 2026-12-21 is a hard cut: no code reads or
+writes the old folders, and no code accepts both layouts. The vault must be
+moved before this version runs (README, "Install the new vault layout"). This
+is not about the year and month folders of the daily notes: the vault check
+accepts their old and new places ("Daily notes in the vault check" below).
 
 - **Offline notes of the operator's list.** The default folder is
   `2-Daily-Notes/_needs-me/` (`core/src/attention/remote.rs`,

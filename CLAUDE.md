@@ -255,10 +255,12 @@ When you write into the vault, follow these rules:
    fragment overlaps, append to that file (under a dated
    separator) instead of creating a new duplicate. A current-state note in
    `1-Main-Notes/` is corrected in place instead, and a handoff note is
-   always a new file. For `2-Daily-Notes`,
-   if today's note already exists in its month folder, ALWAYS append with a
-   `## HH:MM` sub-heading rather than creating a new file.
-   Find the existing note with the vault search, not the folder tree:
+   always a new file.
+   The place of a day's note comes from its date, not from a search: look at
+   the path of that day (`2-Daily-Notes/<year>/<MM-Month>/YYYY-MM-DD.md`).
+   When the note exists, ALWAYS append there under a `## HH:MM` heading; when
+   it does not exist, create it.
+   Find every other existing note with the vault search, not the folder tree:
    `./target/release/nucleus vault-search <theme words> [--bucket <folder>]`
    (ADR-035; skill `vault-search`). It covers titles, headings, tags,
    frontmatter and text, and never returns credential notes.
