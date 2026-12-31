@@ -674,15 +674,16 @@ pub(crate) async fn remove_category_in(
     // Not through `edit_in`: it also checks and corrects the other fields,
     // and an imported row can hold values that it refuses or changes. The
     // rows go in the order of their last change, so a list sorted by the
-    // last change keeps their order.
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, field_times FROM attention_items WHERE category = ?
+    // last change keeps their order. The reference to `categories` ignores
+    // letter case, so a row can hold the name in another spelling.
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, category, field_times FROM attention_items WHERE category = ? COLLATE NOCASE
          ORDER BY julianday(updated_at), updated_at, id",
     )
     .bind(&removed)
     .fetch_all(&mut *conn)
     .await?;
-    for (id, times) in &rows {
+    for (id, old, times) in &rows {
         let now = timestamp();
         let mut times: serde_json::Map<String, Value> = serde_json::from_str(times)?;
         times.insert("category".into(), Value::from(now.clone()));
@@ -695,7 +696,7 @@ pub(crate) async fn remove_category_in(
             .await?;
         let detail = serde_json::json!({
             "category": target, "category_removed": removed, "actor": actor,
-            "changes": {"category": {"old": removed, "new": target}},
+            "changes": {"category": {"old": old, "new": target}},
         });
         sqlx::query("INSERT INTO attention_events VALUES (?,?, 'updated',?, ?)")
             .bind(uuid::Uuid::new_v4().to_string())
@@ -740,20 +741,18 @@ async fn removed_categories(conn: &mut SqliteConnection, id: &str) -> Result<Vec
 /// filed under that category before the category was removed.
 async fn category_before_removal(conn: &mut SqliteConnection, input: &NewItem) -> Result<Option<String>> {
     let Some(key) = &input.source_key else { return Ok(None) };
-    let prior: Option<(String, String)> =
-        sqlx::query_as("SELECT id, category FROM attention_items WHERE source=? AND source_key=?")
-            .bind(&input.source)
-            .bind(key)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((id, present)) = prior else { return Ok(None) };
-    let same = |name: &str| name.eq_ignore_ascii_case(&input.category);
-    Ok(match original_filing(&mut *conn, &id).await? {
-        Some(filing) => filing["category"].as_str().filter(|name| same(name)).map(str::to_owned),
-        // An older row without a filing receipt is compared with its
-        // present values.
-        None => removed_categories(&mut *conn, &id).await?.iter().any(|name| same(name)).then_some(present),
-    })
+    let prior: Option<String> = sqlx::query_scalar("SELECT id FROM attention_items WHERE source=? AND source_key=?")
+        .bind(&input.source)
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(id) = prior else { return Ok(None) };
+    let names = match original_filing(&mut *conn, &id).await? {
+        Some(filing) => filing["category"].as_str().map(str::to_owned).into_iter().collect(),
+        // An older row without a filing receipt.
+        None => removed_categories(&mut *conn, &id).await?,
+    };
+    Ok(names.into_iter().find(|name| name.eq_ignore_ascii_case(&input.category)))
 }
 
 /// The details an item was filed with, from its `created` event. Older rows
@@ -770,7 +769,9 @@ async fn original_filing(conn: &mut SqliteConnection, id: &str) -> Result<Option
 }
 
 pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
-    listing_in(&mut *db.acquire().await?, history).await
+    // One read transaction, so the categories and the items are of the same
+    // moment, also while another program removes a category.
+    listing_in(&mut *db.begin().await?, history).await
 }
 
 pub(crate) async fn listing_in(conn: &mut SqliteConnection, history: bool) -> Result<Listing> {
@@ -1014,9 +1015,12 @@ pub(crate) async fn add_in(conn: &mut SqliteConnection, input: NewItem, op_id: O
                     }
                     // Older rows have no original filing receipt. Compare values
                     // still present on the row and refuse an ambiguous mismatch.
+                    // A removed category the row was in counts as its category.
                     None => {
-                        prior.title == input.title.trim()
-                            && prior.category.eq_ignore_ascii_case(&category)
+                        let mut names = removed_categories(&mut *tx, &prior.id).await?;
+                        names.push(prior.category.clone());
+                        names.iter().any(|name| name.eq_ignore_ascii_case(&category))
+                            && prior.title == input.title.trim()
                             && prior.description == input.description
                             && prior.source_url == input.source_url
                             && date(prior.due_at.as_deref()).ok().as_ref() == Some(&due_at)

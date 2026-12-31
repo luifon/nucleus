@@ -348,9 +348,10 @@ impl Read {
         }
     }
 
-    /// Run the read on a ledger (the homelab program, or the snapshot).
+    /// Run the read on a ledger (the homelab program, or the snapshot), in
+    /// one read transaction.
     pub async fn run(&self, db: &sqlx::SqlitePool) -> Result<Value> {
-        self.run_in(&mut *db.acquire().await?).await
+        self.run_in(&mut *db.begin().await?).await
     }
 
     /// Run the read on one connection.

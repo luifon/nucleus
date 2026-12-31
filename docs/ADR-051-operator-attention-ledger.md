@@ -78,21 +78,27 @@ longer exists.
   category under `changes`, as an edit of the category does, and the removed
   name under `category_removed`. Its `updated_at` changes, so an editor opened
   before the removal is told to reload. The items keep their order among
-  themselves in a list sorted by the last change, and are above items that
-  changed earlier. Each moved series gets an `updated` event in
+  themselves in a list sorted by the last change (an imported time without a
+  zone is read as UTC for this order), and are above items that changed
+  earlier. Each moved series gets an `updated` event in
   `attention_series_events` with the same two names. No other field changes.
 - **A repeated add.** The original filing in the `created` event is not
   changed. An add with a source key that names the removed category still
   returns its item when the other details are the same; the item is returned
-  with its present category. For an older item without a stored filing, the
-  program finds the removed name in the item's events. A new add that names
-  the removed category is refused.
+  with its present category. An add from the Mac has an operation id derived
+  from its key: while the record of that operation is kept (30 days), a
+  repeat returns the stored answer of the first add, which shows the item as
+  it was filed, with the removed category. For an older item without a stored
+  filing, the program finds the removed name in the item's events. A new add
+  that names the removed category is refused.
 - **A repeated import** of an old snapshot must name an existing category; the
   target works, because the category is not part of the compared source data.
 - **A note** that names the removed category is filed like a note with any
   other unknown category ("Offline notes and the filing job"): under the
   existing name with the smallest edit distance, which can be another one than
-  the target, and the description says so.
+  the target, and the description says so. When the removal commits in the
+  moment between the filing job's check of the answer and its write, that
+  note is reported as failed, stays taken, and the next run files it.
 
 ## Recurring series
 
@@ -567,8 +573,8 @@ The Mac's SSH key can be limited on the homelab to a forced command that
 allows only the commands of `nucleus needs-me`, each in one fixed form, and
 `op status`. That script is part of the operator's setup, outside this
 repository. A new command, for example `category-remove <name> --move-to
-<category>`, must be added to its list; before that the Mac reports it as
-not made.
+<category>`, must be added to its list. The script refuses with exit 126, so
+the Mac reports a command that is not on the list as not made.
 
 The settings fail closed. A file without a `[needs_me]` table means local
 mode. A table without `mode` is an error. A `nucleus.toml` that does not

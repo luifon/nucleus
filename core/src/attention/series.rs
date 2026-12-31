@@ -433,7 +433,7 @@ pub(crate) async fn edit_in(
 /// `updated` event, inside the caller's transaction (`remove_category_in`).
 /// Returns the number moved.
 pub(super) async fn move_category_in(tx: &mut SqliteConnection, removed: &str, target: &str) -> Result<usize> {
-    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM attention_series WHERE category=? ORDER BY id")
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM attention_series WHERE category=? COLLATE NOCASE ORDER BY id")
         .bind(removed)
         .fetch_all(&mut *tx)
         .await?;

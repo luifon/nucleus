@@ -1716,6 +1716,15 @@ async fn category_of(db: &sqlx::SqlitePool, id: &str) -> String {
     sqlx::query_scalar("SELECT category FROM attention_items WHERE id=?").bind(id).fetch_one(db).await.unwrap()
 }
 
+async fn version_and_times(db: &sqlx::SqlitePool, id: &str) -> (i64, serde_json::Value) {
+    let (version, times): (i64, String) = sqlx::query_as("SELECT version, field_times FROM attention_items WHERE id=?")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    (version, serde_json::from_str(&times).unwrap())
+}
+
 fn weekly(category: &str) -> super::series::NewSeries {
     serde_json::from_value(serde_json::json!({
         "category": category, "title": "Weekly report", "rrule": "FREQ=WEEKLY;BYDAY=FR", "lead_days": 1,
@@ -1737,7 +1746,11 @@ async fn removing_a_category_moves_open_and_closed_items_and_series_with_their_h
         edit_op(&db, &task.id, serde_json::json!({"expected_updated_at": task.updated_at, "status": status}), None).await.unwrap();
     }
     let series = super::series::add(&db, weekly("Errands"), at("2026-12-01T12:00:00Z"), chrono_tz::UTC).await.unwrap();
+    // The references ignore letter case, so a row can hold another spelling.
+    sqlx::query("UPDATE attention_items SET category='errands' WHERE id=?").bind(&open.id).execute(&db).await.unwrap();
+    sqlx::query("UPDATE attention_series SET category='ERRANDS'").execute(&db).await.unwrap();
     let before = listing(&db, true).await.unwrap().items;
+    let (closed_version, closed_times) = version_and_times(&db, &closed.id).await;
 
     // Both names are matched without regard to case.
     let result = remove_op(&db, "errands", "home", Some("remove")).await.unwrap();
@@ -1758,11 +1771,15 @@ async fn removing_a_category_moves_open_and_closed_items_and_series_with_their_h
             assert_eq!((event.event_type.as_str(), &event.occurred_at), ("updated", &item.updated_at));
             assert_eq!(event.detail, serde_json::json!({
                 "category": "Home", "category_removed": "Errands", "actor": "cli",
-                "changes": {"category": {"old": "Errands", "new": "Home"}},
+                "changes": {"category": {"old": old.category, "new": "Home"}},
             }));
         }
         assert_eq!(serde_json::to_value(item).unwrap(), expected, "only the category and the version changed");
     }
+    let mut expected_times = closed_times;
+    assert!(expected_times["status"].is_string(), "the time of the earlier edit is there");
+    expected_times["category"] = after.items.iter().find(|i| i.id == closed.id).unwrap().updated_at.clone().into();
+    assert_eq!(version_and_times(&db, &closed.id).await, (closed_version + 1, expected_times));
     let updated = |id: &str| after.items.iter().find(|i| i.id == id).unwrap().updated_at.clone();
     assert!(updated(&open.id) <= updated(&closed.id) && updated(&closed.id) <= updated(&cancelled.id), "the order of the last changes stays");
     // An editor opened before the removal is told to reload.
@@ -1896,6 +1913,12 @@ async fn a_repeated_add_of_a_moved_item_returns_the_old_item() {
     }
     let error = super::add(&db, new_item("Buy milk", "Errands")).await.unwrap_err();
     assert!(error.is::<super::UnknownCategory>(), "{error}");
+
+    // The same repeats after the name was added again.
+    add_category(&db, "Errands").await.unwrap();
+    for (task, title, key) in [(&filed, "Buy milk", "k1"), (&edited, "Buy bread", "k2"), (&older, "Buy eggs", "k3")] {
+        assert_eq!(super::add(&db, keyed_in("Errands", title, key)).await.unwrap().id, task.id);
+    }
 }
 
 fn keyed_in(category: &str, title: &str, key: &str) -> NewItem {
