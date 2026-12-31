@@ -51,6 +51,19 @@ export function shownList(home: AttentionHome | null | undefined): AttentionHome
   return !home || home.origin?.source === "unavailable" ? null : home;
 }
 
+/// Each category of the filter with its number of open tasks that the list can
+/// show, 0 included. A selected category that the list no longer has stays, so
+/// that it can be deselected.
+export function categoryCounts({ categories, rows }: Pick<AttentionHome, "categories" | "rows">,
+  selected: Iterable<string>): [category: string, count: number][] {
+  const counts = new Map<string, number>([...categories, ...selected].map((category) => [category, 0]));
+  for (const { item, visible } of rows) {
+    const count = counts.get(item.category);
+    if (visible && count !== undefined) counts.set(item.category, count + 1);
+  }
+  return [...counts];
+}
+
 export default function AttentionWidget({ filters, colors, timezone, refresh, settingsWarning }: {
   filters: string[]; colors: Record<string, string | undefined>; timezone: string; refresh: number; settingsWarning?: boolean;
 }) {
@@ -86,14 +99,14 @@ export default function AttentionWidget({ filters, colors, timezone, refresh, se
       <details className="home-filters">
         <summary>{categories.size ? `Categories (${categories.size})` : "All categories"}</summary>
         <div className="home-controls">
-          {[...new Set([...data.categories, ...categories])].map((category) =>
+          {categoryCounts(data, categories).map(([category, count]) =>
             <label key={category} style={{ color: colors[category] ?? color(category) }}>
               <input type="checkbox" checked={categories.has(category)} onChange={(event) => {
                 const next = new Set(categories);
                 if (event.target.checked) next.add(category);
                 else next.delete(category);
                 setCategories(next);
-              }} />{category}
+              }} />{category} ({count})
             </label>)}
           {!!categories.size && <button onClick={() => setCategories(new Set())}>Clear</button>}
         </div>

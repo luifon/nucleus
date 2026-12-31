@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import type { AttentionRow } from "@/lib/api/generated/AttentionRow";
 import type { AttentionHome } from "@/lib/api/generated/AttentionHome";
-import { historyDetails, keepEditedRow, OfflineNote, OfflineNotes, OfflineNoteWritten, shownList } from "./AttentionWidget";
+import { categoryCounts, historyDetails, keepEditedRow, OfflineNote, OfflineNotes, OfflineNoteWritten, shownList } from "./AttentionWidget";
 import { isOfflineNote } from "@/lib/api/home";
 import { dateInput, displayDate, SettingWarning } from "./shared";
 import { CalendarGrid, DeliveryNote, emptyDayText } from "./CalendarWidget";
@@ -25,6 +25,16 @@ test("a refresh keeps the open editor's row after the task leaves the filter", (
   expect(keepEditedRow([], [completed], draft)).toEqual([completed]);
   expect(keepEditedRow([completed], [completed], draft)).toEqual([completed]);
   expect(keepEditedRow([], [completed], null)).toEqual([]);
+});
+
+test("the category filter counts the open tasks of every category, whatever is selected", () => {
+  const row = (category: string, visible: boolean) => ({ item: { category }, visible }) as AttentionRow;
+  const home = { categories: ["Garden", "Boat", "Choir"],
+    rows: [row("Garden", true), row("Boat", false), row("Garden", true), row("Garden", false), row("Choir", true)] };
+  const counts = [["Garden", 2], ["Boat", 0], ["Choir", 1]];
+  expect(categoryCounts(home, [])).toEqual(counts);
+  expect(categoryCounts(home, ["Boat"])).toEqual(counts);
+  expect(categoryCounts(home, ["Removed"])).toEqual([...counts, ["Removed", 0]]);
 });
 
 test("a malformed imported date has a display fallback and an empty date editor", () => {
