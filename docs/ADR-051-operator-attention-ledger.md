@@ -78,9 +78,9 @@ longer exists.
   category under `changes`, as an edit of the category does, and the removed
   name under `category_removed`. Its `updated_at` changes, so an editor opened
   before the removal is told to reload. The items keep their order among
-  themselves in a list sorted by the last change (an imported time without a
-  zone is read as UTC for this order), and are above items that changed
-  earlier. Each moved series gets an `updated` event in
+  themselves in a list sorted by the last change, and are above items that
+  changed earlier. Only an imported time without a zone can get another
+  place: the removal reads it as UTC, the dashboard in its own zone. Each moved series gets an `updated` event in
   `attention_series_events` with the same two names. No other field changes.
 - **A repeated add.** The original filing in the `created` event is not
   changed. An add with a source key that names the removed category still

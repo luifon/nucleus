@@ -1801,6 +1801,30 @@ async fn removing_a_category_moves_open_and_closed_items_and_series_with_their_h
     assert_eq!(pass.filed[0].category, "Home");
 }
 
+/// The parts of a series are filed with one timestamp. The dashboard sorts
+/// by the last change and keeps the listing's order for equal ones.
+#[tokio::test]
+async fn removing_a_category_keeps_the_order_of_items_changed_at_the_same_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Errands").await.unwrap();
+    for title in ["One", "Two", "Three", "Four"] {
+        super::add(&db, new_item(title, "Errands")).await.unwrap();
+    }
+    sqlx::query("UPDATE attention_items SET created_at='2026-12-01T10:00:00Z', updated_at='2026-12-01T10:00:00Z'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let shown = async || -> Vec<String> {
+        let mut items = listing(&db, true).await.unwrap().items;
+        items.sort_by_key(|i| std::cmp::Reverse(at(&i.updated_at)));
+        items.into_iter().map(|i| i.id).collect()
+    };
+    let before = shown().await;
+    remove_op(&db, "Errands", "Home", None).await.unwrap();
+    assert_eq!(shown().await, before);
+}
+
 /// Rows from an import can hold values that an edit refuses or corrects
 /// (a cancelled task with a completion time, another status).
 #[tokio::test]

@@ -678,7 +678,7 @@ pub(crate) async fn remove_category_in(
     // letter case, so a row can hold the name in another spelling.
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, category, field_times FROM attention_items WHERE category = ? COLLATE NOCASE
-         ORDER BY julianday(updated_at), updated_at, id",
+         ORDER BY julianday(updated_at), updated_at, created_at, id DESC",
     )
     .bind(&removed)
     .fetch_all(&mut *conn)
