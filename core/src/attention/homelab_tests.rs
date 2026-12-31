@@ -1699,3 +1699,233 @@ async fn a_read_with_the_longest_deadline_answers_within_freedesks_limit() {
     assert!(started.elapsed() < remote::READ_BUDGET, "{:?}", started.elapsed());
     assert_eq!(viewed.origin.source, "snapshot");
 }
+
+// ── removing a category ───────────────────────────────────────────────────
+
+async fn remove_op(db: &sqlx::SqlitePool, name: &str, move_to: &str, op: Option<&str>) -> anyhow::Result<serde_json::Value> {
+    let command = crate::cmd::attention::Command::CategoryRemove { name: name.into(), move_to: move_to.into() };
+    crate::cmd::attention::execute(db, command, "", &env_with(op)).await
+}
+
+/// Every table of the list, for "nothing changed".
+async fn content(db: &sqlx::SqlitePool) -> serde_json::Value {
+    serde_json::to_value(snapshot::digest(db, None).await.unwrap()).unwrap()
+}
+
+async fn category_of(db: &sqlx::SqlitePool, id: &str) -> String {
+    sqlx::query_scalar("SELECT category FROM attention_items WHERE id=?").bind(id).fetch_one(db).await.unwrap()
+}
+
+fn weekly(category: &str) -> super::series::NewSeries {
+    serde_json::from_value(serde_json::json!({
+        "category": category, "title": "Weekly report", "rrule": "FREQ=WEEKLY;BYDAY=FR", "lead_days": 1,
+        "starts_on": "2026-11-29"
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn removing_a_category_moves_open_and_closed_items_and_series_with_their_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Errands").await.unwrap();
+    let closed = super::add(&db, new_item("Closed first", "Errands")).await.unwrap();
+    let cancelled = super::add(&db, new_item("Cancelled second", "Errands")).await.unwrap();
+    let open = super::add(&db, new_item("Open", "Errands")).await.unwrap();
+    let other = super::add(&db, new_item("Other", "Home")).await.unwrap();
+    for (task, status) in [(&closed, "completed"), (&cancelled, "cancelled")] {
+        edit_op(&db, &task.id, serde_json::json!({"expected_updated_at": task.updated_at, "status": status}), None).await.unwrap();
+    }
+    let series = super::series::add(&db, weekly("Errands"), at("2026-12-01T12:00:00Z"), chrono_tz::UTC).await.unwrap();
+    let before = listing(&db, true).await.unwrap().items;
+
+    // Both names are matched without regard to case.
+    let result = remove_op(&db, "errands", "home", Some("remove")).await.unwrap();
+    assert_eq!(result, serde_json::json!({"removed": "Errands", "moved_to": "Home", "items": 3, "series": 1}));
+
+    let after = listing(&db, true).await.unwrap();
+    assert_eq!(after.categories, ["Home"]);
+    for item in &after.items {
+        let old = before.iter().find(|i| i.id == item.id).unwrap();
+        let mut expected = serde_json::to_value(old).unwrap();
+        if item.id == other.id {
+            assert_eq!(updates(&db, &item.id).await, 0);
+        } else {
+            assert!(item.updated_at > old.updated_at);
+            expected["category"] = "Home".into();
+            expected["updated_at"] = item.updated_at.clone().into();
+            let event = super::history(&db, &item.id).await.unwrap().events.pop().unwrap();
+            assert_eq!((event.event_type.as_str(), &event.occurred_at), ("updated", &item.updated_at));
+            assert_eq!(event.detail, serde_json::json!({
+                "category": "Home", "category_removed": "Errands", "actor": "cli",
+                "changes": {"category": {"old": "Errands", "new": "Home"}},
+            }));
+        }
+        assert_eq!(serde_json::to_value(item).unwrap(), expected, "only the category and the version changed");
+    }
+    let updated = |id: &str| after.items.iter().find(|i| i.id == id).unwrap().updated_at.clone();
+    assert!(updated(&open.id) <= updated(&closed.id) && updated(&closed.id) <= updated(&cancelled.id), "the order of the last changes stays");
+    // An editor opened before the removal is told to reload.
+    let stale = edit_op(&db, &open.id, serde_json::json!({"expected_updated_at": open.updated_at, "title": "x"}), None).await;
+    assert!(stale.unwrap_err().is::<super::Conflict>());
+
+    // The series files its next task under the target.
+    let moved = super::series::list(&db).await.unwrap().remove(0);
+    assert_eq!((moved.id.as_str(), moved.category.as_str()), (series.id.as_str(), "Home"));
+    assert_ne!(moved.updated_at, series.updated_at);
+    let detail: String = sqlx::query_scalar("SELECT detail FROM attention_series_events WHERE series_id=? AND event_type='updated'")
+        .bind(&series.id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&detail).unwrap(), serde_json::json!({"category": "Home", "category_removed": "Errands"}));
+    let pass = super::series::materialize(&db, at("2026-12-03T12:00:00Z"), chrono_tz::UTC).await.unwrap();
+    assert!(pass.failed.is_empty());
+    assert_eq!(pass.filed[0].category, "Home");
+}
+
+/// Rows from an import can hold values that an edit refuses or corrects
+/// (a cancelled task with a completion time, another status).
+#[tokio::test]
+async fn removing_a_category_changes_no_other_field_of_an_imported_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Errands").await.unwrap();
+    let import = || serde_json::from_value(serde_json::json!({
+        "source": "old-store", "category": "Errands", "events": [],
+        "tasks": [{"id": "1", "title": "Imported", "status": "archived", "owner": "agent", "priority": "low",
+                   "completed_at": "2026-01-02 10:00:00", "created_at": "2026-01-01 10:00:00", "updated_at": "2026-01-02 10:00:00"}],
+    })).unwrap();
+    super::import(&db, import()).await.unwrap();
+    let before = listing(&db, true).await.unwrap().items.remove(0);
+    remove_op(&db, "Errands", "Home", None).await.unwrap();
+    let after = listing(&db, true).await.unwrap().items.remove(0);
+    let mut expected = serde_json::to_value(&before).unwrap();
+    expected["category"] = "Home".into();
+    expected["updated_at"] = after.updated_at.clone().into();
+    assert_eq!(serde_json::to_value(&after).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn a_refused_category_removal_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Errands").await.unwrap();
+    super::add(&db, new_item("Buy milk", "Errands")).await.unwrap();
+    let before = content(&db).await;
+    for (name, target, text) in [
+        ("Missing", "Home", "category not found: Missing. Existing categories: Errands, Home"),
+        ("Errands", "Missing", "category not found: Missing. Existing categories: Errands, Home"),
+        ("Errands", "errands", "Errands cannot be moved to itself; name another category with --move-to"),
+    ] {
+        let error = remove_op(&db, name, target, Some("refused")).await.unwrap_err();
+        assert!(super::is_refusal(&error));
+        assert_eq!(error.to_string(), text);
+    }
+    assert_eq!(content(&db).await, before);
+}
+
+#[tokio::test]
+async fn a_category_removal_that_fails_half_way_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Errands").await.unwrap();
+    super::add(&db, new_item("Buy milk", "Errands")).await.unwrap();
+    sqlx::query("CREATE TRIGGER keep BEFORE DELETE ON categories BEGIN SELECT RAISE(ABORT, 'stopped before the delete'); END")
+        .execute(&db)
+        .await
+        .unwrap();
+    let before = content(&db).await;
+    let error = remove_op(&db, "Errands", "Home", Some("half")).await.unwrap_err();
+    assert!(format!("{error:#}").contains("stopped before the delete"));
+    assert_eq!(content(&db).await, before);
+}
+
+#[tokio::test]
+async fn a_repeated_category_removal_returns_the_stored_result_and_moves_nothing_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    add_category(&db, "Errands").await.unwrap();
+    super::add(&db, new_item("Buy milk", "Errands")).await.unwrap();
+    let first = remove_op(&db, "Errands", "Home", Some("op-remove")).await.unwrap();
+    // The name is in use again when the lost request arrives a second time.
+    add_category(&db, "Errands").await.unwrap();
+    super::add(&db, new_item("Buy bread", "Errands")).await.unwrap();
+    let before = content(&db).await;
+    assert_eq!(remove_op(&db, "Errands", "Home", Some("op-remove")).await.unwrap(), first);
+    assert_eq!(content(&db).await, before);
+    // The same id with another target is another change.
+    add_category(&db, "Work").await.unwrap();
+    let error = remove_op(&db, "Errands", "Work", Some("op-remove")).await.unwrap_err();
+    assert!(error.is::<super::ops::OperationReused>());
+}
+
+/// An agent repeats an add with its source key long after the operation's
+/// record is gone: the original filing names the removed category.
+#[tokio::test]
+async fn a_repeated_add_of_a_moved_item_returns_the_old_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    for name in ["Errands", "Work"] {
+        add_category(&db, name).await.unwrap();
+    }
+    let filed = super::add(&db, keyed_in("Errands", "Buy milk", "k1")).await.unwrap();
+    // An item that an edit moved away before the removal.
+    let edited = super::add(&db, keyed_in("Errands", "Buy bread", "k2")).await.unwrap();
+    edit_op(&db, &edited.id, serde_json::json!({"expected_updated_at": edited.updated_at, "category": "Work"}), None).await.unwrap();
+    // A row from before the filing receipts: only its present values.
+    let older = super::add(&db, keyed_in("Errands", "Buy eggs", "k3")).await.unwrap();
+    sqlx::query("UPDATE attention_events SET detail='{}' WHERE item_id=?").bind(&older.id).execute(&db).await.unwrap();
+
+    // Two removals in sequence.
+    remove_op(&db, "Errands", "Home", None).await.unwrap();
+    remove_op(&db, "Home", "Work", None).await.unwrap();
+    for (task, title, key) in [(&filed, "Buy milk", "k1"), (&edited, "Buy bread", "k2"), (&older, "Buy eggs", "k3")] {
+        let again = super::add(&db, keyed_in("errands", title, key)).await.unwrap();
+        assert_eq!((again.id.as_str(), again.category.as_str()), (task.id.as_str(), "Work"));
+    }
+    assert_eq!(listing(&db, true).await.unwrap().items.len(), 3);
+
+    // Other details, a category the item never had, and a new key are
+    // refused as before.
+    let error = super::add(&db, keyed_in("Errands", "Buy cheese", "k1")).await.unwrap_err();
+    assert!(error.is::<super::FilingConflict>(), "{error}");
+    for (category, key) in [("Missing", "k1"), ("Missing", "k3"), ("Errands", "k4")] {
+        let error = super::add(&db, keyed_in(category, "Buy milk", key)).await.unwrap_err();
+        assert!(error.is::<super::UnknownCategory>(), "{error}");
+    }
+    let error = super::add(&db, new_item("Buy milk", "Errands")).await.unwrap_err();
+    assert!(error.is::<super::UnknownCategory>(), "{error}");
+}
+
+fn keyed_in(category: &str, title: &str, key: &str) -> NewItem {
+    NewItem { source: "agent".into(), source_key: Some(key.into()), ..new_item(title, category) }
+}
+
+/// A note that waited, or was taken, while its category was removed is
+/// filed under the closest existing name, which can be another one than the
+/// category that received the items. The description says so.
+#[tokio::test]
+async fn a_note_that_names_a_removed_category_is_filed_under_the_closest_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ledger(dir.path()).await;
+    for name in ["Errand", "Errands"] {
+        add_category(&db, name).await.unwrap();
+    }
+    let (_, folder) = vault(dir.path());
+    std::fs::write(folder.join("Milk.md"), "Category: Errands\n\nBuy milk\n").unwrap();
+    let work = work_dir(dir.path());
+    let now = Utc::now();
+    notes::take(&db, &folder, &work, now, std::time::Duration::ZERO, chrono_tz::UTC).await.unwrap();
+    // The session read the categories before the removal.
+    remove_op(&db, "Errands", "Home", None).await.unwrap();
+    answer(&work, serde_json::json!({"notes": [{"note": "note-1.md", "items": [{"category": "Errands", "title": "Buy milk"}]}]}));
+    let applied = notes::apply(&db, &folder, &work, now, chrono_tz::UTC).await.unwrap();
+    assert_eq!((applied.failed, applied.notes[0].outcome.as_str()), (0, "filed"));
+    let items = listing(&db, true).await.unwrap().items;
+    assert_eq!(category_of(&db, &items[0].id).await, "Errand");
+    assert_eq!(
+        items[0].description.as_deref(),
+        Some("The note named the category Errands, which does not exist; filed under Errand.")
+    );
+}

@@ -429,6 +429,28 @@ pub(crate) async fn edit_in(
     fetch(&mut *tx, id).await
 }
 
+/// Move every series of the category `removed` to `target`, each with its
+/// `updated` event, inside the caller's transaction (`remove_category_in`).
+/// Returns the number moved.
+pub(super) async fn move_category_in(tx: &mut SqliteConnection, removed: &str, target: &str) -> Result<usize> {
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM attention_series WHERE category=? ORDER BY id")
+        .bind(removed)
+        .fetch_all(&mut *tx)
+        .await?;
+    let stamp = timestamp();
+    for id in &ids {
+        sqlx::query("UPDATE attention_series SET category=?,updated_at=? WHERE id=?")
+            .bind(target)
+            .bind(&stamp)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let detail = serde_json::json!({"category": target, "category_removed": removed});
+        record(&mut *tx, id, "updated", &stamp, detail).await?;
+    }
+    Ok(ids.len())
+}
+
 /// The cursor after an edit. A changed rule, lead time or trigger moves it
 /// back to yesterday, so the next pass files deadlines from today on that
 /// the new settings make due (filed keys stop duplicates). Resuming a

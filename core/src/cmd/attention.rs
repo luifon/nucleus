@@ -34,6 +34,20 @@ pub(crate) enum Command {
     },
     /// Add an operator-approved category.
     CategoryAdd { name: String },
+    /// Remove a category after moving its items and series to another one.
+    ///
+    /// Moves every item, open and closed, and every recurring series to the
+    /// category given with --move-to, records the change in the history of
+    /// each, and deletes the category, all in one transaction. The answer
+    /// gives the number of items and series moved. Refused without any
+    /// change when one of the two names is not a category of the list or
+    /// when both are the same category.
+    CategoryRemove {
+        name: String,
+        /// The existing category that receives the items and series.
+        #[arg(long, value_name = "CATEGORY")]
+        move_to: String,
+    },
     /// File a task from a JSON object on stdin.
     Add,
     /// Update an item from a JSON object on stdin.
@@ -145,6 +159,7 @@ impl Command {
         match self {
             Command::List { .. } => "list",
             Command::CategoryAdd { .. } => "category-add",
+            Command::CategoryRemove { .. } => "category-remove",
             Command::Add => "add",
             Command::Edit { .. } => "edit",
             Command::History { .. } => "history",
@@ -225,6 +240,9 @@ async fn change(conn: &mut sqlx::SqliteConnection, command: Command, stdin: &str
         Command::CategoryAdd { name } => {
             attention::add_category_in(conn, &name).await?;
             serde_json::json!({"category":name})
+        }
+        Command::CategoryRemove { name, move_to } => {
+            serde_json::to_value(attention::remove_category_in(conn, &name, &move_to, "cli").await?)?
         }
         Command::Edit { from_dashboard, id } => {
             let fields: Value = parse(stdin)?;

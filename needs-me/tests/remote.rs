@@ -588,3 +588,32 @@ async fn a_keyed_add_retried_online_after_its_offline_note_is_filed_keeps_one_ta
 }
 
 
+
+#[tokio::test]
+async fn a_category_is_removed_on_the_homelab_once_also_when_the_answer_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = homelab(dir.path());
+    program(&config, &["category-add", "Garden work"], "");
+    let task = program(&config, &["add"], &json!({"category": "Garden work", "title": "Cut the hedge", "source": "cli"}).to_string());
+    let mac = dir.path().join("mac");
+    let args = |name: &str, target: &str| ["category-remove", name, "--move-to", target].map(str::to_owned);
+
+    // Offline, and with an unknown target: refused, nothing changed.
+    let before = program(&config, &["digest"], "");
+    let offline = remote(ssh(dir.path(), &config, true), &mac);
+    let refused = offline.write(&args("Garden work", "Home"), "").await.unwrap_err();
+    assert!(refused.to_string().contains("The change was not made"), "{refused}");
+    let online = remote(ssh(dir.path(), &config, false), &mac);
+    let refused = online.write(&args("Garden work", "Missing"), "").await.unwrap_err();
+    assert!(refused.to_string().contains("category not found: Missing"), "{refused}");
+    assert_eq!(program(&config, &["digest"], ""), before);
+
+    // The connection breaks after the change: the answer is the stored one.
+    let losing = remote(ssh_with(dir.path(), &config, "ssh-lose-remove", "--move-to", "lose-reply"), &mac);
+    let result = losing.write(&args("Garden work", "Home"), "").await.unwrap();
+    assert_eq!(result, json!({"removed": "Garden work", "moved_to": "Home", "items": 1, "series": 0}));
+    let list = program(&config, &["list"], "");
+    assert_eq!(list["categories"], json!(["Home"]));
+    assert_eq!(list["items"][0]["category"], "Home");
+    assert_eq!(updated_events(&config, task["id"].as_str().unwrap()), 1);
+}

@@ -10,12 +10,15 @@
 
 **2026-12-21:** [[ADR-055]] moved the folder of the offline notes from `0-Inbox/Needs-me/` to `2-Daily-Notes/_needs-me/`, with `filed/` below it, and the `projects` widget reads `3-Projects/<group>/<project>`. The text below is updated.
 
+**2026-12-30:** `needs-me category-remove` was added ("Removing a category" below). Before, a category could only be added.
+
 ## Decision
 
 A task for the operator is a concrete action the operator owns and will not
 do immediately. Agents ask when ownership or the need to track it is unclear.
 Completion and cancellation preserve the record. Categories are controlled by
-the operator and can be added by an agent after approval.
+the operator and can be added or removed by an agent after approval
+("Removing a category" below).
 
 The `nucleus_core::attention` module owns all access to the ledger: the
 workspace's `memory/attention.db` in local mode, or one database on the
@@ -58,6 +61,38 @@ transaction. It keeps every original field and uses source record IDs as
 stable keys. Repeat imports of the same snapshot are harmless. A conflicting
 snapshot fails without applying changes. The source owner verifies the import
 before retiring its old writable store.
+
+### Removing a category
+
+`needs-me category-remove <name> --move-to <category>` moves every item of
+the category, open and closed, and every recurring series to an existing
+category, and deletes the category, in one transaction. The answer gives the
+number of items and series moved. Both names are matched without regard to
+ASCII case. An unknown name, an unknown target and a target equal to the name
+are refused, and nothing changes. Like the other changes it has an operation
+id in remote mode, so a request sent again after a lost answer returns the
+stored result. In local mode a second request is refused, because the name no
+longer exists.
+
+- **History.** Each moved item gets an `updated` event with the old and new
+  category under `changes`, as an edit of the category does, and the removed
+  name under `category_removed`. Its `updated_at` changes, so an editor opened
+  before the removal is told to reload. The items keep their order among
+  themselves in a list sorted by the last change, and are above items that
+  changed earlier. Each moved series gets an `updated` event in
+  `attention_series_events` with the same two names. No other field changes.
+- **A repeated add.** The original filing in the `created` event is not
+  changed. An add with a source key that names the removed category still
+  returns its item when the other details are the same; the item is returned
+  with its present category. For an older item without a stored filing, the
+  program finds the removed name in the item's events. A new add that names
+  the removed category is refused.
+- **A repeated import** of an old snapshot must name an existing category; the
+  target works, because the category is not part of the compared source data.
+- **A note** that names the removed category is filed like a note with any
+  other unknown category ("Offline notes and the filing job"): under the
+  existing name with the smallest edit distance, which can be another one than
+  the target, and the description says so.
 
 ## Recurring series
 
@@ -527,6 +562,13 @@ plugin (through the CLI), and the reminders tick's filings. The local file
 is not opened in this mode, and the install's store migration
 (`nucleus/src/stores.rs`) skips it. The settings are read on every call, so
 a mode switch needs no restart.
+
+The Mac's SSH key can be limited on the homelab to a forced command that
+allows only the commands of `nucleus needs-me`, each in one fixed form, and
+`op status`. That script is part of the operator's setup, outside this
+repository. A new command, for example `category-remove <name> --move-to
+<category>`, must be added to its list; before that the Mac reports it as
+not made.
 
 The settings fail closed. A file without a `[needs_me]` table means local
 mode. A table without `mode` is an error. A `nucleus.toml` that does not

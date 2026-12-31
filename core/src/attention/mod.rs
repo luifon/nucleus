@@ -643,6 +643,132 @@ pub(crate) async fn add_category_in(conn: &mut SqliteConnection, name: &str) -> 
     Ok(())
 }
 
+/// What [`remove_category_in`] did.
+#[derive(Serialize, Debug)]
+pub struct RemovedCategory {
+    pub removed: String,
+    pub moved_to: String,
+    /// Items moved, open and closed.
+    pub items: usize,
+    /// Recurring series moved.
+    pub series: usize,
+}
+
+/// Move every item (open and closed) and every series of the category
+/// `name` to `move_to`, then delete `name`, inside the caller's transaction.
+/// Each moved item gets the event of an edit of its category, with
+/// `category_removed` next to it ([`removed_categories`] reads it). An
+/// unknown name and a target equal to the name are refused before anything
+/// changes.
+pub(crate) async fn remove_category_in(
+    conn: &mut SqliteConnection,
+    name: &str,
+    move_to: &str,
+    actor: &str,
+) -> Result<RemovedCategory> {
+    let removed = canonical_category(&mut *conn, name).await?;
+    let target = canonical_category(&mut *conn, move_to).await?;
+    if removed == target {
+        return Err(Refused(format!("{removed} cannot be moved to itself; name another category with --move-to")).into());
+    }
+    // Not through `edit_in`: it also checks and corrects the other fields,
+    // and an imported row can hold values that it refuses or changes. The
+    // rows go in the order of their last change, so a list sorted by the
+    // last change keeps their order.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, field_times FROM attention_items WHERE category = ?
+         ORDER BY julianday(updated_at), updated_at, id",
+    )
+    .bind(&removed)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, times) in &rows {
+        let now = timestamp();
+        let mut times: serde_json::Map<String, Value> = serde_json::from_str(times)?;
+        times.insert("category".into(), Value::from(now.clone()));
+        sqlx::query("UPDATE attention_items SET category=?,updated_at=?,field_times=?,version=version+1 WHERE id=?")
+            .bind(&target)
+            .bind(&now)
+            .bind(Value::Object(times).to_string())
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        let detail = serde_json::json!({
+            "category": target, "category_removed": removed, "actor": actor,
+            "changes": {"category": {"old": removed, "new": target}},
+        });
+        sqlx::query("INSERT INTO attention_events VALUES (?,?, 'updated',?, ?)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(id)
+            .bind(&now)
+            .bind(detail.to_string())
+            .execute(&mut *conn)
+            .await?;
+    }
+    let series = series::move_category_in(&mut *conn, &removed, &target).await?;
+    sqlx::query("DELETE FROM categories WHERE name = ?").bind(&removed).execute(&mut *conn).await?;
+    Ok(RemovedCategory { removed, moved_to: target, items: rows.len(), series })
+}
+
+/// The removed categories the item was in before its present one: the old
+/// names of its newest category changes, back to the last change that an
+/// edit made.
+async fn removed_categories(conn: &mut SqliteConnection, id: &str) -> Result<Vec<String>> {
+    let details: Vec<String> = sqlx::query_scalar(
+        "SELECT detail FROM attention_events WHERE item_id=? AND event_type='updated'
+         ORDER BY occurred_at DESC, rowid DESC",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await?;
+    let mut names = Vec::new();
+    for detail in details {
+        let detail: Value = serde_json::from_str(&detail)?;
+        if detail["changes"].get("category").is_none() {
+            continue;
+        }
+        match detail["category_removed"].as_str() {
+            Some(name) => names.push(name.to_owned()),
+            None => break,
+        }
+    }
+    Ok(names)
+}
+
+/// For an add that names a category the list does not have: the category to
+/// compare the add with, when its source and source key name a task that was
+/// filed under that category before the category was removed.
+async fn category_before_removal(conn: &mut SqliteConnection, input: &NewItem) -> Result<Option<String>> {
+    let Some(key) = &input.source_key else { return Ok(None) };
+    let prior: Option<(String, String)> =
+        sqlx::query_as("SELECT id, category FROM attention_items WHERE source=? AND source_key=?")
+            .bind(&input.source)
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((id, present)) = prior else { return Ok(None) };
+    let same = |name: &str| name.eq_ignore_ascii_case(&input.category);
+    Ok(match original_filing(&mut *conn, &id).await? {
+        Some(filing) => filing["category"].as_str().filter(|name| same(name)).map(str::to_owned),
+        // An older row without a filing receipt is compared with its
+        // present values.
+        None => removed_categories(&mut *conn, &id).await?.iter().any(|name| same(name)).then_some(present),
+    })
+}
+
+/// The details an item was filed with, from its `created` event. Older rows
+/// have none.
+async fn original_filing(conn: &mut SqliteConnection, id: &str) -> Result<Option<Value>> {
+    let detail: Option<String> = sqlx::query_scalar(
+        "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    let detail: Value = detail.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+    Ok(detail.get("filing").cloned())
+}
+
 pub async fn listing(db: &SqlitePool, history: bool) -> Result<Listing> {
     listing_in(&mut *db.acquire().await?, history).await
 }
@@ -821,13 +947,22 @@ pub async fn add_with(
 /// File a task inside the caller's transaction. An add with a source key
 /// whose source and key name an existing task returns that task when its
 /// original filing has the same details, and is refused
-/// ([`FilingConflict`]) when they differ. An add without a source key
-/// always files a new task.
+/// ([`FilingConflict`]) when they differ; this also holds when the category
+/// of that filing was removed since, so that the repeated add names a
+/// category the list no longer has. An add without a source key always
+/// files a new task.
 pub(crate) async fn add_in(conn: &mut SqliteConnection, input: NewItem, op_id: Option<&str>) -> Result<Item> {
     let CheckedNew { input, due_at, planned_at, urgent } = check_new(input)?;
     let now = timestamp();
     let tx = conn;
-    let category = canonical_category(&mut *tx, &input.category).await?;
+    let category = match canonical_category(&mut *tx, &input.category).await {
+        Ok(category) => category,
+        Err(e) if e.is::<UnknownCategory>() => match category_before_removal(&mut *tx, &input).await? {
+            Some(category) => category,
+            None => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
     let filing = serde_json::json!({
         "title": input.title.trim(), "category": category, "description": input.description,
         "source_url": input.source_url, "due_at": due_at, "planned_at": planned_at, "urgent": urgent,
@@ -866,17 +1001,8 @@ pub(crate) async fn add_in(conn: &mut SqliteConnection, input: NewItem, op_id: O
                         .bind(&input.source_key)
                         .fetch_one(&mut *tx)
                         .await?;
-                let detail: Option<String> = sqlx::query_scalar(
-                    "SELECT detail FROM attention_events WHERE item_id=? AND event_type='created' ORDER BY occurred_at, id LIMIT 1"
-                ).bind(&prior.id).fetch_optional(&mut *tx).await?;
-                let detail: Value = detail
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?
-                    .unwrap_or_default();
-                let matches = match detail.get("filing") {
-                    Some(original) => {
-                        let mut original = original.clone();
+                let matches = match original_filing(&mut *tx, &prior.id).await? {
+                    Some(mut original) => {
                         if original
                             .get("category")
                             .and_then(Value::as_str)
