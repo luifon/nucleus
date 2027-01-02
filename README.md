@@ -276,7 +276,9 @@ resolves to an unroutable `100.x` and times out). An install from before
 2027-01-02 needs `NUCLEUS_CADDY_ALLOWED_DEVICES` in `.env` before the next run
 of `tools/caddy/install.sh`, or of `tools/launchd/install.sh` when that run
 includes Caddy: with a site configured and no device list, both stop and change
-nothing. Full rationale, the exact commands, rollback, and the `tools/caddy/`
+nothing. There, and after each change of the list, the running Caddy must also
+load the new file; the commands are in `tools/caddy/README.md`, "The device
+rule". Full rationale, the exact commands, rollback, and the `tools/caddy/`
 setup are in
 [`docs/ADR-011-perimeter-tailscale.md`](docs/ADR-011-perimeter-tailscale.md)
 and [`tools/caddy/README.md`](tools/caddy/README.md).

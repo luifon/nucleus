@@ -48,10 +48,58 @@ The machine's own address, the one the sites `bind`, is always in the rule.
   the value. The sites listen on IPv4 only.
 - **`any`** as the only value makes no rule: every device that the tailnet
   policy lets through gets an answer.
-- **To add or remove a device**, change the setting and run the installer
-  again (`tools/launchd/install.sh caddy` on the Mac, `sudo install.sh
-  --apply` on Linux). A device that is removed from the tailnet and joins it
-  again can have another address.
+
+### Change the list
+
+Change the setting in `.env`, then write the files again **and** load them.
+`./tools/caddy/install.sh` without `--apply` only writes files: the running
+Caddy keeps its old list until it loads the new file. Run the commands from
+the workspace root.
+
+**On a Mac**, the commands depend on who wrote the files. Look for the marker
+line of `tools/launchd/install.sh`:
+
+```bash
+grep nucleus-instance tools/caddy/Caddyfile
+```
+
+- **No line: set up by hand**, as in "Setup" below. Write the file, then load
+  it into the running Caddy:
+
+  ```bash
+  ./tools/caddy/install.sh
+  ~/.local/bin/caddy reload --config tools/caddy/Caddyfile --adapter caddyfile
+  ```
+
+  The reload needs no `sudo` and no restart: it sends the file to Caddy's
+  admin address, `localhost:2019`, and the plist does not change. The running
+  Caddy fills in `{env.CF_API_TOKEN}` from its own environment, so the shell
+  needs no token. When Caddy refuses the file, it keeps the old configuration.
+  `./tools/launchd/install.sh caddy` is not for this case: it refuses files
+  without its marker as unowned and changes nothing.
+- **A line `# nucleus-instance: <prefix>`: managed by
+  `tools/launchd/install.sh`.** It writes both files with the marker and
+  restarts Caddy (it asks for `sudo`):
+
+  ```bash
+  ./tools/launchd/install.sh caddy
+  ```
+
+  Do not run `./tools/caddy/install.sh` itself here, except with `--dry-run`:
+  it writes the `Caddyfile` without the marker, and `tools/launchd/install.sh`
+  then refuses it.
+
+**On Linux** one command writes the site file, checks the whole configuration
+and reloads the system Caddy:
+
+```bash
+sudo ./tools/caddy/install.sh --apply
+```
+
+A device that is removed from the tailnet and joins it again can have another
+address.
+
+### What the rule does not cover
 
 Caddy itself still gives two answers to other devices, without any content of
 a site: the redirect from `http://` to `https://` (on macOS, where this Caddy

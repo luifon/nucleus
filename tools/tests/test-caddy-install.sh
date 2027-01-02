@@ -314,12 +314,21 @@ case_ "device rule: the same text on macOS and on Linux"
 [ -n "$mac_rule" ] && [ "$mac_rule" = "$linux_rule" ] || fail "macOS: $mac_rule; Linux: $linux_rule"
 
 case_ "device rule: an extra service without a dashboard has it too, on both systems"
+rm -f "$CADDYFILE" "$SITE_OUT"
 run NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081 "$LIST"
+[ "$RC" -eq 0 ] || fail "macOS: exit $RC: $OUT"
 [ "$(rule_in "$(block "$CADDYFILE" "one.example.test {")")" = "$RULE" ] || fail "macOS: $(cat "$CADDYFILE")"
+[ "$(grep '^[a-z].*{$' "$CADDYFILE")" = "one.example.test {" ] || fail "macOS: not the extra site alone: $(cat "$CADDYFILE")"
+grep -q 'reverse_proxy localhost:8092' "$CADDYFILE" && fail "macOS: a dashboard site without the URL"
 run_linux NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081 "$LIST"
+[ "$RC" -eq 0 ] || fail "Linux: exit $RC: $OUT"
 [ "$(rule_in "$(block "$SITE_OUT" "(nucleus_tailnet) {")")" = "$RULE" ] || fail "Linux: $(cat "$SITE_OUT")"
+block "$SITE_OUT" "one.example.test {" | grep -q $'^\timport nucleus_tailnet$' || fail "Linux: the extra site does not import the snippet"
+[ "$(grep '^[a-z].*{$' "$SITE_OUT")" = "one.example.test {" ] || fail "Linux: not the extra site alone: $(cat "$SITE_OUT")"
+grep -q 'reverse_proxy 127.0.0.1:8092' "$SITE_OUT" && fail "Linux: a dashboard site without the URL"
 
 case_ "'any' alone: the sites without a device rule, as they were before it"
+rm -f "$CADDYFILE" "$SITE_OUT"
 run "$DASH" NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081 NUCLEUS_CADDY_ALLOWED_DEVICES=any
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 cat > "$SCRATCH/want-mac" <<'EOF'
@@ -436,11 +445,13 @@ for bad in 100.64.0.256 100.64.0.0/33 100.64.0.0/0 0.0.0.0/0 100.64.0 100.64.0.1
 done
 
 case_ "the largest and the smallest accepted numbers"
+rm -f "$CADDYFILE"
 run "$DASH" "NUCLEUS_CADDY_ALLOWED_DEVICES=100.127.255.255 100.64.0.0/10 100.64.0.24/32 0.0.0.0/1"
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 grep -qF "not remote_ip 100.64.0.9 100.127.255.255 100.64.0.0/10 100.64.0.24 0.0.0.0/1" "$CADDYFILE" || fail "$(cat "$CADDYFILE")"
 
 case_ "the device setting comes from .env too"
+rm -f "$CADDYFILE"
 printf 'NUCLEUS_PUBLIC_URL=https://dash.example.test\nNUCLEUS_CADDY_ALLOWED_DEVICES="100.64.0.21 100.64.0.64/28"\n' > "$WS/.env"
 DEVICES_ENV="" run
 rm -f "$WS/.env"

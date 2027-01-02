@@ -67,11 +67,12 @@ to an unroutable `100.x` and times out.
 ## Access model
 
 Every device reaches the dashboard the same way: install the **Tailscale
-client**, sign into the tailnet, toggle it on, and add the device's tailnet
-address to `NUCLEUS_CADDY_ALLOWED_DEVICES` on the host (then run the installer
-again). Then `$NUCLEUS_PUBLIC_URL` works from that device anywhere (wifi
-or cellular) — transparently, no login. Clients exist for macOS, iOS, **Windows** (`winget install
-tailscale`), **Linux** (`curl -fsSL https://tailscale.com/install.sh |
+client**, sign into the tailnet, toggle it on, add the device's tailnet
+address to `NUCLEUS_CADDY_ALLOWED_DEVICES` on the host, and load the new list
+into Caddy (`tools/caddy/README.md`, "The device rule"). Then
+`$NUCLEUS_PUBLIC_URL` works from that device anywhere (wifi or cellular) —
+transparently, no login. Clients exist for macOS, iOS, **Windows** (`winget
+install tailscale`), **Linux** (`curl -fsSL https://tailscale.com/install.sh |
 sh`), Android, etc. Two kinds of device can't get in: those without
 Tailscale (a work-managed or borrowed machine), and those on the tailnet that
 are not in the list.
@@ -199,8 +200,11 @@ point the record back with `tools/caddy/dns-point.sh`.
 ## Operational notes
 
 - **A new or removed device:** change `NUCLEUS_CADDY_ALLOWED_DEVICES` in
-  `.env` and run the installer again (`tools/caddy/README.md`, "The device
-  rule").
+  `.env`, write the Caddy files again and load them. Writing them alone
+  changes nothing in the running Caddy. The commands are in
+  `tools/caddy/README.md`, "The device rule", "Change the list": they differ
+  between a Mac set up by hand, a Mac managed by `tools/launchd/install.sh`,
+  and Linux (`sudo ./tools/caddy/install.sh --apply`).
 - **Cert renewal** is automatic — Caddy renews via DNS-01 on the same
   token. Keep `CF_API_TOKEN` valid; if it's rotated, regenerate the plist
   (`install.sh`) and reload Caddy. Certs persist in `tools/caddy/data/`.
