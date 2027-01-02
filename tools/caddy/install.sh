@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Render the Caddy perimeter for the Nucleus dashboard (ADR-011): the sites
 # bind only this machine's tailnet address and get their certificates through
-# the Cloudflare DNS-01 challenge.
+# the Cloudflare DNS-01 challenge. Each site answers only the devices listed
+# in NUCLEUS_CADDY_ALLOWED_DEVICES and this machine itself; every other device
+# that reaches the port gets 403.
 #
 # Usage:
 #   ./tools/caddy/install.sh                 # render (both systems)
@@ -38,6 +40,11 @@
 # Site settings in .env (or the environment):
 #   NUCLEUS_PUBLIC_URL   — e.g. https://nucleus.<yourdomain>
 #   CF_API_TOKEN         — macOS only: Cloudflare token with Zone:DNS:Edit
+#   NUCLEUS_CADDY_ALLOWED_DEVICES — required as soon as one site is
+#     configured: the IPv4 addresses or ranges (a.b.c.d/n) that get an answer,
+#     separated by spaces or commas. This machine's own address is always
+#     allowed. `any` as the only value: no device rule. Missing, empty or
+#     wrong: nothing is written, exit 2.
 # Optional:
 #   Each configured site is served on this node, including a worker.
 #   NUCLEUS_EXTRA_TAILNET_SERVICES — additional host=port sites
@@ -105,6 +112,79 @@ if [ "$SERVE_DASHBOARD" -eq 0 ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ];
   echo "no configured site: existing Caddy configuration and service kept (exit 3)"
   exit 3
 fi
+
+refuse_devices() { echo "NUCLEUS_CADDY_ALLOWED_DEVICES $*; nothing written" >&2; }
+
+# Check NUCLEUS_CADDY_ALLOWED_DEVICES and print it as one line: the values
+# separated by spaces (a /32 as its address), or `any`. Every value is
+# checked here, so no Caddy syntax can come from the setting. Call it in
+# $(...): the shell options and LC_ALL stay in that subshell.
+allowed_devices() {
+  local raw="${NUCLEUS_CADDY_ALLOWED_DEVICES:-}" value octet bits list="" any=0
+  local ipv4='^([0-9]+)[.]([0-9]+)[.]([0-9]+)[.]([0-9]+)(/([0-9]+))?$'
+  LC_ALL=C   # [0-9] is the ten ASCII digits
+  set -f     # a `*` is a wrong value, not file names
+  for value in ${raw//,/ }; do
+    if [ "$value" = any ]; then any=1; list="$list any"; continue; fi
+    if ! [[ "$value" =~ $ipv4 ]]; then
+      case "${value%%[/%]*}" in
+        *[!0-9A-Fa-f:.]*) ;;
+        *:*:*) refuse_devices "holds the IPv6 value '$value': the sites listen on IPv4 only"; return 1 ;;
+      esac
+      refuse_devices "holds '$value', which is not an IPv4 address or range (a.b.c.d or a.b.c.d/n)"
+      return 1
+    fi
+    bits="${BASH_REMATCH[6]:-}"
+    for octet in "${BASH_REMATCH[@]:1:4}" ${bits:+"$bits"}; do
+      case "$octet" in
+        0?*) refuse_devices "holds '$value': a number with a leading zero is not accepted"; return 1 ;;
+      esac
+    done
+    for octet in "${BASH_REMATCH[@]:1:4}"; do
+      if [ "${#octet}" -gt 3 ] || [ "$octet" -gt 255 ]; then
+        refuse_devices "holds '$value': $octet is over 255"
+        return 1
+      fi
+    done
+    if [ -n "$bits" ]; then
+      if [ "${#bits}" -gt 2 ] || [ "$bits" -gt 32 ]; then
+        refuse_devices "holds '$value': a range ends at /32"
+        return 1
+      fi
+      if [ "$bits" -eq 0 ]; then
+        refuse_devices "holds '$value', which is every address: for no device rule write any as the only value"
+        return 1
+      fi
+    fi
+    list="$list ${value%/32}"
+  done
+  if [ -z "$list" ]; then
+    refuse_devices "is not set: list in .env the IPv4 addresses of the devices that these sites answer, or write any for no device rule"
+    return 1
+  fi
+  if [ "$any" -eq 1 ] && [ "$list" != " any" ]; then
+    refuse_devices "holds 'any' together with other values: 'any' must be the only value"
+    return 1
+  fi
+  printf '%s' "${list# }"
+}
+ALLOWED_DEVICES="$(allowed_devices)" || exit 2
+
+# The device rule of every site, on both systems; nothing with `any`. Each
+# address is in it once, this machine's own first. Caddy runs `respond`
+# before `reverse_proxy`, whatever their order in the file. `remote_ip` is
+# the address of the connection: no proxy is in front of these sites, so
+# there is no forwarded address to trust (`client_ip`).
+device_rule() {
+  local value list=" $TAILNET_IP "
+  [ "$ALLOWED_DEVICES" != any ] || return 0
+  for value in $ALLOWED_DEVICES; do
+    case "$list" in *" $value "*) ;; *) list="$list$value " ;; esac
+  done
+  list="${list% }"
+  printf '\t@other_device not remote_ip%s\n' "$list"
+  printf '\trespond @other_device "Access denied: this device is not allowed here." 403\n'
+}
 
 # NUCLEUS_TAILNET_IP overrides the lookup (tests; a machine with several
 # tailnet addresses).
@@ -177,6 +257,9 @@ if [ "$OS" = Linux ]; then
 # here: plain HTTP on the tailnet address is the existing tailnet group's.
 (nucleus_tailnet) {
 	bind $TAILNET_IP
+HEAD
+    device_rule
+    cat <<'HEAD'
 	tls {
 		dns cloudflare {env.CF_API_TOKEN}
 		resolvers 1.1.1.1
@@ -328,17 +411,19 @@ trap cleanup EXIT
 
 # Caddyfile (no secrets — the token stays in the service's environment).
 if [ "$SERVE_DASHBOARD" -eq 1 ]; then
-  sed \
-    -e "s|__NUCLEUS_HOSTNAME__|$NUCLEUS_HOSTNAME|g" \
-    -e "s|__TAILNET_IP__|$TAILNET_IP|g" \
-    "$SCRIPT_DIR/Caddyfile.example" > "$NEW_CADDYFILE"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = __DEVICE_RULE__ ]; then device_rule; continue; fi
+    line="${line//__NUCLEUS_HOSTNAME__/$NUCLEUS_HOSTNAME}"
+    line="${line//__TAILNET_IP__/$TAILNET_IP}"
+    printf '%s\n' "$line"
+  done < "$SCRIPT_DIR/Caddyfile.example" > "$NEW_CADDYFILE"
 else
   echo "# Caddy on an ADR-047 node: no dashboard site, only the sites below (generated by tools/caddy/install.sh)." > "$NEW_CADDYFILE"
 fi
 
 # Optional extra tailnet-fronted services, listed in .env as host=port pairs
 # (comma/space/newline separated). Each gets its own reverse-proxy block with
-# the same tailnet-only perimeter as nucleus. The specific service — its
+# the same tailnet address and device rule as nucleus. The specific service — its
 # hostname and port — stays in the gitignored .env, never in this committed
 # template.
 for entry in ${extra//,/ }; do
@@ -348,10 +433,10 @@ for entry in ${extra//,/ }; do
     echo "skipping malformed NUCLEUS_EXTRA_TAILNET_SERVICES entry '$entry' (want host=port)" >&2
     continue
   fi
-  cat >> "$NEW_CADDYFILE" <<BLOCK
-
-$host {
-	bind $TAILNET_IP
+  {
+    printf '\n%s {\n\tbind %s\n' "$host" "$TAILNET_IP"
+    device_rule
+    cat <<BLOCK
 	tls {
 		dns cloudflare {env.CF_API_TOKEN}
 		resolvers 1.1.1.1
@@ -359,6 +444,7 @@ $host {
 	reverse_proxy localhost:$port
 }
 BLOCK
+  } >> "$NEW_CADDYFILE"
   echo "  + extra tailnet service $host -> localhost:$port"
 done
 

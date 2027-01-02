@@ -438,8 +438,9 @@ stays as written.
   list-or-conversation chat, and fluid tiles/rows so every surface is
   usable on a phone. The original "desktop-only" stance is retired.
 - **Auth beyond Tailscale.** No login, no session cookies, no API
-  keys for the operator routes. Tailscale-network membership IS
-  the auth. (Per ADR-011.)
+  keys for the operator routes. The network is the access control:
+  tailnet membership and, since 2027-01-02, the list of devices that
+  the site answers. (Per ADR-011.)
 
 ## Future work
 

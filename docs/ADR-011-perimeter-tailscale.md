@@ -1,6 +1,8 @@
 # ADR-011 — Perimeter: Tailscale + Caddy, private dashboard at its real hostname
 
-**Status:** Accepted — **Implemented (2026-05-24).**
+**Status:** Accepted — **Implemented (2026-05-24).** Amended 2027-01-02:
+each site answers only the listed devices (see "Amendment 2027-01-02: the
+device rule").
 
 > **History.** Drafted 2026-05-17 against the pre-ADR-015 topology (three
 > operator crates at three public Cloudflare hostnames). [[ADR-015]]
@@ -22,9 +24,10 @@ URL untenable, so a real perimeter became a prerequisite.
 
 Two constraints shaped the final design:
 
-1. **No login.** Network membership should be the access control, not an
+1. **No login.** The network should be the access control, not an
    SSO/login gate (Cloudflare Access was considered and declined for the
-   login friction).
+   login friction). Since the amendment of 2027-01-02 that is tailnet
+   membership together with a list of device addresses.
 2. **Keep `$NUCLEUS_PUBLIC_URL`'s real hostname.** A `*.ts.net` URL was
    rejected; the dashboard should stay reachable at its existing name so
    bookmarks and the news-fetcher's links keep working.
@@ -38,8 +41,8 @@ Tailscale for the network + a local TLS terminator for the real hostname.
 Lock the entire `nucleus-dashboard` origin behind the tailnet. **Nothing**
 is publicly reachable anymore — including `/news/api/*` (this reverses
 ADR-001's "news is public"; the operator confirmed no external consumer).
-The dashboard stays at its real hostname, reachable only by tailnet
-members:
+The dashboard stays at its real hostname, reachable only over the tailnet,
+and since 2027-01-02 it answers only the listed devices there:
 
 - **Tailscale** provides the private network (the host + the operator's
   devices on one tailnet).
@@ -57,19 +60,56 @@ members:
   `$NUCLEUS_CONTAINERS_PUBLIC_URL` project.
 
 Net effect: `https://<nucleus-host>/` serves the full dashboard with a
-valid public cert, no login, **only** from devices on the tailnet. From
-anywhere else the name resolves to an unroutable `100.x` and times out.
+valid public cert, no login, **only** to the listed devices on the tailnet.
+Another device on the tailnet gets 403. From anywhere else the name resolves
+to an unroutable `100.x` and times out.
 
 ## Access model
 
 Every device reaches the dashboard the same way: install the **Tailscale
-client**, sign into the tailnet, toggle it on. Then `$NUCLEUS_PUBLIC_URL`
-works from that device anywhere (wifi or cellular) — transparently, no
-login. Clients exist for macOS, iOS, **Windows** (`winget install
+client**, sign into the tailnet, toggle it on, and add the device's tailnet
+address to `NUCLEUS_CADDY_ALLOWED_DEVICES` on the host (then run the installer
+again). Then `$NUCLEUS_PUBLIC_URL` works from that device anywhere (wifi
+or cellular) — transparently, no login. Clients exist for macOS, iOS, **Windows** (`winget install
 tailscale`), **Linux** (`curl -fsSL https://tailscale.com/install.sh |
-sh`), Android, etc. The only devices that can't get in are ones you can't
-install Tailscale on (a work-managed or borrowed machine) — which is the
-point.
+sh`), Android, etc. Two kinds of device can't get in: those without
+Tailscale (a work-managed or borrowed machine), and those on the tailnet that
+are not in the list.
+
+## Amendment 2027-01-02: the device rule
+
+**Reason.** Until this date tailnet membership was the only gate. Devices that
+other people use can be members of a tailnet too. A network rule of the
+tailnet can allow an address and a port, but not one site: every site on the
+host's `:443` is open to each device that may reach that port. Membership
+alone is therefore not the gate for these sites.
+
+**Decision.** `tools/caddy/install.sh` puts a rule into every site that it
+makes, the dashboard's and those of `NUCLEUS_EXTRA_TAILNET_SERVICES`, on macOS
+and on Linux:
+
+```
+@other_device not remote_ip <own address> <listed addresses>
+respond @other_device "Access denied: this device is not allowed here." 403
+```
+
+- The list is `NUCLEUS_CADDY_ALLOWED_DEVICES` in `.env`: IPv4 addresses or
+  ranges. The host's own tailnet address is always in the rule.
+- The setting is required as soon as one site is configured. Without it, or
+  with a wrong value, the installer writes nothing and ends with exit 2. A
+  warning alone would leave the sites open to every member.
+- `any` as the only value makes no rule. The operator then relies on the
+  tailnet policy alone.
+- `remote_ip` is the address of the connection. No proxy is in front of these
+  sites, so `client_ip`, which can read a forwarded header, is not used.
+- There is still no login. The tailnet ties an address to a device, not to
+  the person who uses it: whoever uses a listed device gets the dashboard.
+
+**What it does not cover.** The rule is part of the HTTPS sites. To other
+devices Caddy still gives the redirect from `http://` to `https://` (on macOS,
+where this Caddy makes it), and an empty page for a host name that it does not
+serve. Neither holds content of a site. Other ports of the host are the
+tailnet policy's concern.
 
 ## Components (as built)
 
@@ -131,7 +171,8 @@ direct SSH:
 - **No public surface for nucleus at all** — news included. (ADR-001's
   public-news premise is reversed here per operator decision; revisit if
   an external news consumer ever appears.)
-- **No login / SSO.** Tailscale membership is the only gate.
+- **No login / SSO.** The gates are tailnet membership and the device rule
+  (amendment of 2027-01-02).
 - **Does not touch `$NUCLEUS_CONTAINERS_PUBLIC_URL`** — separate project,
   still public via the tunnel; its perimeter is that project's call.
 - **Does not gate SSH / launchctl / system admin** differently. Unchanged.
@@ -140,9 +181,9 @@ direct SSH:
 
 After the ADR-047 move the homelab serves the dashboard with the same
 perimeter: the hostname's DNS-only record points at the homelab's tailnet
-address, the site binds only that address, and the certificate comes
-through DNS-01. The homelab has a system Caddy already (`caddy.service`,
-holding the tailnet address on `:80`/`:443`, importing
+address, the site binds only that address and has the device rule, and the
+certificate comes through DNS-01. The homelab has a system Caddy already
+(`caddy.service`, holding the tailnet address on `:80`/`:443`, importing
 `/etc/caddy/conf.d/*.caddy`), so Nucleus adds no Caddy of its own there:
 `tools/caddy/install.sh` renders one site file, `conf.d/nucleus.caddy`, and
 `--apply` installs it, validates the whole configuration and reloads,
@@ -157,6 +198,9 @@ point the record back with `tools/caddy/dns-point.sh`.
 
 ## Operational notes
 
+- **A new or removed device:** change `NUCLEUS_CADDY_ALLOWED_DEVICES` in
+  `.env` and run the installer again (`tools/caddy/README.md`, "The device
+  rule").
 - **Cert renewal** is automatic — Caddy renews via DNS-01 on the same
   token. Keep `CF_API_TOKEN` valid; if it's rotated, regenerate the plist
   (`install.sh`) and reload Caddy. Certs persist in `tools/caddy/data/`.
@@ -174,7 +218,8 @@ point the record back with `tools/caddy/dns-point.sh`.
 
 - **ACL formalization.** If the tailnet ever holds more than the operator's
   own devices, commit `tools/tailscale/acl.hujson` restricting the nucleus
-  host to the operator's devices.
+  host to the operator's devices. (The Caddy sites have the device rule since
+  2027-01-02; this item is about the host's other ports.)
 - **Tailscale SSH.** Evaluate SSH-over-tailnet now that the mesh exists.
 - **Subnet/exit-node** considerations if the host's tailnet IP ever needs
   to be reached by name internally beyond `$NUCLEUS_PUBLIC_URL`.

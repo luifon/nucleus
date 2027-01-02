@@ -5,8 +5,8 @@ On the homelab the dashboard joins the existing system Caddy instead: see
 "The homelab" at the end.
 
 Tailscale Serve can only issue certs for the ugly `*.ts.net` name. To reach
-the dashboard at `$NUCLEUS_PUBLIC_URL`'s hostname **privately** (tailnet-only,
-no login), Caddy terminates TLS for that hostname using a Let's Encrypt cert
+the dashboard at `$NUCLEUS_PUBLIC_URL`'s hostname **privately** (listed
+devices of the tailnet only, no login), Caddy terminates TLS for that hostname using a Let's Encrypt cert
 obtained via the ACME **DNS-01** challenge, and reverse-proxies to
 `localhost:8092`.
 
@@ -19,7 +19,43 @@ Why this shape:
   (`100.x`), which is unroutable off-tailnet. Caddy `bind`s only that IP. So
   on-tailnet devices reach it; everything else times out.
 - No cloudflared in the path for this hostname (its route is removed); no
-  login gate. Tailnet membership is the perimeter.
+  login gate.
+- Tailnet membership alone is not enough: each site answers only the devices
+  listed in `NUCLEUS_CADDY_ALLOWED_DEVICES` (next section).
+
+## The device rule
+
+`install.sh` puts the same rule into every site, the dashboard's and those of
+`NUCLEUS_EXTRA_TAILNET_SERVICES`, on macOS and on Linux (there in the snippet
+that every site imports):
+
+```
+@other_device not remote_ip <own address> <listed addresses>
+respond @other_device "Access denied: this device is not allowed here." 403
+```
+
+`NUCLEUS_CADDY_ALLOWED_DEVICES` in `.env` is the list: IPv4 addresses or
+ranges (`a.b.c.d/n`), separated by commas or spaces (with spaces, in quotes).
+The machine's own address, the one the sites `bind`, is always in the rule.
+
+- **Required.** With a site configured and the setting missing or empty,
+  `install.sh` writes nothing, says so in one line on standard error and ends
+  with exit 2, in every mode. A run of `tools/launchd/install.sh` that
+  includes Caddy then stops too and changes nothing. With no site configured
+  `install.sh` ends with exit 3, whatever the setting is.
+- **A wrong value** (an IPv6 address, a number over 255, a range over `/32`,
+  `/0`, anything that is not an address) ends the same way, and the line names
+  the value. The sites listen on IPv4 only.
+- **`any`** as the only value makes no rule: every device that the tailnet
+  policy lets through gets an answer.
+- **To add or remove a device**, change the setting and run the installer
+  again (`tools/launchd/install.sh caddy` on the Mac, `sudo install.sh
+  --apply` on Linux). A device that is removed from the tailnet and joins it
+  again can have another address.
+
+Caddy itself still gives two answers to other devices, without any content of
+a site: the redirect from `http://` to `https://` (on macOS, where this Caddy
+makes it), and an empty page for a host name that it does not serve.
 
 ## Files
 
@@ -42,13 +78,16 @@ module (the stock/brew build does not). Fetch it from
 #    "Edit zone DNS" template, scoped to your zone. Put it in .env:
 #      CF_API_TOKEN=...
 #
-# 2. Generate the real Caddyfile + plist from the templates.
+# 2. List the devices that may open the sites in .env ("The device rule"):
+#      NUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.11,100.64.0.12
+#
+# 3. Generate the real Caddyfile + plist from the templates.
 ./tools/caddy/install.sh
 
-# 3. Load the LaunchDaemon (needs sudo — Caddy binds :443; runs as root).
+# 4. Load the LaunchDaemon (needs sudo — Caddy binds :443; runs as root).
 #    install.sh prints the exact sudo lines.
 
-# 4. Point the hostname's public DNS at the tailnet IP, DNS-only (grey
+# 5. Point the hostname's public DNS at the tailnet IP, DNS-only (grey
 #    cloud). Done via the Cloudflare API with the same token, or by hand.
 ```
 
@@ -66,10 +105,11 @@ serves every `/etc/caddy/conf.d/*.caddy` file that `/etc/caddy/Caddyfile`
 imports. A second Caddy would fight it for `:443`, so `install.sh` on Linux
 renders one more site file for that directory instead, `nucleus.caddy`:
 
-- its own snippet, `(nucleus_tailnet)`: `bind <tailnet address>` and
-  `tls { dns cloudflare {env.CF_API_TOKEN} resolvers 1.1.1.1 }`, the same
-  shape as the existing tailnet group (a snippet name is global across the
-  imported files, so it cannot reuse that group's name);
+- its own snippet, `(nucleus_tailnet)`: `bind <tailnet address>`, the device
+  rule and `tls { dns cloudflare {env.CF_API_TOKEN} resolvers 1.1.1.1 }`
+  (`bind` and `tls` have the same shape as in the existing tailnet group; a
+  snippet name is global across the imported files, so it cannot reuse that
+  group's name);
 - the dashboard site, `reverse_proxy 127.0.0.1:8092` (the same upstream as
   `Caddyfile.example`; `NUCLEUS_DASHBOARD_PORT` overrides it);
 - the `NUCLEUS_EXTRA_TAILNET_SERVICES` sites;

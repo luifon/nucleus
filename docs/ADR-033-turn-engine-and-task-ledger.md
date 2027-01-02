@@ -696,10 +696,10 @@ notice and in a digest request) opens that task's row and scrolls to it.
 kind, status, acknowledgement, progress count and reply size. API:
 `/tasks/api/{list,detail,cancel,turns}`; wire types are generated (Rule 12).
 
-Threat model: the dashboard is reachable only on the tailnet ([[ADR-011]])
-and has no login; every device on the tailnet is the operator's, so the
-dashboard acts with the operator's scope (every task). The one mutating
-route, cancel, accepts only a JSON body (a cross-site form or `no-cors`
+Threat model: the dashboard is reachable only on the tailnet, answers only
+the devices that the operator listed ([[ADR-011]], amendment of 2027-01-02)
+and has no login, so it acts with the operator's scope (every task). The one
+mutating route, cancel, accepts only a JSON body (a cross-site form or `no-cors`
 request cannot send `application/json`) and refuses a request whose
 `Sec-Fetch-Site` or `Origin` shows another site, so a web page the operator
 visits cannot cancel tasks through the browser. A login is not added: the
@@ -833,9 +833,9 @@ and a redacted message says how many values were withheld.
 - **A tmux-session-name check.** Mapping the pane to its `nucleus-*` tmux
   session needs the right tmux server, and the calling command controls
   `TMUX_TMPDIR`; the `claude` start environment does not depend on it.
-- **Dashboard login.** The dashboard's access control is the tailnet
-  ([[ADR-011]]); cancel adds only the cross-site protections that the
-  network cannot provide.
+- **Dashboard login.** The dashboard's access control is the tailnet and the
+  list of allowed devices ([[ADR-011]]); cancel adds only the cross-site
+  protections that the network cannot provide.
 
 ## Consequences
 
@@ -916,5 +916,5 @@ message in the wrong chat: every sending path — the outbound queue drain,
 `send.ts`, `ack.ts` and `enqueue-media.ts` — accepts only the operator's DM
 (`WHATSAPP_ALLOWED_DM_JIDS`) and the configured groups (the group
 allowlist), whoever the caller is (`messaging/whatsapp/src/target_policy.ts`). The dashboard has no login:
-it is reachable only on the tailnet ([[ADR-011]]), every device there is the
-operator's, and it acts with the operator's scope (§7).
+it is reachable only on the tailnet, answers only the devices that the
+operator listed ([[ADR-011]]), and acts with the operator's scope (§7).

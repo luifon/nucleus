@@ -823,6 +823,27 @@ assert_eq "$(cat "$R/tools/caddy/Caddyfile")" old
 [ -e "$H/Library/LaunchAgents" ] && fail_test "the dry run created LaunchAgents"
 assert_eq "$(logf sudo)" ""
 
+test_case "launchd --dry-run stops and shows the line when a site has no device setting"
+new_box
+mkdir -p "$H/.local/bin" && printf '#!/bin/sh\n' > "$H/.local/bin/caddy" && chmod +x "$H/.local/bin/caddy"
+printf 'NUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"
+run tools/launchd/install.sh --dry-run
+assert_eq "$RC" 2
+assert_contains "$OUT" "NUCLEUS_CADDY_ALLOWED_DEVICES is not set"
+assert_contains "$OUT" "Caddy configuration could not be rendered (exit 2); nothing changed"
+[ -e "$R/tools/caddy/Caddyfile" ] && fail_test "a Caddyfile was written"
+[ -e "$H/Library/LaunchAgents" ] && fail_test "the dry run created LaunchAgents"
+assert_eq "$(logf sudo)" ""
+
+test_case "launchd --dry-run goes on when the device setting is there"
+new_box
+mkdir -p "$H/.local/bin" && printf '#!/bin/sh\n' > "$H/.local/bin/caddy" && chmod +x "$H/.local/bin/caddy"
+printf 'NUCLEUS_PUBLIC_URL=https://nucleus.example.com\nNUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.10\nCF_API_TOKEN=t0ken\n' > "$R/.env"
+run tools/launchd/install.sh --dry-run
+assert_eq "$RC" 0 "$OUT"
+assert_contains "$OUT" "would run: sudo launchctl bootstrap system"
+assert_not_contains "$OUT" "NUCLEUS_CADDY_ALLOWED_DEVICES"
+
 test_case "F19 missing site settings never delete the existing Caddy configuration"
 new_box
 echo old > "$R/tools/caddy/Caddyfile"
@@ -840,10 +861,11 @@ assert_eq "$RC" 3
 [ -f "$R/tools/caddy/Caddyfile" ] && fail_test "a Caddyfile was written"
 
 test_case "caddy on the Linux control plane: a site file for the system Caddy, no unit, no token"
-printf 'NUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"
+printf 'NUCLEUS_PUBLIC_URL=https://nucleus.example.com\nNUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.10\nCF_API_TOKEN=t0ken\n' > "$R/.env"
 EXTRA_ENV="NUCLEUS_TAILNET_IP=100.64.0.20 NUCLEUS_FAKE_OS=Linux NUCLEUS_CADDY_CONF_D=$BOX/conf.d" run tools/caddy/install.sh
 assert_eq "$RC" 0
 assert_contains "$(cat "$R/tools/caddy/nucleus.caddy")" "bind 100.64.0.20"
+assert_contains "$(cat "$R/tools/caddy/nucleus.caddy")" "@other_device not remote_ip 100.64.0.20 100.64.0.10"
 assert_contains "$(cat "$R/tools/caddy/nucleus.caddy")" "nucleus.example.com {"
 assert_not_contains "$(cat "$R/tools/caddy/nucleus.caddy")" "t0ken"
 [ -e "$R/tools/caddy/nucleus-caddy.service" ] && fail_test "a separate Caddy unit was rendered"
@@ -924,7 +946,7 @@ test_case "caddy on macOS: the token reaches the plist without a command line (r
 new_box
 printf '#!/usr/bin/env bash\necho "sed $*" >> "$FAKE_LOG/argv.log"\nexec /usr/bin/sed "$@"\n' > "$B/sed"
 chmod +x "$B/sed"
-printf 'NUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"
+printf 'NUCLEUS_PUBLIC_URL=https://nucleus.example.com\nNUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.10\nCF_API_TOKEN=t0ken\n' > "$R/.env"
 EXTRA_ENV="NUCLEUS_TAILNET_IP=100.64.0.20 NUCLEUS_FAKE_OS=Darwin" run tools/caddy/install.sh
 assert_eq "$RC" 0
 plist="$R/tools/caddy/dev.nucleus.caddy.plist"

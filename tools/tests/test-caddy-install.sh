@@ -30,10 +30,21 @@ printf '#!/bin/sh\necho 100.64.0.9\n' > "$SCRATCH/bin/tailscale"
 chmod 755 "$SCRATCH/bin/tailscale"
 CADDYFILE="$WS/tools/caddy/Caddyfile"
 
+# The device setting of every run that does not test the setting itself; a
+# later NUCLEUS_CADDY_ALLOWED_DEVICES among the variables replaces it, and
+# `DEVICES_ENV= run ...` leaves it out.
+DEVICES_ENV=NUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.21
+
 # Run the copied installer with only the given variables (and PATH, HOME).
+# ARGS: the installer's arguments. OUT: both streams; ERR: standard error alone.
 run() {
-  OUT="$(env -i PATH="$SCRATCH/bin:/usr/bin:/bin" HOME="$SCRATCH/home" CF_API_TOKEN=test-token NUCLEUS_FAKE_OS=Darwin "$@" bash "$WS/tools/caddy/install.sh" 2>&1)"
+  # shellcheck disable=SC2086  # ARGS is a list of words
+  OUT="$(env -i PATH="$SCRATCH/bin:/usr/bin:/bin" HOME="$SCRATCH/home" CF_API_TOKEN=test-token NUCLEUS_FAKE_OS=Darwin \
+    ${DEVICES_ENV:+"$DEVICES_ENV"} "$@" bash "$WS/tools/caddy/install.sh" ${ARGS:-} 2>"$SCRATCH/stderr")"
   RC=$?
+  ERR="$(cat "$SCRATCH/stderr")"
+  OUT="$OUT
+$ERR"
 }
 
 case_ "configured dashboard: the dashboard site"
@@ -71,7 +82,7 @@ echo "$OUT" | grep -qF "service kept" || fail "the retained service was not expl
 case_ "--dry-run lists the writes and writes nothing"
 echo "old.example.test { }" > "$CADDYFILE"
 rm -f "$WS/tools/caddy/dev.nucleus.caddy.plist"
-OUT="$(env -i PATH="$SCRATCH/bin:/usr/bin:/bin" HOME="$SCRATCH/home" CF_API_TOKEN=test-token NUCLEUS_FAKE_OS=Darwin NUCLEUS_PUBLIC_URL=https://dash.example.test bash "$WS/tools/caddy/install.sh" --dry-run 2>&1)"; RC=$?
+OUT="$(env -i PATH="$SCRATCH/bin:/usr/bin:/bin" HOME="$SCRATCH/home" CF_API_TOKEN=test-token NUCLEUS_FAKE_OS=Darwin "$DEVICES_ENV" NUCLEUS_PUBLIC_URL=https://dash.example.test bash "$WS/tools/caddy/install.sh" --dry-run 2>&1)"; RC=$?
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 [ "$(cat "$CADDYFILE")" = "old.example.test { }" ] || fail "the dry run changed the Caddyfile"
 [ ! -e "$WS/tools/caddy/dev.nucleus.caddy.plist" ] || fail "the dry run wrote the plist"
@@ -135,8 +146,12 @@ run_linux() {
     NUCLEUS_FAKE_OS=Linux NUCLEUS_TAILNET_IP=100.64.0.9 \
     NUCLEUS_CADDY_CONF_D="$CONF_D" NUCLEUS_CADDY_CONFIG="$SYS/Caddyfile" \
     NUCLEUS_CADDY_BIN="$SCRATCH/bin/caddy" NUCLEUS_CADDY_ENV_FILE="$SYS/cloudflare.env" \
-    FAKE_LOG="$LOGD" FAKE_SITE="$SITE" "$@" bash "$WS/tools/caddy/install.sh" ${ARGS:-} 2>&1)"
+    FAKE_LOG="$LOGD" FAKE_SITE="$SITE" ${DEVICES_ENV:+"$DEVICES_ENV"} "$@" \
+    bash "$WS/tools/caddy/install.sh" ${ARGS:-} 2>"$SCRATCH/stderr")"
   RC=$?
+  ERR="$(cat "$SCRATCH/stderr")"
+  OUT="$OUT
+$ERR"
 }
 logf() { cat "$LOGD/$1.log" 2>/dev/null; }
 DASH="NUCLEUS_PUBLIC_URL=https://dash.example.test"
@@ -259,6 +274,178 @@ run_linux
 [ "$(cat "$SITE")" = "$OLD" ] || fail "the system site changed"
 echo "$OUT" | grep -qF "service kept" || fail "the retained service was not explained: $OUT"
 rm -f "$SITE"
+
+# ── The device rule (ADR-011, amendment of 2027-01-02) ─────────────────────
+EXTRAS="NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081,two.example.test=8082"
+LIST="NUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.21, 100.64.0.9 100.64.0.64/28,100.64.0.21 100.64.0.9/32"
+MATCHER=$'\t@other_device not remote_ip 100.64.0.9 100.64.0.21 100.64.0.64/28'
+ANSWER=$'\trespond @other_device "Access denied: this device is not allowed here." 403'
+RULE="$MATCHER
+$ANSWER"
+
+# block <file> <first line>: one top-level block, its closing brace included.
+block() { awk -v first="$2" '$0 == first { on = 1 } on { print } on && $0 == "}" { exit }' "$1"; }
+# The rule's lines in a text.
+rule_in() { grep '@other_device' <<<"$1"; }
+
+case_ "device rule: in the dashboard site and in each extra site on macOS, own address once"
+rm -f "$CADDYFILE"
+run "$DASH" "$EXTRAS" "$LIST"
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+for host in dash one two; do
+  [ "$(rule_in "$(block "$CADDYFILE" "$host.example.test {")")" = "$RULE" ] || fail "$host: no rule or another one: $(block "$CADDYFILE" "$host.example.test {")"
+done
+[ "$(grep -c '^[a-z].*{$' "$CADDYFILE")" -eq 3 ] || fail "not three sites: $(cat "$CADDYFILE")"
+grep -q '^__DEVICE_RULE__' "$CADDYFILE" && fail "the placeholder was left"
+mac_rule="$(rule_in "$(block "$CADDYFILE" "dash.example.test {")")"
+
+case_ "device rule: on Linux in the snippet that the dashboard site and each extra site import"
+rm -f "$SITE_OUT"
+run_linux "$DASH" "$EXTRAS" "$LIST"
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+linux_rule="$(rule_in "$(block "$SITE_OUT" "(nucleus_tailnet) {")")"
+[ "$linux_rule" = "$RULE" ] || fail "no rule or another one: $(cat "$SITE_OUT")"
+for host in dash one two; do
+  block "$SITE_OUT" "$host.example.test {" | grep -q $'^\timport nucleus_tailnet$' || fail "$host does not import the snippet"
+done
+[ "$(grep -c '^[a-z].*{$' "$SITE_OUT")" -eq 3 ] || fail "not three sites: $(cat "$SITE_OUT")"
+
+case_ "device rule: the same text on macOS and on Linux"
+[ -n "$mac_rule" ] && [ "$mac_rule" = "$linux_rule" ] || fail "macOS: $mac_rule; Linux: $linux_rule"
+
+case_ "device rule: an extra service without a dashboard has it too, on both systems"
+run NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081 "$LIST"
+[ "$(rule_in "$(block "$CADDYFILE" "one.example.test {")")" = "$RULE" ] || fail "macOS: $(cat "$CADDYFILE")"
+run_linux NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081 "$LIST"
+[ "$(rule_in "$(block "$SITE_OUT" "(nucleus_tailnet) {")")" = "$RULE" ] || fail "Linux: $(cat "$SITE_OUT")"
+
+case_ "'any' alone: the sites without a device rule, as they were before it"
+run "$DASH" NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081 NUCLEUS_CADDY_ALLOWED_DEVICES=any
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+cat > "$SCRATCH/want-mac" <<'EOF'
+dash.example.test {
+	# Listen only on the tailnet interface. The public DNS A record points
+	# here (100.x), which is unroutable off-tailnet, so off-tailnet clients
+	# can't even reach this socket.
+	bind 100.64.0.9
+
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		resolvers 1.1.1.1
+	}
+
+	reverse_proxy localhost:8092
+}
+
+one.example.test {
+	bind 100.64.0.9
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		resolvers 1.1.1.1
+	}
+	reverse_proxy localhost:8081
+}
+EOF
+[ "$(sed -n '/^dash.example.test {/,$p' "$CADDYFILE")" = "$(cat "$SCRATCH/want-mac")" ] || fail "macOS: $(cat "$CADDYFILE")"
+run_linux "$DASH" NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081 NUCLEUS_CADDY_ALLOWED_DEVICES=any
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+cat > "$SCRATCH/want-linux" <<'EOF'
+(nucleus_tailnet) {
+	bind 100.64.0.9
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		resolvers 1.1.1.1
+	}
+}
+
+dash.example.test {
+	import nucleus_tailnet
+	reverse_proxy 127.0.0.1:8092
+}
+
+one.example.test {
+	import nucleus_tailnet
+	reverse_proxy 127.0.0.1:8081
+}
+EOF
+[ "$(sed -n '/^(nucleus_tailnet) {/,$p' "$SITE_OUT")" = "$(cat "$SCRATCH/want-linux")" ] || fail "Linux: $(cat "$SITE_OUT")"
+
+# refused <text the line must hold> [variable...]: every way to run the
+# installer stops with exit 2 and one line on standard error, and writes
+# nothing.
+PLIST="$WS/tools/caddy/dev.nucleus.caddy.plist"
+RENDER="$SCRATCH/render"
+mkdir -p "$RENDER"
+refused() {
+  local want="$1" how f; shift
+  for how in "run" "run --dry-run" "run --render-macos $RENDER" "run_linux" "run_linux --dry-run" "run_linux --apply"; do
+    for f in "$CADDYFILE" "$SITE" "$SITE_OUT"; do echo "old.example.test { }" > "$f"; done
+    rm -f "$PLIST"
+    ARGS="${how#"${how%% *}"}"
+    "${how%% *}" "$@"
+    ARGS=""
+    [ "$RC" -eq 2 ] || fail "$how: exit $RC: $OUT"
+    [ "$(wc -l < "$SCRATCH/stderr" | tr -d ' ')" -eq 1 ] || fail "$how: not one line on standard error: $ERR"
+    grep -qF -- "NUCLEUS_CADDY_ALLOWED_DEVICES" <<<"$ERR" || fail "$how: the line does not name the setting: $ERR"
+    grep -qF -- "$want" <<<"$ERR" || fail "$how: the line does not hold $want: $ERR"
+    for f in "$CADDYFILE" "$SITE" "$SITE_OUT"; do
+      [ "$(cat "$f")" = "old.example.test { }" ] || fail "$how: $f changed"
+    done
+    [ ! -e "$PLIST" ] || fail "$how: a plist was written"
+    [ -z "$(ls -A "$RENDER")" ] || fail "$how: the render folder is not empty"
+    [ -z "$(find "$WS/tools/caddy" "$CONF_D" -name '*.new')" ] || fail "$how: a .new file was left"
+    [ -z "$(logf caddy)$(logf chown)" ] || fail "$how: caddy or chown ran"
+  done
+  rm -f "$SITE" "${RENDER:?}"/*
+}
+
+case_ "the device setting is missing: exit 2, one line, nothing written"
+DEVICES_ENV=""
+refused "is not set" "$DASH"
+case_ "the device setting is missing and only an extra service is configured: the same"
+refused "is not set" NUCLEUS_EXTRA_TAILNET_SERVICES=one.example.test=8081
+DEVICES_ENV=NUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.21
+case_ "the device setting is empty, or holds separators only: the same"
+refused "is not set" "$DASH" NUCLEUS_CADDY_ALLOWED_DEVICES=
+refused "is not set" "$DASH" "NUCLEUS_CADDY_ALLOWED_DEVICES= , "
+
+case_ "no configured site comes before a missing or bad device setting: exit 3"
+DEVICES_ENV="" run
+[ "$RC" -eq 3 ] || fail "exit $RC: $OUT"
+DEVICES_ENV="" run_linux
+[ "$RC" -eq 3 ] || fail "linux: exit $RC: $OUT"
+run NUCLEUS_CADDY_ALLOWED_DEVICES=no-address
+[ "$RC" -eq 3 ] || fail "bad value: exit $RC: $OUT"
+
+case_ "'any' together with an address is refused"
+refused "'any'" "$DASH" "NUCLEUS_CADDY_ALLOWED_DEVICES=any 100.64.0.21"
+refused "'any'" "$DASH" "NUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.21,any"
+
+for bad in fd7a:115c:a1e0::9 fd7a:115c:a1e0::/48 ::1; do
+  case_ "an IPv6 value is refused, and the line says that the sites listen on IPv4 only: $bad"
+  refused "'$bad'" "$DASH" "NUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.21 $bad"
+  grep -qF "the sites listen on IPv4 only" <<<"$ERR" || fail "no word on IPv4: $ERR"
+done
+
+for bad in 100.64.0.256 100.64.0.0/33 100.64.0.0/0 0.0.0.0/0 100.64.0 100.64.0.1.2 100.64.0.0/ \
+  100.064.0.1 100.64.0.0/08 99999999999999999999.64.0.1 100.64.0.21:443 a-device ANY private_ranges \
+  '{' '}' '{env.CF_API_TOKEN}' '100.64.0.21{' '"100.64.0.21"' '*' '#' '`' \\; do
+  case_ "a bad value is refused and named: $bad"
+  refused "'$bad'" "$DASH" "NUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.21 $bad 100.64.0.22"
+  grep -qF "IPv6" <<<"$ERR" && fail "called an IPv6 value: $ERR"
+done
+
+case_ "the largest and the smallest accepted numbers"
+run "$DASH" "NUCLEUS_CADDY_ALLOWED_DEVICES=100.127.255.255 100.64.0.0/10 100.64.0.24/32 0.0.0.0/1"
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+grep -qF "not remote_ip 100.64.0.9 100.127.255.255 100.64.0.0/10 100.64.0.24 0.0.0.0/1" "$CADDYFILE" || fail "$(cat "$CADDYFILE")"
+
+case_ "the device setting comes from .env too"
+printf 'NUCLEUS_PUBLIC_URL=https://dash.example.test\nNUCLEUS_CADDY_ALLOWED_DEVICES="100.64.0.21 100.64.0.64/28"\n' > "$WS/.env"
+DEVICES_ENV="" run
+rm -f "$WS/.env"
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+[ "$(rule_in "$(block "$CADDYFILE" "dash.example.test {")")" = "$RULE" ] || fail "$(cat "$CADDYFILE")"
 
 case_ "no separate Linux Caddy unit in the repository"
 [ -e "$REAL_REPO/tools/caddy/caddy.service.example" ] && fail "caddy.service.example is still in the repository"

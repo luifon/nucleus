@@ -53,8 +53,8 @@ widgets = [
 # can read (ADR-053, "Links that open a new tab"). An older build that does
 # not know the key shows the page as not available.
 # A wrong entry is skipped and shown as not available, with the reason.
-# Anyone who can read the dashboard (over the tailnet, ADR-015) can read
-# them.
+# Anyone who can read the dashboard (from a listed device on the tailnet,
+# ADR-011) can read them.
 # [[dashboard.local_pages]]
 # slug = "example"
 # title = "Example"

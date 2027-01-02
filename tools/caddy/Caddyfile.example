@@ -1,15 +1,20 @@
 # Caddy reverse proxy — terminates TLS for the Nucleus dashboard on the
 # tailnet, so the operator surface is reachable at its real hostname
-# (NUCLEUS_PUBLIC_URL) but ONLY from tailnet members. See ADR-011.
+# (NUCLEUS_PUBLIC_URL), but only from the devices of the tailnet that are
+# listed in NUCLEUS_CADDY_ALLOWED_DEVICES. See ADR-011.
 #
 # The real Caddyfile is generated from this template by install.sh and is
 # gitignored. Placeholders substituted at install time:
 #   __NUCLEUS_HOSTNAME__ → host portion of NUCLEUS_PUBLIC_URL
 #   __TAILNET_IP__       → `tailscale ip -4` of this host (a 100.x CGNAT addr)
+#   __DEVICE_RULE__      → (alone on its line) the rule that answers 403 to
+#                          every device except this host and the listed ones;
+#                          no line at all with NUCLEUS_CADDY_ALLOWED_DEVICES=any
 #
 # install.sh also appends a block per entry in NUCLEUS_EXTRA_TAILNET_SERVICES
 # (host=port pairs in .env) to front additional services on the same tailnet
-# perimeter. Those specifics live in the gitignored .env, not in this template.
+# address with the same device rule. Those specifics live in the gitignored
+# .env, not in this template.
 #
 # CF_API_TOKEN is read from the environment (set in the LaunchDaemon plist),
 # never baked into this file. The cert is issued via the ACME DNS-01
@@ -21,6 +26,7 @@ __NUCLEUS_HOSTNAME__ {
 	# here (100.x), which is unroutable off-tailnet, so off-tailnet clients
 	# can't even reach this socket.
 	bind __TAILNET_IP__
+__DEVICE_RULE__
 
 	tls {
 		dns cloudflare {env.CF_API_TOKEN}

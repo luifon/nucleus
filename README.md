@@ -233,7 +233,9 @@ tmux attach -t nucleus-whatsapp      # detach with Ctrl-b d
 ### 6. Perimeter — make the dashboard tailnet-private at its real hostname (ADR-011)
 
 The whole operator surface goes behind Tailscale (no public path), while keeping `$NUCLEUS_PUBLIC_URL`'s real hostname and a valid
-cert via Caddy. No login — tailnet membership is the access control.
+cert via Caddy. No login: a device gets an answer when it is on the tailnet
+and its address is in `NUCLEUS_CADDY_ALLOWED_DEVICES`; every other device that
+reaches the port gets 403.
 
 ```bash
 # One-time bootstrap (interactive — browser auth + admin-console steps):
@@ -247,6 +249,11 @@ brew install tailscale && sudo tailscale up   # authenticate via printed URL
 #   CF_API_TOKEN=...
 # Fetch a Caddy build with the cloudflare DNS module → ~/.local/bin/caddy
 # (caddyserver.com/download, or xcaddy build --with github.com/caddy-dns/cloudflare).
+
+# List the devices that may open the sites in .env: their tailnet addresses
+# (`tailscale status` shows them) or IPv4 ranges. This machine is always
+# allowed. Required: without it install.sh writes nothing and stops.
+#   NUCLEUS_CADDY_ALLOWED_DEVICES=100.64.0.11,100.64.0.12
 
 ./tools/caddy/install.sh          # generates Caddyfile + LaunchDaemon plist
 sudo tailscale serve --https=443 off                      # free :443 for Caddy
@@ -263,10 +270,14 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/<prefix>.caddy.plist
 ```
 
 After this, `$NUCLEUS_PUBLIC_URL` resolves to your tailnet IP and serves the
-dashboard with a Let's Encrypt cert — reachable from any device on the
-tailnet, and nowhere else (off-tailnet the name resolves to an unroutable
-`100.x` and times out). Full rationale, the exact commands, rollback, and
-the `tools/caddy/` setup are in
+dashboard with a Let's Encrypt cert — to the listed devices on the tailnet,
+and to no other (another device on the tailnet gets 403; off-tailnet the name
+resolves to an unroutable `100.x` and times out). An install from before
+2027-01-02 needs `NUCLEUS_CADDY_ALLOWED_DEVICES` in `.env` before the next run
+of `tools/caddy/install.sh`, or of `tools/launchd/install.sh` when that run
+includes Caddy: with a site configured and no device list, both stop and change
+nothing. Full rationale, the exact commands, rollback, and the `tools/caddy/`
+setup are in
 [`docs/ADR-011-perimeter-tailscale.md`](docs/ADR-011-perimeter-tailscale.md)
 and [`tools/caddy/README.md`](tools/caddy/README.md).
 
